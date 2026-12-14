@@ -37,6 +37,7 @@ import local_state  # noqa: F401 — re-export для monkeypatch health.local_s
 import diag_netprobe  # атрибуция деградации (leg_snapshots/diagnose_degradation) — top-level безопасен
 import metrics_store
 import privoxy_system
+import proxy_routes
 import sys_probe
 import hot_routes  # bounded tail err-лога для диагноза crash-loop'а (_dashboard_check)
 
@@ -384,6 +385,7 @@ def _watchdog_keeper_liveness_check():
             "ok": True, "info": True, "detail": f"keeper heartbeat свежий ({int(kage)}с)"}
 
 
+@proxy_routes.audit_session()
 def check_all(*, active_claude=False):
     """Все проверки стека. {status: ok|degraded|down, checks: [{name, ok, detail?, info?}]}.
 
@@ -579,6 +581,7 @@ def check_all(*, active_claude=False):
     if gsr["status"] == "unknown":
         gsr_check["info"] = True
     checks.append(gsr_check)
+    active = None
     if active_claude:
         active = _claude_transport_probe()
         active_check = {"name": "Claude Code transport (real CLI)",
@@ -617,61 +620,20 @@ def check_all(*, active_claude=False):
     if dp["status"] in ("unknown", "info"):
         dp_check["info"] = True
     checks.append(dp_check)
-    # Codex-маршрут (#120): warn (privoxy 8118) — driver degraded (WS порвётся); down — driver;
-    # mixed — driver (часть сессий ломаные); unknown (codex не запущен / lsof-timeout / idle) — info-only,
-    # не роняет вердикт (как claude-proxy). ok — driver (всё ок).
     cx = _codex_proxy_probe()
-    cx_check = {"name": "codex-proxy (маршрут TUI)",
-                "ok": cx["status"] == "ok", "detail": cx["detail"]}
-    if cx["status"] == "unknown":
-        cx_check["info"] = True
-    elif cx["status"] == "warn":
-        cx_check["ok"] = False  # privoxy-сессия — degraded, но не «всё мертво»
-    checks.append(cx_check)
-    # ChatGPT.app Rust app-server proxy (#189): App-codex без прокси (codenv снят/битый) → down DRIVER.
-    # App-PID исключён из cx_check выше (TUI-чек) — здесь отдельный driver для gui-env/codenv-состояния.
-    # unknown (App не запущен / gui-env не верифицируем) — info-only (fail-closed, как claude-proxy).
-    # НЕ под active_claude gate — чек лёгкий (ps + launchctl getenv), нужен в /health и watchdog.
     ap = _codex_app_proxy_check()
-    ap_check = {"name": "codex-app-proxy (ChatGPT.app gui-env SOCKS5)",
-                "ok": ap["status"] == "ok", "detail": ap["detail"]}
-    if ap["status"] == "unknown":
-        ap_check["info"] = True
-    elif ap["status"] == "warn":
-        ap_check["ok"] = False  # App на privoxy — degraded (WS порвётся #120)
-    checks.append(ap_check)
-    # ChatGPT.app Chromium network-service system-proxy (живая регрессия 2026-08-28): обычный
-    # запуск из Dock идёт через СИСТЕМНЫЙ macOS SOCKS активного network service, не через
-    # launchd gui-env (тот покрывает только Rust app-server, см. ap_check выше). Down здесь
-    # означает конкретную и чинимую причину — выключенный/неверный системный SOCKS, лечится
-    # `srouter system-proxy repair`, БЕЗ переустановки/перезапуска App. unknown (NetworkService
-    # не активен/idle) — info-only, как остальные App-пробы (fail-closed). НЕ под active_claude
-    # gate — чек лёгкий (ps + lsof, тот же бюджет, что ap_check).
     acp = _codex_app_chromium_proxy_check()
-    acp_check = {"name": "codex-app-proxy (ChatGPT.app Chromium system-proxy)",
-                 "ok": acp["status"] == "ok", "detail": acp["detail"]}
-    if acp["status"] == "unknown":
-        acp_check["info"] = True
-    checks.append(acp_check)
-    # Claude.app (чат + Dispatch, инцидент 2026-10-07): Electron/Chromium игнорирует env —
-    # нужен wrapper ~/bin/claude-app (env + --proxy-server). down (external) — DRIVER (GFW
-    # рвёт claude.ai); warn (SOCKS5 #127) — degraded; ok (privoxy 8118 — канон плечо);
-    # unknown (не запущен/idle/lsof-сбой) — info-only (#362, fail-closed). НЕ под
-    # active_claude gate — чек лёгкий (ps + lsof, тот же бюджет, что acp_check).
     cap = _claude_app_proxy_check()
-    cap_check = {"name": "claude-app-proxy (Claude.app маршрут)",
-                 "ok": cap["status"] == "ok", "detail": cap["detail"]}
-    if cap["status"] == "unknown":
-        cap_check["info"] = True
-    elif cap["status"] == "warn":
-        if cap.get("known_limitation"):
-            # mixed (публичный external при рабочем прокси) — известная app-internal утечка
-            # без операторского лечения до PF follow-up: info-only (прецедент
-            # _codex_isolation_check), иначе вечный degraded глушит 503-канал (ревью #404).
-            cap_check["info"] = True
-        else:
-            cap_check["ok"] = False  # SOCKS5-плечо — degraded (#127), лечится wrapper'ом
-    checks.append(cap_check)
+    for name, result in (
+        ("codex-proxy (маршрут TUI)", cx),
+        ("codex-app-proxy (ChatGPT.app gui-env SOCKS5)", ap),
+        ("codex-app-proxy (ChatGPT.app Chromium system-proxy)", acp),
+        ("claude-app-proxy (Claude.app маршрут)", cap),
+    ):
+        route_check = {"name": name, "ok": result["status"] == "ok", "detail": result["detail"]}
+        if result["status"] == "unknown":
+            route_check["info"] = True
+        checks.append(route_check)
     # Семейство ~/bin-wrapper'ов (инцидент-класс 2026-10-07): file-evidence — симлинки в
     # чужие репы / unmarked / отсутствующие ловятся здесь, ДО первого течения App.
     # warn — degraded; unknown (app не установлен — install сам откажется ставить wrapper /
@@ -832,6 +794,24 @@ def check_all(*, active_claude=False):
         if npd["status"] == "unknown":
             npd_check["info"] = True
         checks.append(npd_check)
+    routes = []
+    observed = proxy_routes.sampled()
+    if observed is not None:
+        import proxy_registry
+        measured = {"claude": cp, "codex": cx, "desktop": ap, "chromium": acp, "claude-app": cap, "ssh": ssh_t}
+        if active is not None:
+            measured["transport"] = active
+        routes = proxy_registry.audit_rows(observed, probe=active_claude, checks=measured)
+        for row in routes:
+            if row["id"] in ("codex-server", "codex-ide", "desktop-helpers") and row["processes"]:
+                checks.append({"name": row["title"], "ok": row["runtime"] == "ok",
+                               "info": row["runtime"] == "unknown", "detail": row["detail"]})
+            if row["id"] == "desktop" and row["delivery"] != "unknown":
+                checks.append({"name": "ChatGPT.app (account/read)", "ok": row["delivery"] == "ok",
+                               "detail": f"Последний результат запроса workspace · {row['delivery']}"})
+    for check in checks:
+        if check.get("detail"):
+            check["detail"] = proxy_routes.safe_detail(check["detail"])
     drivers = [c for c in checks if not c.get("info")]
     all_ok = all(c["ok"] for c in drivers)
     any_ok = any(c["ok"] for c in drivers)
@@ -845,7 +825,7 @@ def check_all(*, active_claude=False):
     # следствие «нет сети», не «VPS мёртв»). «Нет сети» уже driver через net_check выше.
     if net["up"] and dns["up"] and not tun_ok and vps["status"] == "down":
         status = "down"
-    return {"status": status, "checks": checks}
+    return {"status": status, "checks": checks, "routes": routes}
 
 
 def _notify(msg, sound="Glass"):
@@ -1391,6 +1371,11 @@ def _print_report(result):
             mark = "⚠️" if c.get("info") else "❌"
         detail = f" ({c['detail']})" if c.get("detail") else ""
         print(f"  {mark} {c['name']}{detail}")
+    if result.get("routes"):
+        import proxy_registry
+        print("\nМаршруты клиентов (ожидается → наблюдается · выход Xray · доставка)")
+        for row in result["routes"]:
+            print("  " + proxy_registry.route_summary(row))
     # #396 ответ на первый взгляд: «что тормозит» — класс-вердикт из окна 10м
     # (provider / chain-wedge / tunnel / site / channel), свежестью ≤5м. unknown/нет
     # данных → строка не печатается (fail-open, не гадаем).

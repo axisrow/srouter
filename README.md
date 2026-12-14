@@ -271,6 +271,25 @@ VPN (ppp0) перехватил default-маршрут. Мгновенно: `/et
 VPN и добавляет split-route (от root, без osascript). Дашборд показывает статус маршрута (карточка
 «Схема соединения», split_active). Если VPN не через ppp0 (utun) — `srouter doctor` подскажет.
 
+## Аудит маршрутов приложений (#464)
+
+Панель «Прокси», `srouter doctor`, `/health` и watchdog используют один механизм
+проверки. `GET /api/proxy/overview` возвращает настройки и пассивный снимок,
+`?probe=1` дополнительно проверяет доставку по кнопке. В `/health` строки аудита
+находятся в `routes`. Откройте «Процессы», чтобы посмотреть PID и TCP-соединения.
+
+- `expected` — ожидаемый канал. `configured`, `setting_source` и `processes[].settings`
+  показывают доступные настройки клиента. `runtime` относится к первому переходу.
+  Порт Xray принимает HTTP и SOCKS, по одному номеру протокол определить нельзя.
+- `outbound` подтверждается свежей однозначной записью уже включённого access-лога Xray.
+  Для сопоставления нужны локальный адрес, порт и вход Xray. Без подтверждения — `unknown`.
+- `delivery` относится только к указанной проверке. Для ChatGPT.app это последний результат
+  `account/read` за две минуты из журнала запущенного приложения. Успешная проверка
+  канала curl показывается отдельно. В отчёт не включаются сырые журналы и окружение.
+- Прямая попытка `SYN_SENT` к публичному адресу в обход обязательного прокси сразу
+  даёт `DEGRADED`. Для уведомлений действуют прежние подтверждения и задержки.
+  Команды и инструменты, запущенные клиентом, учитываются отдельно от его сетевых сервисов.
+
 ## Здоровье и защита от «остался без ИИ»
 
 | Средство | Что делает |
@@ -849,6 +868,22 @@ Traffic to the Reality VPS node always goes via the physical interface (en0), **
 when VPN (ppp0) captures the default route. Instantly: the `/etc/ppp/ip-up` hook fires the moment VPN
 goes up and adds the split-route (as root, no osascript). The dashboard shows the route status
 (connection-flow card, split_active). For utun-based VPNs — `srouter doctor` will guide you.
+
+## Client route audit (#464)
+
+The Proxy panel, `srouter doctor`, `/health` and watchdog share per-process TCP observations.
+`GET /api/proxy/overview` returns settings and passive evidence. Add `?probe=1` for active
+delivery probes. In `/health`, look under `routes`. Expand Processes for socket details.
+
+- `expected` is the intended channel. `configured`, `setting_source` and per-process
+  settings describe configuration. `runtime` describes the first hop. Both HTTP and
+  SOCKS can use the Xray listener.
+- `outbound` requires a unique recent Xray access event matching the local address,
+  port and inbound. It remains unknown when logging is unavailable.
+- `delivery` identifies the result of a specific check. ChatGPT.app uses recent
+  account-read results from the running app. Channel tests are reported separately.
+- A public `SYN_SENT` bypassing a required proxy immediately degrades health.
+  Notification hysteresis still applies. Command tools are audited separately.
 
 ## Health and protection from "stuck without AI"
 

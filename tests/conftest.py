@@ -4,6 +4,18 @@ from unittest import mock
 
 import pytest
 
+
+@pytest.fixture
+def offline_proxy_audit(monkeypatch):
+    import proxy_registry
+
+    monkeypatch.setattr(proxy_registry.sys_probe, "run",
+                        lambda *args, **kwargs: {"out": "", "rc": 0, "timeout": False})
+    monkeypatch.setattr(proxy_registry.sys_probe, "port_open", lambda *args: True)
+    monkeypatch.setattr(proxy_registry.sys_probe, "socks_probe",
+                        lambda *args, **kwargs: {"reachable": True, "kind": "ok"})
+    monkeypatch.setattr(proxy_registry, "_git_verified", lambda: {"status": "ok", "detail": "mock"})
+
 # Добавляем корень проекта в sys.path, чтобы root-level модули (local_state и т.д.)
 # были видны из tests/ без копирования и без установки пакета.
 _ROOT = Path(__file__).resolve().parent.parent
