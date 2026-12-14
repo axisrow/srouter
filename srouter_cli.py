@@ -1156,6 +1156,12 @@ def cmd_git_proxy(args) -> int:
     return 2
 
 
+def cmd_ao_codex_proxy(args) -> int:
+    report = ao_proxy.codex_proxy(args.action)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report["ok"] else 1
+
+
 def cmd_go_proxy(args) -> int:
     """status|enable|disable go-прокси для модулей (go_proxy).
 
@@ -2046,6 +2052,10 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--force", action="store_true",
                             help="Снять и ЧУЖИЕ значения бесхозных ключей (снятое печатается).")
         sp.set_defaults(func=cmd_git_proxy)
+
+    ao_codex = sub.add_parser("ao-codex-proxy", help="Прокси новых процессов Codex в AO, отдельно от SCM.")
+    ao_codex.add_argument("action", choices=("status", "sync", "clear"))
+    ao_codex.set_defaults(func=cmd_ao_codex_proxy)
 
     # go-proxy (2026-09-30): тумблер Go-модулей в обход GFW. proxy.golang.org — чёрная дыра
     # напрямую; транспортного конфига у Go нет → режимы mirror (GOPROXY=goproxy.cn) и

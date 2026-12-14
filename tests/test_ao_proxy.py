@@ -8,9 +8,13 @@
 Тесты гоняют СОБСТВЕННЫЙ loopback HTTP-заглушку (http.server в потоке) — живой прокси-стек
 и живой AO-демон не трогаются: base_url передаётся явно, running.json — в tmp.
 """
+from __future__ import annotations
+
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
 
 import ao_proxy
 
@@ -41,7 +45,11 @@ class _StubAO(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == SETTINGS_PATH:
-            self._reply(200, {"scmProxyUrl": self._stub_server().scm_proxy_url})
+            srv = self._stub_server()
+            settings: dict = {"scmProxyUrl": srv.scm_proxy_url}
+            if hasattr(srv, "codex_proxy_url"):
+                settings["codexProxyUrl"] = srv.codex_proxy_url
+            self._reply(200, settings)
         else:
             self._reply(404, {"error": "not_found"})
 
@@ -53,6 +61,11 @@ class _StubAO(BaseHTTPRequestHandler):
         if srv.fail_patch:
             self._reply(srv.fail_patch, {"error": "boom"})
             return
+        if self.path == "/api/v1/settings/codex-proxy":
+            if not getattr(srv, "ignore_write", False):
+                srv.codex_proxy_url = body["url"]
+            self._reply(200, {"codexProxyUrl": body["url"]})
+            return
         srv.scm_proxy_url = body.get("url", "")
         self._reply(200, {"scmProxyUrl": srv.scm_proxy_url})
 
@@ -62,6 +75,8 @@ class _StubServer(HTTPServer):
 
     scm_proxy_url: str
     patch_calls: list
+    codex_proxy_url: str | None
+    ignore_write: bool
     fail_patch: int
 
 
@@ -73,6 +88,52 @@ def _start_stub(*, scm_proxy_url="", fail_patch=0):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
+
+
+@pytest.fixture
+def codex_ao(monkeypatch):
+    server = _start_stub(scm_proxy_url="http://scm.test:8080")
+    server.codex_proxy_url = ""
+    monkeypatch.setattr(ao_proxy, "_daemon_base_url",
+                        lambda *args: f"http://127.0.0.1:{server.server_port}")
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ao_codex_manual_only(codex_ao, capsys):
+    import srouter_cli
+    parser = srouter_cli.build_parser()
+    for action, expected in (("status", "unset"), ("sync", "configured"),
+                             ("sync", "configured"), ("clear", "unset")):
+        args = parser.parse_args(["ao-codex-proxy", action])
+        assert args.func(args) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == expected
+    assert codex_ao.patch_calls == [{"url": EXPECTED_PROXY}, {"url": ""}]
+    assert codex_ao.scm_proxy_url == "http://scm.test:8080"
+    ao_proxy.sync(github_status={"ok": True, "split": True, "direct": False})
+    assert codex_ao.codex_proxy_url == ""
+
+
+def test_codex_refuses_unknown_and_foreign_settings(codex_ao):
+    del codex_ao.codex_proxy_url
+    assert ao_proxy.codex_proxy("sync")["status"] == "unsupported"
+    codex_ao.codex_proxy_url = None
+    assert ao_proxy.codex_proxy("sync")["status"] == "invalid_response"
+    codex_ao.codex_proxy_url = "http://other.test:8080"
+    for action in ("clear", "sync"):
+        assert ao_proxy.codex_proxy(action) == {"ok": False, "status": "foreign"}
+    assert not codex_ao.patch_calls
+
+
+def test_codex_verifies_after_write(codex_ao):
+    codex_ao.ignore_write = True
+    assert ao_proxy.codex_proxy("sync") == {"ok": False, "status": "verification_failed"}
+    codex_ao.fail_patch = 500
+    assert ao_proxy.codex_proxy("sync") == {"ok": False, "status": "patch_failed"}
+    assert ao_proxy.codex_proxy("sync", base_url="http://other.test:8080")["status"] == "invalid_local_api"
 
 
 def test_desired_url_tunnel_by_default(monkeypatch):

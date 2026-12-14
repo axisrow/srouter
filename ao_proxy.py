@@ -29,13 +29,13 @@ Env-override (more-options-better, канон SROUTER_VSCODE_SETTINGS):
   SROUTER_AO_BASE_URL      — прямой URL демона (мимо running.json; дев-старты, тесты);
   SROUTER_AO_RUNNING_JSON  — другой путь до running.json.
 
-Проксирует ТОЛЬКО SCM-клиентов демона (GitHub/GitLab); LLM-провайдеры демона ручкой не
-затрагиваются — NO_PROXY-исключения на стороне AO не нужны (by design, issue #436).
+Автосинхронизация касается только SCM (#436). Диагностика читает настройки Codex отдельно.
 
 Это dashboard-модуль, НЕ root-helper (там свой stdlib-only паритет — shared-код не тащить).
 """
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -51,6 +51,7 @@ PROXY = _PROXY  # контракт для тестов/health
 
 SETTINGS_PATH = "/api/v1/settings"
 SCM_PROXY_PATH = "/api/v1/settings/scm-proxy"
+CODEX_PROXY_PATH = "/api/v1/settings/codex-proxy"
 DEFAULT_RUNNING_JSON = Path.home() / ".ao" / "running.json"
 TIMEOUT = 3
 
@@ -81,6 +82,22 @@ def _running_json_path():
     return Path(override) if override else DEFAULT_RUNNING_JSON
 
 
+def codex_proxy_status(settings):
+    if "codexProxyUrl" not in settings:
+        return "unsupported"
+    value = settings["codexProxyUrl"]
+    if not isinstance(value, str):
+        return "invalid_response"
+    if value == PROXY:
+        return "configured"
+    return "foreign" if value else "unset"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _request(method, url, *, body=None, timeout=TIMEOUT):
     """Один HTTP-вызов к демону. {status: int|None, data: dict|None, err: str}.
 
@@ -94,7 +111,9 @@ def _request(method, url, *, body=None, timeout=TIMEOUT):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # AO обслуживает настройки на loopback даже при наличии HTTPS_PROXY.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
             try:
                 parsed = json.loads(raw) if raw else {}
@@ -119,6 +138,39 @@ def _current_scm_proxy(base, timeout):
         return None, r["err"]
     data = r["data"] if isinstance(r["data"], dict) else {}
     return str(data.get("scmProxyUrl") or ""), ""
+
+
+def codex_proxy(action="status", *, base_url=None, timeout=TIMEOUT):
+    """Ручной выбор прокси AO Codex. Не меняет SCM, чужой URL и старые версии AO."""
+    if action not in ("status", "sync", "clear"):
+        raise ValueError("unknown Codex proxy action")
+    base = base_url or _daemon_base_url()
+    if not base:
+        return {"ok": False, "status": "not_running"}
+    match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", base)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        return {"ok": False, "status": "invalid_local_api"}
+
+    def read():
+        response = _request("GET", base + SETTINGS_PATH, timeout=timeout)
+        settings = response["data"]
+        if response["status"] != 200 or not isinstance(settings, dict):
+            return "unavailable"
+        return codex_proxy_status(settings)
+
+    current = read()
+    if current not in ("configured", "unset"):
+        return {"ok": False, "status": current}
+    expected = "configured" if action == "sync" else "unset"
+    if action == "status" or current == expected:
+        return {"ok": True, "status": current, "changed": False}
+    response = _request("PATCH", base + CODEX_PROXY_PATH,
+                        body={"url": PROXY if action == "sync" else ""}, timeout=timeout)
+    if response["status"] != 200:
+        return {"ok": False, "status": "patch_failed"}
+    if read() != expected:
+        return {"ok": False, "status": "verification_failed"}
+    return {"ok": True, "status": expected, "changed": True}
 
 
 def desired_url(github_status=None):

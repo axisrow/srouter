@@ -557,6 +557,24 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 кастомных секций сохраняются, но секция с `ProxyCommand none`/чужим прокси будет видна в
 аудите как `down`. `setup` идемпотентен и не переписывает ваш конфиг целиком.
 
+## Codex в Agent Orchestrator (#467)
+
+В [форке AO с поддержкой codexProxyUrl](https://github.com/axisrow/agent-orchestrator/issues/441)
+прокси для новых процессов Codex задаётся в общих настройках сети. Для ручной
+синхронизации с локальным Xray используйте одну из команд.
+
+| Команда | Действие |
+|---|---|
+| `srouter ao-codex-proxy status` | Читает настройку без записи. |
+| `srouter ao-codex-proxy sync` | Задаёт локальный SOCKS5h, затем повторно читает значение. |
+| `srouter ao-codex-proxy clear` | Очищает совпадающий адрес. Новые процессы снова наследуют окружение. |
+
+Старый AO сообщает `unsupported`. Чужой адрес даёт `foreign` и остаётся без
+изменений. Настройка SCM, Claude, обычный Codex CLI и уже запущенные сессии
+не переключаются. Существующий daemon может пережить перезапуск клиента.
+Перед миграцией проверьте связь в новой сессии и сохраните независимый способ
+вернуть предыдущие настройки. Не запускайте проверку на рабочем профиле AO.
+
 ## Тумблер `srouter go-proxy` (2026-09-30)
 
 `proxy.golang.org` — та же GFW-чёрная дыра, что и github.com в плохие окна (эмпирика
@@ -1135,6 +1153,14 @@ srouter ssh status        # summary: xray rule + ~/.ssh/config audit (does Proxy
 custom-section settings are preserved, but a section with `ProxyCommand none`/a foreign
 proxy shows up in the audit as `down`. `setup` is idempotent and never rewrites your
 config wholesale.
+
+## Agent Orchestrator Codex proxy (#467)
+
+With a compatible AO daemon, `srouter ao-codex-proxy status` reads the Codex
+setting, `sync` applies the local SOCKS5h endpoint, and `clear` removes a matching
+endpoint. Both writes verify the result. Foreign settings and older daemons are
+left untouched. Only new Codex processes see the change. The independent SCM
+proxy, Claude and running sessions keep their own configuration.
 
 ## The `srouter go-proxy` toggle (2026-09-30)
 
