@@ -119,6 +119,7 @@ _DEFAULT_STATE = {
     },
     "network": {"gateway": "", "vpn_server": "", "vpn_exit_ip": "", "channels": {}},
     "traffic_guard": {"mode": "off", "domains": {}},
+    "proxy_policy": {"mode": "audit", "rules": []},
     # PF-изоляция Proxy-доменов: прямой путь к этим доменам отрезается в ядре PF.
     # domains — дефолт Claude (меняется в дашборде). ports 80/443 (CloudFront IP хостят
     # много доменов). enabled=False по умолчанию — изоляция включается явно через UI/CLI.

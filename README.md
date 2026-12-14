@@ -619,6 +619,71 @@ Mirror — дефолт по канону #199: Go-сборки живут пр�
 `~/bin/go` без маркера не перезаписываются без `--force` (#307-канон). Реальная проба 2026-09-30:
 `go mod download` свежего модуля после `enable` проходит, включая чистый env без прокси.
 
+## Белый список Codex и ChatGPT.app (#466)
+
+**Только аудит.** Проверка показывает, какие соединения попали бы под запрет.
+Она не устанавливает правила на Mac. Режим `enforce` сейчас отклоняется.
+
+```bash
+srouter proxy-policy observed
+srouter proxy-policy candidates
+srouter proxy-policy check --state srouter.local.example.json
+srouter proxy-policy check
+srouter doctor
+```
+
+`observed` показывает только текущие соединения по компонентам; прямые IP скрыты,
+неоднозначные цели Xray остаются неизвестными, данные не сохраняются.
+Собирайте таблицу после запуска нужных компонентов и не превращайте наблюдения
+в разрешения автоматически.
+
+Первая команда печатает кандидатов для ручного отбора по
+[рекомендациям OpenAI](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps).
+Источник правил — `proxy_policy` в `srouter.local.json`. По умолчанию список пуст.
+Пример одного разрешения, которое оператор может добавить вручную:
+
+```json
+{
+  "proxy_policy": {
+    "mode": "audit",
+    "rules": [
+      {"client": "codex-ao", "host": "chatgpt.com", "port": 443, "protocol": "tcp", "via": "xray"}
+    ]
+  }
+}
+```
+
+Для внешнего назначения требуется точное DNS-имя, TCP-порт и подтверждённый
+выход через туннель. Для локального сервиса нужны `via: "local"`, адрес
+`127.0.0.1` или `::1` и конкретный TCP-порт. Прокси-порты исключены из этой
+категории. Прямые внешние подключения, UDP, неизвестные потомки, чужие профили
+и неопределённые цели получают решение `deny`. Одна некорректная запись или
+дубликат отменяет все разрешения в проверяемом списке.
+
+У Codex есть профили `codex`, `codex-server`, `codex-daemon`, `codex-ide`.
+Для запусков из AO по цепочке родителей выделены `codex-ao`, `codex-ao-server`,
+`codex-ao-daemon` и `codex-ao-exec`. Путь к файлу в каталоге AO без подтверждения
+родителя сам по себе прав не даёт.
+У приложения есть профили `desktop`, `desktop-exec`, `chromium`, `desktop-helpers`,
+`desktop-node`, `desktop-storage`, `desktop-renderer` и `desktop-gpu`.
+В дереве защищённого клиента распознанные инструменты используют свои профили
+`tool-git`, `tool-gh`, `tool-go`, `tool-ssh`, `tool-node`, `tool-node_repl`, `tool-sandbox`.
+Самостоятельные процессы других приложений вне области проверки.
+
+В `/health` и `/api/proxy/overview` поле `proxy_policy` показывает режим, состояние
+и счётчики. Подробности находятся в `processes[].profile` и `sockets[].policy`.
+Номер правила начинается с 1. `SYN_SENT` публичному адресу в обход обязательного
+прокси сразу снижает статус. Смоделированный отказ при неизвестном назначении
+остаётся в отчёте отдельно.
+
+**Условия безопасного включения.** Стенд использует дочерние процессы, временные
+loopback-порты и отдельный Xray. Штатный запуск через Dock, VPN, общие daemon,
+короткоживущие процессы, системный DNS и UDP без постоянного адресата требуют
+отдельного доказательства. Снимок PID не обеспечивает изоляцию до первого пакета.
+До включения на рабочей машине нужны проверка на сетевом интерфейсе, независимый
+локальный способ вернуть последнюю рабочую конфигурацию и успешный тест связи в
+новой сессии. Текущая сессия не получает скрытого исключения.
+
 ## Ручная отметка качества интернета `srouter mark`
 
 ```bash
@@ -1233,6 +1298,17 @@ Mirror is the default per the #199 canon: Go builds survive a dead tunnel. A for
 or a marker-less `~/bin/go` is never overwritten without `--force` (#307 canon). Live check
 2026-09-30: `go mod download` of a fresh module passes after `enable`, including with a
 proxy-free environment.
+
+## Codex and ChatGPT.app allowlist (#466)
+
+Audit only. Run `srouter proxy-policy candidates` to review possible destinations
+and `srouter proxy-policy check` to validate the manually selected rules in
+`srouter.local.json`. The default `proxy_policy` is an empty list in audit mode.
+Each rule requires an exact client profile, host, TCP port, protocol and route.
+The simulation denies unknown destinations, direct external connections, UDP
+and unmatched child processes. An invalid rule invalidates the whole list.
+The panel and doctor show the matching rule number or rejection reason.
+No live enforcement is enabled. See the [isolated macOS test](tests/macos/README.md).
 
 ## Manual internet-quality mark `srouter mark`
 

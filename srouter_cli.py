@@ -1076,9 +1076,23 @@ def _speedtest_list(limit) -> int:
     return 0
 
 
+def cmd_proxy_policy(args) -> int:
+    """Проверить правила или показать наблюдения/кандидатов без изменения настроек."""
+    import proxy_policy
+    policy = proxy_policy.load(args.state)
+    report = policy.summary()
+    if args.policy_action == "candidates":
+        report["candidates"] = proxy_policy.candidates()
+    elif args.policy_action == "observed":
+        report["observed"] = proxy_policy.observed()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 1 if policy.error else 0
+
+
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
-    result = health.check_all(active_claude=True)
+    state = getattr(args, "state", None)
+    result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
     health._print_report(result)
     health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
@@ -1983,6 +1997,11 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--purge", action="store_true", help="После полного отката удалить данные, конфиги и бэкапы srouter.")
             p.add_argument("--remove-deps", action="store_true", help="Удалить только записанные как установленные srouter зависимости, сохраняя общие пакеты.")
         p.set_defaults(func=fn)
+
+    policy = sub.add_parser("proxy-policy", help="Белый список Codex и ChatGPT.app (только аудит).")
+    policy.add_argument("policy_action", choices=("check", "candidates", "observed"))
+    policy.add_argument("--state", default=None, help="Путь к srouter.local.json")
+    policy.set_defaults(func=cmd_proxy_policy)
 
     # wrappers repair (#410): точечная переустановка gui-wrapper'ов (codex-* + claude-app) тем же
     # продакшн-кодом, что install, без полного стека — исполняемый совет doctor'а gui-wrappers

@@ -357,6 +357,13 @@
         proxy_exit: "Xray exit", proxy_delivery: "delivery", proxy_delivered: "confirmed", proxy_processes: "Processes",
         proxy_peer: "Connection", proxy_incomplete: "INCOMPLETE", proxy_channel: "Channel test",
         proxy_unavailable: "Could not load the route audit",
+        policy_audit: "Allowlist preview · default deny · enforcement off",
+        policy_rules: "Rules", policy_deny: "Would deny", policy_allow: "Would allow",
+        policy_empty: "Empty list", policy_invalid: "Invalid list", policy_unreadable: "Cannot read configuration",
+        policy_ready: "Validated", policy_matched: "Rule", policy_no_match: "No matching rule",
+        policy_direct_forbidden: "Direct connection forbidden", policy_unknown_client: "Unknown process",
+        policy_protocol_forbidden: "Protocol forbidden", policy_wrong_proxy: "Unapproved proxy",
+        policy_unknown_destination: "Destination unverified", policy_unverified_exit: "Exit unverified",
         proxy_yes: "yes", proxy_no: "no", proxy_unknown: "?",
         proxy_works: "confirmed", proxy_broken: "failed", proxy_na: "—",
         proxy_state_unknown: "unknown", proxy_mixed: "partial",
@@ -500,6 +507,13 @@
         proxy_exit: "выход Xray", proxy_delivery: "доставка", proxy_delivered: "подтверждена", proxy_processes: "Процессы",
         proxy_peer: "Соединение", proxy_incomplete: "НЕПОЛНЫЕ ДАННЫЕ", proxy_channel: "Проверка канала",
         proxy_unavailable: "Не удалось получить аудит маршрутов",
+        policy_audit: "Проверка белого списка · запрет по умолчанию · блокировка выключена",
+        policy_rules: "Правил", policy_deny: "Под запрет", policy_allow: "Разрешено по списку",
+        policy_empty: "Список пуст", policy_invalid: "Ошибка в списке", policy_unreadable: "Настройки недоступны",
+        policy_ready: "Проверено", policy_matched: "Правило", policy_no_match: "Нет подходящего правила",
+        policy_direct_forbidden: "Прямой выход запрещён", policy_unknown_client: "Неизвестный процесс",
+        policy_protocol_forbidden: "Протокол запрещён", policy_wrong_proxy: "Прокси вне списка",
+        policy_unknown_destination: "Назначение не подтверждено", policy_unverified_exit: "Выход не подтверждён",
         proxy_yes: "да", proxy_no: "нет", proxy_unknown: "?",
         proxy_works: "подтверждён", proxy_broken: "сбой", proxy_na: "—",
         proxy_state_unknown: "неизвестно", proxy_mixed: "частично",
@@ -643,6 +657,13 @@
         proxy_exit: "Xray 出口", proxy_delivery: "请求结果", proxy_delivered: "已确认", proxy_processes: "进程",
         proxy_peer: "连接", proxy_incomplete: "数据不完整", proxy_channel: "通道检查",
         proxy_unavailable: "无法加载路由检查结果",
+        policy_audit: "允许列表预览 · 默认拒绝 · 未启用拦截",
+        policy_rules: "规则数", policy_deny: "将拒绝", policy_allow: "将允许",
+        policy_empty: "列表为空", policy_invalid: "列表无效", policy_unreadable: "无法读取配置",
+        policy_ready: "已验证", policy_matched: "规则", policy_no_match: "没有匹配的规则",
+        policy_direct_forbidden: "禁止直连", policy_unknown_client: "未知进程",
+        policy_protocol_forbidden: "禁止该协议", policy_wrong_proxy: "代理未获批准",
+        policy_unknown_destination: "目标未经验证", policy_unverified_exit: "出口未经验证",
         proxy_yes: "是", proxy_no: "否", proxy_unknown: "?",
         proxy_works: "正常", proxy_broken: "不通", proxy_na: "—",
         proxy_state_unknown: "未知", proxy_mixed: "部分",
@@ -1693,7 +1714,10 @@
           var peer = socket.peer.includes(':') ? '[' + socket.peer + ']' : socket.peer;
           var target = socket.destination ? ' → ' + socket.destination : '';
           var route = socket.outbound && socket.outbound !== 'unknown' ? ' · ' + socket.outbound : '';
-          return esc(socket.path + ' ' + peer + ':' + socket.port + ' · ' + socket.state + target + route);
+          var policy = socket.policy;
+          var decision = policy ? ' · ' + t(`policy_${policy.decision}`) + ' · ' +
+            t(`policy_${policy.reason}`) + (policy.rule ? ' #' + policy.rule : '') : '';
+          return esc(socket.path + ' ' + peer + ':' + socket.port + ' · ' + socket.state + target + route + decision);
         });
         return '<tr><td>' + (process.origin === 'ao' ? 'AO · ' : '') + esc(process.component) + ' · PID ' + esc(process.pid) +
           (process.profile ? '<div class="small ops">' + esc(process.profile) + '</div>' : '') + '</td>' +
@@ -1759,6 +1783,14 @@
       }).join('');
 
       var channel = (d.consumers || []).find(function (client) { return client.channel_probe; });
+      var policy = d.proxy_policy;
+      if (policy) {
+        warn += '<div class="alert alert-secondary py-2 mb-2"><strong>' + esc(t('policy_audit')) +
+          '</strong><div class="small">' + esc(t(`policy_${policy.status}`) + ' ' + (policy.error || '') +
+            ' · ' + t('policy_rules') + ' ' + policy.rule_count + ' · ' + t('policy_allow') + ' ' +
+            policy.allowed + ' · ' + t('policy_deny') + ' ' + policy.denied +
+            (policy.partial ? ' · ' + t('proxy_incomplete') : '')) + '</div></div>';
+      }
       if (channel) {
         stackHtml += '<div class="sub text-secondary">' + esc(t('proxy_channel')) + ' · curl → ' +
           esc(channel.channel_probe.host + ' · ' + channel.channel_probe.kind) + '</div>';
@@ -1779,7 +1811,7 @@
 
       if (badge) {
         var bad = (d.warnings || []).length || (d.consumers || []).some(function (client) { return client.mismatch; });
-        var incomplete = !(d.consumers || []).length || (d.consumers || []).some(function (client) {
+        var incomplete = (policy && policy.partial) || !(d.consumers || []).length || (d.consumers || []).some(function (client) {
           return client.running !== false && (client.runtime === 'unknown' ||
             (client.evidence === 'physical' && client.delivery === 'unknown'));
         });
