@@ -177,12 +177,7 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
         if not codex_bin:
             return f"Codex {wrapper_path.name}: codex binary не найден — wrapper не установлен (установи codex)."
         template = (env.root / "launchagents" / template_name).read_text(encoding="utf-8")
-        # Рендер плейсхолдеров из единого источника правды, не хардкод литералов. CLI-wrapper
-        # (srouter-codex-cli-wrapper.sh) использует _CODEX_PROXY_URL + CODEX_NO_PROXY_LOOPBACK
-        # (loopback-only, БЕЗ z.ai — это санитизация #96, не provider-direct; z.ai релевантен только
-        # launchctl-gui CODEX_NO_PROXY для moonbridge). Реальный codex он РАНТАЙМ-резолвит по PATH
-        # минуя себя (#144, подход A), абсолютный путь НЕ вшивается. App-wrapper плейсхолдеров прокси
-        # не содержит (.replace на отсутствующей подстроке — no-op).
+        # Обёртка приложения выводит HTTP URL из того же адреса Xray для Node.
         rendered = (template
                     .replace("__SROUTER_CODEX_PROXY_URL__", _CODEX_PROXY_URL)
                     .replace("__SROUTER_CODEX_NO_PROXY__", CODEX_NO_PROXY_LOOPBACK))

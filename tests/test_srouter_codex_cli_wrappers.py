@@ -99,13 +99,27 @@ def test_install_creates_wrappers(monkeypatch, tmp_path):
         assert f"-u {var}" in cli_text, f"CLI очищает унаследованную {var} через env -u (#96)"
     # НИ ОДНОГО упоминания privoxy/8118 — launcher не должен тащить HTTP-прокси.
     assert "8118" not in cli_text, "CLI launcher не содержит privoxy-порт (#96)"
+    assert "-u NODE_USE_ENV_PROXY" in cli_text, "Node CLI не принимает SOCKS5h в HTTP_PROXY"
     assert "127.0.0.1:10808" in cli_text, "CLI指向 xray SOCKS5 10808"
-    # App wrapper: --proxy-server (Chromium flag, env от install-plist не дублируется).
     app_text = (bin_dir / "codex-app-proxy").read_text(encoding="utf-8")
-    assert "--proxy-server=socks5://" in app_text, "App передаёт Chromium --proxy-server"
+    assert 'CHROMIUM_PROXY_URL="socks5://127.0.0.1:10808"' in app_text
+    open_args, chromium_args = app_text.split('--args "--proxy-server=$CHROMIUM_PROXY_URL"')
+    assert '"$@"' in chromium_args
+    assert 'APP_PROXY_URL="socks5h://127.0.0.1:10808"' in open_args
+    assert 'LOOPBACK="localhost,127.0.0.1,::1"' in open_args
+    assert '--env "NODE_USE_ENV_PROXY=1"' in open_args
+    assert 'APP_HTTP_PROXY_URL="http://${APP_PROXY_URL#*://}"' in open_args
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        assert f'--env "{key}=$APP_HTTP_PROXY_URL"' in open_args
+    for key in ("ALL_PROXY", "all_proxy"):
+        assert f'--env "{key}=$APP_PROXY_URL"' in open_args
+    for key in ("NO_PROXY", "no_proxy"):
+        assert f'--env "{key}=$LOOPBACK"' in open_args
     assert "ChatGPT.app" in app_text, "App wrapper поддерживает фактическое имя ChatGPT.app"
     assert "CFBundleExecutable" in app_text, "App wrapper не предполагает executable Codex"
-    assert 'pkill -x "$APP_EXEC_NAME"' in app_text, "App wrapper завершает фактический executable, не только Codex"
+    assert 'pgrep -x "$APP_EXEC_NAME"' in app_text, "работающее приложение требует штатного перезапуска"
+    assert 'tell application id' not in app_text and 'pkill -x' not in app_text
+    assert "Заверши его штатно" in app_text
 
 
 def test_install_marker_gate_foreign_not_touched(monkeypatch, tmp_path):
