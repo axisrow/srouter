@@ -309,6 +309,29 @@ TLS при чистом connect → **DPI/потери на пути**. Поро
 `~/Library/Logs/srouter-watchdog.status.jsonl` (поле `segment`). Env-ручки:
 `SROUTER_WATCHDOG_DEGRADED_{COOLDOWN,CONFIRM}`, `SROUTER_WATCHDOG_TUNNEL_FAIL_RATE`.
 
+## ChatGPT.app из Dock и чаты durable (#468)
+
+Системный SOCKS обслуживает Chromium. За WebSocket чата `durable` в ChatGPT.app
+26.1209.22210 отвечает NodeService. Если при открытии истории он пытается
+подключиться напрямую, для zsh доступна отдельная настройка.
+
+```sh
+srouter wrappers chatgpt-env install
+srouter wrappers chatgpt-env status
+```
+
+Команда сохраняет существующий `~/.zshrc` в `~/.zshrc.srouter-backup-*` и добавляет
+один блок. Он проверяет `CODEX_SHELL=1`, точную команду чтения окружения и путь
+непосредственного родителя `/Applications/ChatGPT.app/Contents/MacOS/ChatGPT`.
+Только этот запрос получает `NODE_USE_ENV_PROXY=1` и HTTP(S)-прокси
+`http://127.0.0.1:10808` с исключением для loopback. Приложение может передать
+переменные дочерним процессам. Настройки Dock, launchd, AO, Claude и CLI сохраняются.
+
+Выйдите через ⌘Q и откройте оригинал из Dock. Проверьте историю и повторное
+соединение. `status` проверяет только блок. После обновления приложения команда
+запроса может измениться. Для отката выполните `srouter wrappers chatgpt-env uninstall`
+и снова запустите приложение. Изменённый вручную блок требует ручной проверки.
+
 ## Изоляция Codex: PF kill-switch + SOCKS5-wrappers
 
 Codex (CLI и App) нестабилен через privoxy (8118, HTTP-CONNECT) — тот портит WebSocket-стриминг →
@@ -346,8 +369,8 @@ binary/exec.LookPath), поэтому границей служит именно
   shell-функция `codex()` зовёт его по абсолютному пути — привычный `codex …` сохранён.
 - **`~/bin/codex-app-proxy`** — резервный wrapper App: `open -na Codex.app --args
   --proxy-server=socks5://...` (Chromium flag; env не дублирует). Нужен только как ручной
-  workaround, если системный SOCKS почему-то нельзя починить/включить — **обычный запуск из
-  Dock работает штатно**: Chromium-оболочка ChatGPT.app/Codex.app читает СИСТЕМНЫЙ macOS SOCKS
+  workaround, если системный SOCKS почему-то нельзя починить/включить. При запуске из
+  Dock Chromium-оболочка ChatGPT.app/Codex.app читает СИСТЕМНЫЙ macOS SOCKS
   активного network service (`networksetup -getsocksfirewallproxy`), а не launchctl gui-env.
   Если Chromium течёт мимо прокси при живом Dock-запуске, причина почти всегда — выключенный/
   неверный системный SOCKS, а не отсутствие `--proxy-server`: `srouter doctor` покажет её явно
@@ -888,6 +911,24 @@ data → no note (fail-open). Full breakdown — `srouter netprobe report`; fore
 `~/Library/Logs/srouter-watchdog.status.jsonl` (`segment` field). Env knobs:
 `SROUTER_WATCHDOG_DEGRADED_{COOLDOWN,CONFIRM}`, `SROUTER_WATCHDOG_TUNNEL_FAIL_RATE`.
 
+## ChatGPT.app from the Dock and durable chats (#468)
+
+Chromium uses the macOS SOCKS setting. In ChatGPT.app 26.1209.22210, NodeService
+handles the `durable` WebSocket. If it connects directly while loading history,
+zsh users can opt in with `srouter wrappers chatgpt-env install`.
+
+The command backs up an existing `~/.zshrc` to `~/.zshrc.srouter-backup-*` and adds
+one block. It requires `CODEX_SHELL=1`, the exact environment query and the direct
+parent executable `/Applications/ChatGPT.app/Contents/MacOS/ChatGPT`. Only this query
+gets `NODE_USE_ENV_PROXY=1` and HTTP(S) proxy `http://127.0.0.1:10808` with loopback
+excluded. App children can inherit these variables. Dock, launchd, AO, Claude and
+CLI settings stay unchanged.
+
+Quit with ⌘Q, open the original app from the Dock and verify history and reconnection.
+`srouter wrappers chatgpt-env status` checks the block only. App updates can change
+the query. To roll back, run `srouter wrappers chatgpt-env uninstall` and relaunch.
+Manually edited blocks require inspection.
+
 ## Codex isolation: PF kill-switch + SOCKS5 wrappers
 
 Codex (CLI and App) is unstable through privoxy (8118, HTTP-CONNECT) — it corrupts WebSocket
@@ -928,8 +969,8 @@ optimization (they route traffic through the right channel without relying on th
   interactive zsh a shell function `codex()` calls it by absolute path — the familiar `codex …` stays.
 - **`~/bin/codex-app-proxy`** — fallback App wrapper: `open -na Codex.app --args
   --proxy-server=socks5://...` (Chromium flag; no env duplication). Only needed as a manual
-  workaround if the system SOCKS can't be fixed/enabled for some reason — **launching from the
-  Dock icon works normally**: ChatGPT.app/Codex.app's Chromium shell reads the SYSTEM macOS SOCKS
+  workaround if the system SOCKS can't be fixed/enabled. On a Dock launch,
+  ChatGPT.app/Codex.app's Chromium shell reads the SYSTEM macOS SOCKS
   proxy of the active network service (`networksetup -getsocksfirewallproxy`), not launchd
   gui-env. If Chromium leaks direct traffic on a normal Dock launch, the cause is almost always a
   disabled/wrong system SOCKS endpoint, not a missing `--proxy-server`: `srouter doctor` names it
