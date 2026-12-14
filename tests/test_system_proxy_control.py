@@ -742,6 +742,37 @@ def test_status_under_vpn_resolves_all_services_with_explicit_fallback_detail():
     assert "VPN" in st["detail"] and "HitVPN" in st["detail"] and "fastvpn" in st["detail"]
 
 
+def test_vpn_effective_socks_is_separate_from_saved_services(monkeypatch, capsys):
+    import srouter_cli
+
+    vpn = VpnServiceRunner()
+    vpn.socks["Wi-Fi"].update(enabled=True, server="127.0.0.1", port=10808)
+    config = system_proxy_control.status(runner=vpn)
+    assert not config["target"]  # Только у физической службы корректный SOCKS.
+
+    def snapshot(out, rc=0):
+        def run(cmd, timeout):
+            assert cmd == ["/usr/sbin/scutil", "--proxy"]
+            return {"out": "<dictionary> {\n" + out + "\n}", "rc": rc}
+        return run
+
+    missing = snapshot("  HTTPEnable : 1")
+    note = system_proxy_control.vpn_socks_note(config, runner=missing)
+    assert "Wi-Fi" in note and "ipsec0" in note and "не показывает активного SOCKS" in note
+    assert "repair" not in note and "напрямую" not in note
+    enabled = "  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : "
+    assert system_proxy_control.vpn_socks_note(config, runner=snapshot(enabled + "10808")) == ""
+    assert "другой SOCKS" in system_proxy_control.vpn_socks_note(config, runner=snapshot(enabled + "1080"))
+    assert "Не удалось" in system_proxy_control.vpn_socks_note(config, runner=snapshot("", rc=1))
+    assert not system_proxy_control.vpn_socks_note({**config, "interface": "en0"}, runner=missing)
+    assert not system_proxy_control.vpn_socks_note({**config, "status": "unknown"}, runner=missing)
+
+    monkeypatch.setattr(system_proxy_control, "status", lambda **kw: config)
+    monkeypatch.setattr(srouter_cli, "make_privileged_runner", lambda *args: missing)
+    assert srouter_cli.cmd_system_proxy(SimpleNamespace(system_proxy_action="status")) == 1
+    assert note in capsys.readouterr().out
+
+
 def test_status_target_under_vpn_requires_all_services():
     """#439 + конвергенция: какой сервис primary — из networksetup не видно, поэтому target
     только когда наш endpoint включён на ВСЕХ (Wi-Fi + оба VPN; частичная настройка ≠
