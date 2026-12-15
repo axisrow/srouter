@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,7 +40,17 @@ def _daemon(binary, root):
                 if info.get("pid") == child.pid and info.get("port") == port:
                     base = f"http://127.0.0.1:{port}"
                     if ao_proxy.codex_proxy(base_url=base, timeout=1)["ok"]:
-                        yield base
+
+                        def _stop() -> None:
+                            if child.poll() is None:
+                                child.terminate()
+                                try:
+                                    child.wait(timeout=12)
+                                except subprocess.TimeoutExpired:
+                                    child.kill()
+                                    child.wait(timeout=3)
+
+                        yield SimpleNamespace(base=base, stop=_stop)
                         return
                 time.sleep(0.1)
             pytest.fail("AO lab readiness timeout")
@@ -60,12 +71,20 @@ def test_codex_setting_persists_without_changing_scm():
     assert Path("/private/tmp") in binary.parents and binary.name == "ao"
     with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="ao-test-") as directory:
         root = Path(directory)
-        with _daemon(binary, root) as base:
+        with _daemon(binary, root) as lab:
+            base = lab.base
             assert ao_proxy.codex_proxy(base_url=base)["status"] == "unset"
             assert ao_proxy.codex_proxy("sync", base_url=base)["changed"]
             assert not ao_proxy.codex_proxy("sync", base_url=base)["changed"]
             assert ao_proxy._current_scm_proxy(base, 1) == ("", "")
-        with _daemon(binary, root) as base:
+            # Потеря связи: живой демон останавливается — ручка не бросает и not_running.
+            lab.stop()
+            assert ao_proxy.codex_proxy(base_url=base) == {"ok": False, "status": "not_running"}
+            assert ao_proxy.codex_proxy("sync", base_url=base) == \
+                {"ok": False, "status": "not_running"}
+        with _daemon(binary, root) as lab:
+            base = lab.base
+            # Новая сессия: настройка пережила рестарт демона; SCM по-прежнему не тронут.
             assert ao_proxy.codex_proxy(base_url=base)["status"] == "configured"
             assert ao_proxy.codex_proxy("clear", base_url=base)["changed"]
             assert ao_proxy.codex_proxy(base_url=base)["status"] == "unset"

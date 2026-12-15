@@ -33,9 +33,11 @@ Env-override (more-options-better, канон SROUTER_VSCODE_SETTINGS):
 
 Это dashboard-модуль, НЕ root-helper (там свой stdlib-only паритет — shared-код не тащить).
 """
+import http.client
 import json
 import os
 import re
+import socket
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -122,11 +124,20 @@ def _request(method, url, *, body=None, timeout=TIMEOUT):
             return {"status": resp.status, "data": parsed, "err": ""}
     except urllib.error.HTTPError as exc:
         return {"status": exc.code, "data": None, "err": f"http_{exc.code}"}
+    except http.client.HTTPException:
+        # Оборванный ответ (IncompleteRead и родня): тело не дочитано, но запрос мог
+        # дойти — результат записи неизвестен, уточняет повторное чтение, не повтор.
+        return {"status": None, "data": None, "err": "incomplete_response"}
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            # Таймаут ПОСЛЕ отправки запроса: демон мог применить запись — неизвестно.
+            return {"status": None, "data": None, "err": "timeout"}
         refused = isinstance(reason, ConnectionRefusedError) or "Refused" in str(reason or "")
         return {"status": None, "data": None,
                 "err": "connection_refused" if refused else str(reason or exc)}
+    except (TimeoutError, socket.timeout):
+        return {"status": None, "data": None, "err": "timeout"}
     except OSError as exc:
         return {"status": None, "data": None, "err": str(exc)[:150] or exc.__class__.__name__}
 
@@ -140,8 +151,26 @@ def _current_scm_proxy(base, timeout):
     return str(data.get("scmProxyUrl") or ""), ""
 
 
+def _safe_proxy(value):
+    """Обезличенный адрес посредника (userinfo/путь/query/фрагмент сняты). None при
+    недоступности proxy_routes (ленивый импорт: модуль обязан жить без config-цепочки)."""
+    try:
+        from proxy_routes import safe_proxy
+        return safe_proxy(value)
+    except (ImportError, SystemExit):  # noqa: BLE001 — деградация до «url не показан»
+        return None
+
+
 def codex_proxy(action="status", *, base_url=None, timeout=TIMEOUT):
-    """Ручной выбор прокси AO Codex. Не меняет SCM, чужой URL и старые версии AO."""
+    """Ручной выбор прокси AO Codex. Не меняет SCM, чужой URL и старые версии AO.
+
+    Статусы отчёта: configured/unset (наше значение, url приложен), foreign (чужое,
+    обезличенный url приложен, без изменений), unsupported (старый AO), invalid_response,
+    not_running (демон недоступен: нет running.json или порт закрыт), unavailable
+    (API не отвечает штатно), invalid_local_api, patch_failed, verification_failed,
+    write_unconfirmed (ответ PATCH оборван или таймаут после отправки — запись МОГЛА
+    примениться; слепой повтор запрещён, результат уточняет ручная сверка status).
+    """
     if action not in ("status", "sync", "clear"):
         raise ValueError("unknown Codex proxy action")
     base = base_url or _daemon_base_url()
@@ -153,24 +182,35 @@ def codex_proxy(action="status", *, base_url=None, timeout=TIMEOUT):
 
     def read():
         response = _request("GET", base + SETTINGS_PATH, timeout=timeout)
+        if response["err"] == "connection_refused":
+            return "not_running", None
         settings = response["data"]
         if response["status"] != 200 or not isinstance(settings, dict):
-            return "unavailable"
-        return codex_proxy_status(settings)
+            return "unavailable", None
+        value = settings.get("codexProxyUrl")
+        return codex_proxy_status(settings), value if isinstance(value, str) else None
 
-    current = read()
+    current, value = read()
     if current not in ("configured", "unset"):
-        return {"ok": False, "status": current}
+        report = {"ok": False, "status": current}
+        if current == "foreign" and value is not None:
+            sanitized = _safe_proxy(value)  # настройка отдельно от вердикта, без секретов (#467)
+            if sanitized is not None:
+                report["url"] = sanitized
+        return report
     expected = "configured" if action == "sync" else "unset"
     if action == "status" or current == expected:
-        return {"ok": True, "status": current, "changed": False}
+        return {"ok": True, "status": current, "changed": False, "url": value}
     response = _request("PATCH", base + CODEX_PROXY_PATH,
                         body={"url": PROXY if action == "sync" else ""}, timeout=timeout)
+    if response["err"] in ("incomplete_response", "timeout"):
+        return {"ok": False, "status": "write_unconfirmed"}
     if response["status"] != 200:
         return {"ok": False, "status": "patch_failed"}
-    if read() != expected:
+    current, value = read()
+    if current != expected:
         return {"ok": False, "status": "verification_failed"}
-    return {"ok": True, "status": expected, "changed": True}
+    return {"ok": True, "status": expected, "changed": True, "url": value}
 
 
 def desired_url(github_status=None):

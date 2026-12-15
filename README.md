@@ -613,10 +613,24 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 | `srouter ao-codex-proxy clear` | Очищает совпадающий адрес. Новые процессы снова наследуют окружение. |
 
 Старый AO сообщает `unsupported`. Чужой адрес даёт `foreign` и остаётся без
-изменений. Настройка SCM, Claude, обычный Codex CLI и уже запущенные сессии
-не переключаются. Существующий daemon может пережить перезапуск клиента.
-Перед миграцией проверьте связь в новой сессии и сохраните независимый способ
-вернуть предыдущие настройки. Не запускайте проверку на рабочем профиле AO.
+изменений — в отчёте виден только обезличенный адрес (userinfo, путь и query сняты).
+Недоступный демон даёт `not_running`. Оборванный ответ или таймаут после отправки
+PATCH — `write_unconfirmed`: результат записи неизвестен, слепого повтора нет,
+результат уточняет повторный `status`. Настройка SCM, Claude, обычный Codex CLI и
+уже запущенные сессии не переключаются. Существующий daemon может пережить
+перезапуск клиента. Перед миграцией проверьте связь в новой сессии и сохраните
+независимый способ вернуть предыдущие настройки. Не запускайте проверку на рабочем
+профиле AO.
+
+Границы проверки (#467): команда показывает только НАСТРОЙКУ демона. Раздельно
+смотреть процессы (app-server, daemon, tools, helpers), фактические соединения и
+подтверждённые назначения — зона аудита `srouter proxy-*` (#466/#471): аудит и
+`SYN_SENT` подтверждают попытку, но не блокировку до первого пакета. Лаборатория
+(см. tests/macos/README.md) проверяет только чтение, запись и переживание
+настройкой рестарта демона — НЕ наследование её процессом: форк при запуске новых
+детей Codex подставляет настроенный URL в HTTP(S)_PROXY/ALL_PROXY и зажимает
+NO_PROXY до loopback (`CodexProxy.Apply` в коде форка), но живая доставка и
+поведение Codex при отказе туннеля на этой машине не воспроизводились.
 
 ## Тумблер `srouter go-proxy` (2026-09-30)
 
@@ -1237,8 +1251,22 @@ config wholesale.
 With a compatible AO daemon, `srouter ao-codex-proxy status` reads the Codex
 setting, `sync` applies the local SOCKS5h endpoint, and `clear` removes a matching
 endpoint. Both writes verify the result. Foreign settings and older daemons are
-left untouched. Only new Codex processes see the change. The independent SCM
-proxy, Claude and running sessions keep their own configuration.
+left untouched; a foreign value is shown sanitized only (userinfo, path and query
+stripped). A daemon that is down reports `not_running`; a truncated response or a
+timeout after the PATCH was sent reports `write_unconfirmed` — the write result is
+unknown, there is no blind retry, re-run `status` to confirm. Only new Codex
+processes see the change. The independent SCM proxy, Claude and running sessions
+keep their own configuration.
+
+Check boundaries (#467): the command shows the daemon SETTING only. Processes
+(app-server, daemon, tools, helpers), actual connections and confirmed
+destinations are the `srouter proxy-*` audit's job (#466/#471) — audit records and
+`SYN_SENT` prove an attempt, not first-packet blocking. The lab (see
+tests/macos/README.md) verifies only reading, writing and restart persistence of
+the setting — NOT that a new Codex process inherits it: the fork injects the
+configured URL into HTTP(S)_PROXY/ALL_PROXY and pins NO_PROXY to the loopback for
+new Codex children (`CodexProxy.Apply` in the fork's source), but live delivery
+and Codex behavior when the tunnel is down were not reproduced here.
 
 ## The `srouter go-proxy` toggle (2026-09-30)
 
