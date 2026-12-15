@@ -37,26 +37,29 @@ _DEFAULT_ANTHROPIC_HOST = "api.anthropic.com"
 def _read_endpoint_config():
     """Читает ANTHROPIC_BASE_URL + NO_PROXY из всех источников (#129).
 
-    Источники (по приоритету): shell env → ~/.claude/settings.json env → launchctl getenv.
+    Claude Code применяет env из ~/.claude/settings.json поверх унаследованного окружения.
+    Для каждого ключа берём строку из файла (в том числе пустую), затем shell env,
+    затем launchctl getenv (для ANTHROPIC_BASE_URL и NO_PROXY).
     Managed/local/project settings scopes (Claude Code docs) — НЕ покрыты: srouter не имеет доступа
     к этим scope'ам из Doctor. Если ни один источник не задан → source="default" (предполагаем
     стандартный api.anthropic.com).
     Возвращает {base_url, no_proxy, source}. Не бросает.
     """
     import claude_proxy
-    # settings.json env
     data = claude_proxy._load()
-    env = data.get("env", {}) if isinstance(data, dict) else {}
-    # launchctl getenv (gui-домен) — фолбэк если shell/settings пусты.
+    file_env = data.get("env") if isinstance(data, dict) else None
+    env = ({key: value for key, value in file_env.items() if isinstance(value, str)}
+           if isinstance(file_env, dict) else {})
     lc_base = sys_probe.run(["/bin/launchctl", "getenv", "ANTHROPIC_BASE_URL"], timeout=3)
     lc_base_val = (lc_base.get("out") or "").strip() if not lc_base.get("timeout") else ""
     lc_noproxy = sys_probe.run(["/bin/launchctl", "getenv", "NO_PROXY"], timeout=3)
     lc_noproxy_val = (lc_noproxy.get("out") or "").strip() if not lc_noproxy.get("timeout") else ""
-    base = os.environ.get("ANTHROPIC_BASE_URL", "") or env.get("ANTHROPIC_BASE_URL", "") or lc_base_val
-    no_proxy = os.environ.get("NO_PROXY", "") or env.get("NO_PROXY", "") or lc_noproxy_val
-    no_proxy += "," + (os.environ.get("no_proxy", "") or env.get("no_proxy", ""))
-    source = ("shell" if os.environ.get("ANTHROPIC_BASE_URL")
-              else "settings.json" if env.get("ANTHROPIC_BASE_URL")
+    shell_base = os.environ.get("ANTHROPIC_BASE_URL", "")
+    base = env.get("ANTHROPIC_BASE_URL", shell_base or lc_base_val)
+    no_proxy = env.get("NO_PROXY", os.environ.get("NO_PROXY") or lc_noproxy_val)
+    no_proxy += "," + env.get("no_proxy", os.environ.get("no_proxy", ""))
+    source = ("settings.json" if "ANTHROPIC_BASE_URL" in env
+              else "shell" if shell_base
               else "launchctl" if lc_base_val
               else "default")
     return {"base_url": base, "no_proxy": no_proxy, "source": source}
@@ -69,10 +72,9 @@ def _host_in_no_proxy(host, no_proxy):
     Чистая функция: вынесена, чтобы _endpoint_override_check и _endpoint_direct_override (#329)
     разделили ОДНО определение членства (не два расходящихся парсера).
     """
-    return any(
-        h.strip() and (host == h.strip() or host.endswith("." + h.strip()))
-        for h in no_proxy.split(",")
-    )
+    host = host.lower().rstrip(".")
+    domains = (entry.strip().lower().strip(".") for entry in no_proxy.split(","))
+    return any(domain and (host == domain or host.endswith("." + domain)) for domain in domains)
 
 
 def _endpoint_direct_override():

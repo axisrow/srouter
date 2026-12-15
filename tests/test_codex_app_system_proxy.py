@@ -72,18 +72,14 @@ NETWORK_PROCESS_2 = (
 )
 
 
-def test_chromium_check_down_when_one_network_pid_socks_and_other_external(monkeypatch):
-    """codex-review (Codex rescue, PR #314): два NetworkService PID одновременно (перезапуск/апдейт
-    App) — один держит SOCKS5, другой течёт external напрямую. Наличие ЛЮБОГО socks-сокета не должно
-    маскировать реальный direct-leak другого PID (mixed → down, не ok)."""
+def test_chromium_check_mixed_when_one_network_pid_socks_and_other_external(monkeypatch):
     ps_out = NETWORK_PROCESS + NETWORK_PROCESS_2
     lsof_out = _route("96016", "127.0.0.1:10808") + _route("96017", "8.8.8.8:443")
     monkeypatch.setattr(health.sys_probe, "run", _run(ps_out, lsof_out))
     monkeypatch.setattr(system_proxy_control, "status", lambda: _status(enabled=True))
     res = health._codex_app_chromium_proxy_check()
-    assert res["status"] == "down", (
-        f"один PID external ДОЛЖЕН давать down, даже если другой PID через SOCKS5; got {res}"
-    )
+    assert res["status"] == "mixed"
+    assert "96017" in res["detail"]
 
 
 def test_chromium_check_does_not_claim_system_socks_correct_when_status_unverified(monkeypatch):
@@ -156,21 +152,24 @@ def test_direct_verdict_when_snapshot_empty_and_no_flag(monkeypatch):
     assert res["status"] == "down", f"пустой снапшот + без флага = direct → down; got {res}"
     detail = res["detail"].lower()
     assert "codex-app-proxy" in detail, f"рецепт — обёртка: {res}"
-    assert "codex-app install" in detail, f"рецепт — Dock-launcher: {res}"
+    assert "~/bin/codex-app-proxy" in detail, f"рецепт — запуск оригинального приложения через wrapper: {res}"
     assert "system-proxy repair" not in detail, \
         f"repair именных сервисов пустой снапшот не чинит; got {res}"
 
 
-def test_direct_verdict_without_route_evidence(monkeypatch):
-    """Пустой снапшот + без флага → down даже без lsof-доказательства (idle): конфигурация
-    детерминирована — Chromium с пустым снапшотом и без флага пойдёт direct на первом
-    запросе. Config-level evidence, а не wall-clock (канон wall-clock-assert-is-not-the-invariant)."""
+def test_empty_snapshot_is_not_direct_evidence(monkeypatch):
     monkeypatch.setattr(health.sys_probe, "run",
                         _run_snap(NETWORK_PROCESS + MAIN_NOFLAG, lsof_out=""))
     monkeypatch.setattr(system_proxy_control, "status", lambda: _status(enabled=True))
     res = health._codex_app_chromium_proxy_check()
-    assert res["status"] == "down", f"пустой снапшот + без флага → down без lsof; got {res}"
-    assert "codex-app" in res["detail"].lower(), f"рецепт в detail: {res}"
+    assert res["status"] == "unknown"
+
+
+def test_empty_snapshot_cannot_override_live_socks(monkeypatch):
+    monkeypatch.setattr(health.sys_probe, "run", _run_snap(
+        NETWORK_PROCESS + MAIN_NOFLAG, _route("96016", "127.0.0.1:10808")))
+    result = health._codex_app_chromium_proxy_check()
+    assert result["status"] == "ok"
 
 
 def test_flag_present_on_empty_snapshot_routes_normally(monkeypatch):

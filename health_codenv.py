@@ -13,11 +13,11 @@ import time
 from urllib.parse import urlparse
 
 import sys_probe
-import codex_app_launcher
+import proxy_routes
 import system_proxy
 import system_proxy_control
 from install_lib import _LAUNCHCTL_SERVICE_NOT_FOUND, _launchd_domain, _launchd_is_loaded
-from health_constants import PRIVOXY_PORT, XRAY_PORT
+from health_constants import XRAY_PORT
 
 import health as _health_facade  # noqa: E402 — резолвит intra/inter-module вызовы через health для monkeypatch (канон #158)
 
@@ -31,7 +31,7 @@ __all__ = [
     "_CODENV_STDERR_TAIL_BYTES", "_codenv_default_stderr_path", "_codenv_stderr_tail",
     "_codenv_plist_is_managed", "_codenv_job_state", "_CODENV_RELOAD_SETTLE_WAIT",
     "_codenv_unloaded_is_persistent", "_codenv_job_check",
-    "_codex_app_proxy_check", "_app_pids_route", "_codex_app_chromium_proxy_check",
+    "_codex_app_proxy_check", "_codex_app_chromium_proxy_check",
     "_claude_app_proxy_check",
     "_gui_wrappers_check",
     "_gui_socks_residual_check",
@@ -149,8 +149,6 @@ _LAUNCHCTL_RESIDUAL_SOCKS_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                                   "http_proxy", "https_proxy", "all_proxy")
 
 # Абсолютные пути: launchd/GUI PATH их не содержит (канон проекта).
-LSOF = "/usr/sbin/lsof"
-PS = "/bin/ps"
 LAUNCHCTL = "/bin/launchctl"
 
 # ============================ #134: Desktop App proxy (launchctl getenv) ============================
@@ -781,532 +779,61 @@ def _codenv_job_check(runner=None, *, wait=_CODENV_RELOAD_SETTLE_WAIT):
 
 
 def _codex_app_proxy_check():
-    """ChatGPT.app (ЛЮБОЙ из двух независимых сетевых стеков) напрямую мимо туннеля → down DRIVER (issue #189, #189-follow-up).
-
-    Эмпирика (verify, lsof per-process): ChatGPT.app = Electron/Chromium-обёртка + отдельный Rust
-    app-server бинарник — ДВА независимых сетевых стека:
-      (а) Rust app-server (/Applications/ChatGPT.app/.../codex, basename "codex") — основной WS к
-          wss://chatgpt.com. НЕ уважает системный SOCKS (Rust reqwest без SystemConfiguration), берёт
-          ТОЛЬКО env SOCKS5 из launchd gui-домена (codenv LaunchAgent).
-      (б) Chromium network-service helper (comm — полный путь ВНУТРИ .app/-бандла, например
-          ".../Codex Framework.framework/Versions/<ver>/Helpers/Codex (Service).app/Contents/MacOS/
-          Codex (Service)", basename ≠ "codex") — Chromium-подпроцесс UI/telemetry. Читает системные
-          прокси-настройки по-своему (не всегда через launchctl gui-env напрямую) и может течь мимо
-          прокси НЕЗАВИСИМО от Rust-стека.
-    Живая эмпирика (эта сессия, воспроизведено дважды включая после Cmd+Q restart): lsof по PID
-    Chromium network-service helper показал ~37 TCP-сокетов в SYN_SENT, ВСЕ напрямую (192.168.1.x /
-    китайский мобильный IPv6), НИ ОДИН не шёл через 127.0.0.1:10808/8118 — при этом launchctl getenv
-    в тот же момент показывал корректный socks5h://127.0.0.1:10808. Это ровно симптом UI
-    net::ERR_CONNECTION_TIMED_OUT (GFW режет прямой путь): Chromium-стек течёт мимо прокси
-    НЕЗАВИСИМО от того, что Rust-стек (или его отсутствие) может быть исправен.
-
-    Регрессия до фикса: детект App-PID требовал `_is_codex_binary_comm(comm) AND _is_codex_app_comm(comm)`
-    — basename-условие (_is_codex_binary_comm) матчит ТОЛЬКО "codex"/"codex-<arch>-apple-darwin", что
-    отсекает Chromium helper целиком (basename "Codex (Service)" ≠ "codex"). Если на машине Rust
-    app-server не запущен отдельным процессом (или ещё не стартовал), единственный процесс ChatGPT.app
-    в ps — этот helper → AND-условие давало app_pids=[] → ложный status="unknown" "App не запущен",
-    хотя стек явно активен и течёт мимо прокси (verify-dont-guess: проверено эмпирически regex'ами
-    на реальных comm-строках, не гипотеза).
-
-    Решение: убрали _is_codex_binary_comm из ЭТОГО детект-пути — App-PID матчится ТОЛЬКО по
-    _is_codex_app_comm (path-сегмент /ChatGPT.app/ или /Codex.app/, канон health_codex.py). Это НЕ
-    расширяет TUI/CLI-чек _codex_proxy_probe (там basename-условие остаётся — он различает CLI-codex
-    от прочих процессов вне .app-бандла, где path-сегмент неприменим).
-    Trade-off осознан: путь /ChatGPT.app/ содержит МНОГО helper-типов (GPU-process, storage-service,
-    crashpad и т.п.), не все из них обязаны использовать прокси (например GPU-process рисует UI
-    локально). Различить подтип надёжно без ps args (comm не отдаёт --type=/--utility-sub-type=)
-    нельзя — а расширять сам `ps` вызов на args ради одного chatgpt-специфичного чека не оправдано.
-    Поэтому НЕ репортим down по самому факту наличия helper-процесса — down/warn ставится ТОЛЬКО
-    когда lsof РЕАЛЬНО показывает non-proxied external сокет у хотя бы одного App-related PID
-    (см. _app_pids_route) — то же правило, что уже было для Rust-стека. GPU/storage helper без
-    сетевой активности просто не даст external-сокетов → не заматчится ни в один из трёх сетов
-    (external/socks/privoxy) → чек остаётся unknown/idle для него, false-positive не возникает.
-
-    Чек: (1) App-related PID активны (ps по _is_codex_app_comm, ЛЮБОЙ helper внутри .app/-бандла);
-    (2) gui-env через _read_gui_proxy_env (контракт 2026-10-07: пустой gui-env — НОРМА, ambient
-    не сеется, «codenv не загружен» диагнозом не является); (3) реальный runtime-маршрут через
-    _app_pids_route (lsof) — verdict по факту маршрута, не по конфигу.
-      status="down"    — App-PID реально держат external-сокеты (прямой egress; GFW порвёт
-                         chatgpt.com) — независимо от gui-env. Рецепт — wrapper запуска App
-                         (env-прокси точечно), НЕ reinstall codenv (#403 review);
-      status="warn"    — маршрут через privoxy 8118 (рвёт long-lived WS #120);
-      status="ok"      — маршрут через SOCKS5 10808 (env задан точечно, wrapper);
-      status="unknown" — App не запущен, lsof недоступен/маршрут недоказуем (idle) — info-only
-                         (fail-closed). #362 п.3: «не запущен» — не деградация.
-    App-PID здесь, НЕ в _codex_proxy_probe (TUI-чек исключил App-PID, чтобы не давать ложный mixed/down
-    на нерелевантном PID — баг «❌ на VSCode PID 56748»).
-    """
-    # 1. App-related процессы активны? Матч ТОЛЬКО по path-сегменту .app/ (_is_codex_app_comm) —
-    # НЕ требуем basename=="codex" здесь: Chromium network-service helper (basename ≠ "codex") тоже
-    # App-related и тоже может течь мимо прокси (см. докстринг выше, регрессия #189-follow-up).
-    r = sys_probe.run([PS, "-axo", "pid=,comm="], timeout=3)
-    if r.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout ps"}
-    app_pids = []
-    app_kinds = {}
-    for line in (r.get("out") or "").splitlines():
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        pid_s, comm = parts[0].strip(), parts[1].strip()
-        kind = _health_facade._codex_app_process_kind(comm)
-        if pid_s.isdigit() and kind:
-            app_pids.append(pid_s)
-            app_kinds[pid_s] = kind
-    if not app_pids:
-        return {"status": "unknown", "source": "n/a",
-                "detail": "ChatGPT.app/Codex.app не запущен — Rust app-server не активен"}
-
-    # 2. gui-env (codenv).
-    gui = _health_facade._read_gui_proxy_env()
-    if not gui.get("verifiable"):
-        return {"status": "unknown", "source": "n/a",
-                "detail": f"launchctl gui-env не отвечает — ручная проверка: "
-                          f"launchctl getenv gui/$(id -u) HTTPS_PROXY (App PID {','.join(app_pids)})"}
-    keys = gui.get("keys") or {}
-    pid_hint = f"PID {','.join(app_pids)}"
-    rust_pids = [p for p in app_pids if app_kinds.get(p) == "rust"]
-
-    if not keys:
-        if not rust_pids:
-            # codex-review (PR #314): gui-env пуст, но живы только Chromium/generic-helper PID —
-            # Rust app-server НЕ запущен. codenv нужен только Rust'у (Chromium берёт прокси из
-            # системного SOCKS, см. _codex_app_chromium_proxy_check) — не приписываем Rust'у.
-            # #362 п.3: «не запущен» — НЕ деградация (пользователь сам закрыл App / Rust ещё
-            # не спавнится): Rust-движок флапает при обычном открытии/закрытии ChatGPT.app,
-            # down здесь клепал пары пушей «+»/«−». Но прежде чем уйти в unknown — проверить
-            # сокеты оставшихся App-PID (cycle-review): generic (.app)-helper с внешним
-            # ESTABLISHED — доказанный обход прокси, и его не видит chromium-check (тот
-            # покрывает только NetworkService). lsof — тот же бюджет, что в socks_keys-ветке.
-            route = _app_pids_route(app_pids, app_kinds=app_kinds)
-            if route.get("external"):
-                ext = ",".join(sorted(route["external"]))
-                return {"status": "down", "source": "runtime",
-                        "detail": (f"ChatGPT.app helper НАПРЯМУЮ (PID {ext} держит external-сокеты; "
-                                   f"Rust app-server не запущен, gui-env codenv пуст — codenv для "
-                                   f"текущих процессов неприменим). Проверь системный SOCKS "
-                                   f"(srouter system-proxy repair) / wrapper запуска App")}
-            return {"status": "unknown", "source": "gui-env",
-                    "detail": (f"ChatGPT.app: Rust app-server не запущен (только non-rust "
-                               f"App-процессы, {pid_hint}), gui-env codenv пуст — codenv нужен только "
-                               f"Rust app-server, для текущих процессов неприменим, деградацией не "
-                               f"считается (#362). Если Chromium network-service течёт мимо прокси — "
-                               f"см. отдельный system-proxy check.")}
-        # Контракт 2026-10-07: gui-env пуст — НОРМА (ambient-прокси не сеется), «codenv не
-        # загружен» больше не диагноз. Verdict — по фактическому маршруту App-PID (lsof):
-        # SOCKS5 → ok (env задан точечно wrapper'ом), privoxy → warn (#120), external → down
-        # (реально напрямую), недоказуемо → unknown (fail-closed). Ревью #403: вечный down с
-        # рецептом «srouter install» на здоровой машине — reinstall того же unset-only агента
-        # ничего не меняет и никогда не гасит DRIVER.
-        route = _app_pids_route(app_pids, app_kinds=app_kinds)
-        if route.get("verifiable"):
-            if route.get("socks"):
-                return {"status": "ok", "source": "runtime",
-                        "detail": (f"ChatGPT.app Rust app-server через SOCKS5 (lsof PID "
-                                   f"{','.join(sorted(route['socks']))} -> 10808; gui-env пуст — "
-                                   f"ambient-прокси не сеется (контракт 2026-10-07), env задан "
-                                   f"точечно, {pid_hint})")}
-            if route.get("privoxy"):
-                pv = ",".join(sorted(route["privoxy"]))
-                return {"status": "warn", "source": "runtime",
-                        "detail": (f"ChatGPT.app Rust app-server через privoxy {PRIVOXY_PORT} "
-                                   f"(PID {pv}), не SOCKS5 — long-lived WS порвётся (#120). "
-                                   f"gui-env пуст по контракту (ambient не сеется) — проверь "
-                                   f"wrapper запуска App (~/bin/codex-app-proxy)")}
-            if route.get("external"):
-                ext = ",".join(sorted(route["external"]))
-                return {"status": "down", "source": "runtime",
-                        "detail": (f"ChatGPT.app App-процесс(ы) НАПРЯМУЮ (PID {ext} держат "
-                                   f"external-сокеты; gui-env пуст — контракт 2026-10-07, "
-                                   f"ambient-прокси не сеется). chatgpt.com за GFW напрямую "
-                                   f"недоступен: запусти App через wrapper (~/bin/codex-app-proxy) "
-                                   f"— env-прокси точечно, {pid_hint}")}
-        return {"status": "unknown", "source": "gui-env",
-                "detail": (f"gui-env пуст — норма контракта 2026-10-07 (ambient-прокси не сеется); "
-                           f"«codenv не загружен» диагнозом не является. Маршрут App-PID не "
-                           f"доказан (idle/сбой lsof, {pid_hint}) — ручная проверка: "
-                           f"lsof -nP -p {','.join(app_pids)}")}
-    socks_keys = {k: v for k, v in keys.items()
-                  if urlparse(v).scheme.lower() in {"socks", "socks5", "socks5h"}}
-    if socks_keys:
-        found = ", ".join(f"{k}={v}" for k, v in socks_keys.items())
-        # cycle-review #190 round 2: ok требует POSITIVE SOCKS5 evidence (route['socks']). gui-env SOCKS5
-        # ≠ live-маршрут App-PID: setenv не ретроактивен (stale App direct), либо App выбрал privoxy 8118,
-        # либо idle/нет ESTABLISHED, либо lsof сбой (rc≠0) — всё это НЕ ok (false-ok, round-1/2 finding).
-        route = _app_pids_route(app_pids, app_kinds=app_kinds)
-        if route.get("external"):
-            ext = ",".join(sorted(route["external"]))
-            external_by_kind = route.get("external_by_kind") or {}
-            chromium_ext = sorted(external_by_kind.get("chromium", set()))
-            rust_ext = sorted(external_by_kind.get("rust", set()))
-            if rust_ext:
-                # Rust app-server (/Resources/codex) сам держит external-сокет — только этот случай
-                # реально "STALE App" (setenv не ретроактивен).
-                return {"status": "down", "source": "runtime",
-                        "detail": (f"ChatGPT.app Rust app-server НАПРЯМУЮ (gui-env SOCKS5 есть, но App PID "
-                                   f"{ext} "
-                                   f"держит external-сокеты) — STALE App: запущен ДО codenv, setenv не ретроактивен. "
-                                   f"Полностью перезапусти ChatGPT.app (Cmd+Q из Dock, не закрыть окно). "
-                                   f"codenv gui-env: {found}")}
-            if chromium_ext:
-                return {"status": "down", "source": "runtime",
-                        "detail": (f"ChatGPT.app Chromium helper НАПРЯМУЮ (PID {','.join(chromium_ext)} "
-                                   f"держит external-сокеты; gui-env SOCKS5 есть) — App запущен без "
-                                   f"Chromium --proxy-server. Запусти через ~/bin/codex-app-proxy. "
-                                   f"codenv gui-env: {found}")}
-            # Ни rust, ни chromium — leak идёт от другого .app-helper (generic-kind, см.
-            # _codex_app_process_kind docstring). Не приписываем Rust/Chromium, чтобы не врать
-            # диагнозом на процесс, который к их стекам не относится.
-            return {"status": "down", "source": "runtime",
-                    "detail": (f"ChatGPT.app helper НАПРЯМУЮ (PID {ext} держит external-сокеты; "
-                               f"gui-env SOCKS5 есть) — процесс внутри .app-бандла течёт мимо прокси. "
-                               f"Полностью перезапусти ChatGPT.app (Cmd+Q из Dock, не закрыть окно). "
-                               f"codenv gui-env: {found}")}
-        if route.get("privoxy"):
-            pv = ",".join(sorted(route["privoxy"]))
-            return {"status": "warn", "source": "runtime",
-                    "detail": (f"ChatGPT.app Rust app-server через privoxy 8118 (PID {pv}), не SOCKS5 — "
-                               f"long-lived WS порвётся (#120). STALE App: перезапусти ChatGPT.app (Cmd+Q). "
-                               f"codenv gui-env: {found}")}
-        if not route.get("verifiable") or not route.get("socks"):
-            # lsof timeout/rc≠0 ИЛИ нет positive SOCKS5-сокета (idle/нет ESTABLISHED к 10808) —
-            # не можем доказать ok → unknown (fail-closed). gui-env SOCKS5 недостаточен.
-            return {"status": "unknown", "source": "runtime",
-                    "detail": (f"App-PID runtime-маршрут не подтверждён SOCKS5 (gui-env SOCKS5: {found}, "
-                               f"{pid_hint}, lsof socks={','.join(sorted(route.get('socks', set()))) or 'нет'}). "
-                               f"Ручная проверка: lsof -nP -p {','.join(app_pids)}")}
-        return {"status": "ok", "source": "runtime",
-                "detail": (f"ChatGPT.app Rust app-server через SOCKS5 (lsof PID {','.join(sorted(route['socks']))} "
-                           f"-> 10808, codenv gui-env: {found})")}
-    # gui-env задан, но без SOCKS5. privoxy-ключи в gui-домене = residual #340-эпохи
-    # (до-контрактный посев) — агент com.srouter.codenv вычистит их в ≤5 мин (контракт
-    # 2026-10-07: ambient не сеется). App спавнится с санитизованным env без прокси (ps eww,
-    # #340) — gui-env до него не доходит; реальный маршрут App-PID ловит runtime-ветка выше
-    # (lsof privoxy → warn #120). ok без runtime-доказательства не заявляем (fail-closed,
-    # cycle-review #190) → unknown (info-only). ЧУЖОЙ http-прокси (не наш URL) → warn как раньше
-    # (#120 класс риска: если App его унаследует, long-lived WS порвётся).
-    found = ", ".join(f"{k}={v}" for k, v in keys.items())
-    proxy_vals = {v for k, v in keys.items()
-                  if urlparse(v).scheme.lower() in {"http", "https", "socks", "socks5", "socks5h"}}
-    if proxy_vals and proxy_vals <= {_MANAGED_GUI_HTTP_PROXY_URL}:
-        # Managed privoxy gui-env — норма установки (#340), НО не short-circuit: runtime-маршрут
-        # App-PID классифицируем независимо от gui-env (Codex cycle-review P1) — иначе STALE App
-        # с прямым external-сокетом растворяется в info-only unknown, и doctor показывает общий
-        # ok при прямом egress (fail-closed нарушение). socks → ok (positive evidence), privoxy →
-        # warn (#120 WS), external → down (STALE App / прямой egress), без доказательств → unknown.
-        route = _app_pids_route(app_pids, app_kinds=app_kinds)
-        if route.get("verifiable"):
-            if route.get("socks"):
-                return {"status": "ok", "source": "runtime",
-                        "detail": (f"ChatGPT.app Rust app-server через SOCKS5 (lsof PID "
-                                   f"{','.join(sorted(route['socks']))} -> {XRAY_PORT}; managed "
-                                   f"privoxy gui-env #340, {pid_hint})")}
-            if route.get("privoxy"):
-                pv = ",".join(sorted(route["privoxy"]))
-                return {"status": "warn", "source": "runtime",
-                        "detail": (f"ChatGPT.app Rust app-server через privoxy {PRIVOXY_PORT} "
-                                   f"(PID {pv}) — long-lived WS порвётся (#120). Перезапусти "
-                                   f"ChatGPT.app (Cmd+Q) / проверь wrapper")}
-            if route.get("external"):
-                ext = ",".join(sorted(route["external"]))
-                return {"status": "down", "source": "runtime",
-                        "detail": (f"ChatGPT.app App-процесс(ы) НАПРЯМУЮ (PID {ext} держат "
-                                   f"external-сокеты; managed privoxy gui-env #340, {pid_hint}) — "
-                                   f"STALE App: перезапусти ChatGPT.app (Cmd+Q из Dock)")}
-        return {"status": "unknown", "source": "gui-env",
-                "detail": (f"gui-env = privoxy-ключи #340-эпохи ({found}, {pid_hint}) — residual "
-                           f"до-контрактной установки, агент com.srouter.codenv вычистит в ≤5 мин "
-                           f"(контракт 2026-10-07: ambient не сеется). Маршрут App-PID не доказан "
-                           f"(idle/сбой lsof) — ручная проверка: lsof -nP -p {','.join(app_pids)}. "
-                           f"SOCKS для CLI-codex — ~/bin/codex-srouter wrapper'ы точечно")}
-    return {"status": "warn", "source": "gui-env",
-            "detail": (f"ChatGPT.app Rust app-server через HTTP прокси без SOCKS5 ({found}, {pid_hint}) — "
-                       f"privoxy рвёт long-lived WS (#120). gui-env HTTP-прокси — residual/чужой "
-                       f"(ambient не сеется, контракт 2026-10-07): managed-агент вычистит в ≤5 мин; "
-                       f"для App — wrapper с точечным SOCKS5")}
-
-
-def _lsof_remote_host(line):
-    """Хост назначения из lsof-строки (IPv4 или [IPv6]); '' если не распарсили."""
-    m = re.search(r"->\s*(\[[^\]]+\]|[0-9A-Za-z.]+):", line)
-    return m.group(1) if m else ""
-
-
-def _is_private_peer(host):
-    """Локальное/приватное назначение ([::1], IPv6-ULA/link-local, rfc1918/link-local-v4) —
-    не GFW-путь (ревью #404: только-external down обязан считать только публичных пиров,
-    иначе ложный down на idle-сокетах локальных сервисов). Нераспарсенное → публичное
-    (fail-closed: сомнение трактуется в пользу down, не ok)."""
-    h = host.strip("[]").lower()
-    if not h:
-        return False
-    if ":" in h:  # IPv6
-        return h == "::1" or h.startswith("fe8") or h.startswith("fc") or h.startswith("fd")
-    parts = h.split(".")
-    if len(parts) != 4:
-        return False
-    a, b = parts[0], parts[1]
-    return ((a == "10") or (a == "192" and b == "168") or (a == "127")
-            or (a == "169" and b == "254")
-            or (a == "172" and b.isdigit() and 16 <= int(b) <= 31))
-
-
-def _app_pids_route(app_pids, *, app_kinds=None):
-    """Runtime-маршрут App-PID по lsof-сокетам (как _codex_proxy_probe, но для App-PID).
-
-    cycle-review #190 round 1/2: _codex_app_proxy_check не может полагаться только на gui-env (setenv
-    не ретроактивен → stale App). lsof по App-PID классифицирует РЕАЛЬНЫЙ маршрут: external-ESTABLISHED
-    (direct) / SOCKS5 10808 / privoxy 8118 (рвёт WS #120). ok требует positive SOCKS5 (round 2).
-    Ревью #404: non-loopback-назначения классифицируются — ПУБЛИЧНЫЕ пиры в `external`
-    (GFW-риск), приватные ([::1]/LAN/ULA) в `external_private` (не GFW-путь; вердикт down
-    по ним — ложный). Возвращает {external, external_private, socks, privoxy: set(pids),
-    external_by_kind, verifiable: bool}. timeout ИЛИ rc≠0 → verifiable=False
-    (сбой lsof ≠ доказательство маршрута → fail-closed unknown, не ok).
-    """
-    lr = sys_probe.run([LSOF, "-nP", "-p", ",".join(app_pids)], timeout=3)
-    if lr.get("timeout") or lr.get("rc") not in (0, None):
-        return {"external": set(), "external_private": set(), "socks": set(), "privoxy": set(),
-                "external_by_kind": {}, "verifiable": False}
-    external, socks, privoxy = set(), set(), set()
-    external_private, external_by_kind = set(), {}
-    for line in (lr.get("out") or "").splitlines():
-        if "TCP" not in line or "ESTABLISHED" not in line:
-            continue
-        fields = line.split()
-        pid = fields[1] if len(fields) > 1 else ""
-        if f"->127.0.0.1:{XRAY_PORT}" in line:
-            socks.add(pid)
-        elif f"->127.0.0.1:{PRIVOXY_PORT}" in line:
-            privoxy.add(pid)  # HTTP-прокси рвёт long-lived WS (#120)
-        elif "->127.0.0.1:" in line:
-            pass  # другой localhost-порт — вне вердикта (как прежде)
-        elif _is_private_peer(_lsof_remote_host(line)):
-            external_private.add(pid)  # приватный пир — не GFW-путь (ревью #404)
-        else:
-            external.add(pid)  # публичный external ESTABLISHED — direct, без localhost-прокси
-            kind = (app_kinds or {}).get(pid)
-            if kind:
-                external_by_kind.setdefault(kind, set()).add(pid)
-    return {"external": external, "external_private": external_private,
-            "socks": socks, "privoxy": privoxy,
-            "external_by_kind": external_by_kind, "verifiable": True}
+    """Проверять маршрут Rust независимо от Chromium и настроек launchd."""
+    observed = proxy_routes.snapshot()
+    result = proxy_routes.probe(("desktop",), "ChatGPT.app Rust app-server", observed=observed)
+    if not observed.pids("desktop"):
+        return result
+    if result["status"] in ("down", "mixed"):
+        result["detail"] += (". Закрой приложение штатно и запусти через wrapper "
+                              "~/bin/codex-app-proxy")
+    elif result["status"] == "unknown" and not observed.error:
+        gui = _health_facade._read_gui_proxy_env()
+        if any(value.startswith(("http://", "https://")) and value != _MANAGED_GUI_HTTP_PROXY_URL
+               for value in (gui.get("keys") or {}).values()):
+            result["status"] = "warn"
+            result["detail"] += ". В gui-env задан чужой HTTP-прокси"
+    return result
 
 
 def _claude_app_proxy_check():
-    """Claude.app (чат + Dispatch) напрямую мимо туннеля → down DRIVER (инцидент 2026-10-07).
-
-    Эмпирия (ps eww + lsof, 2026-10-07): Claude.app = Electron/Chromium. Chromium-стек
-    ИГНОРИРУЕТ env HTTP(S)_PROXY (с сеяным env сокеты оставались прямыми) — нужен argv
-    --proxy-server (wrapper ~/bin/claude-app); env при этом работает для Node-стороны
-    main-процесса (sessions-bridge/axios). Плечо — HTTP privoxy (Claude-приложения на
-    SOCKS5 ломаются, #127), НЕ SOCKS. Приложение, перезапущенное из Dock мимо wrapper'а,
-    идёт напрямую → GFW рвёт TLS → ERR_CONNECTION_CLOSED («Не удалось подключиться к
-    Claude» / Dispatch «Не удалось создать сессию») — инцидент повторялся дважды за день,
-    doctor молчал (чек был только для ChatGPT.app).
-
-    Чек (route-evidence, канон _codex_app_proxy_check/#403 — verdict по фактическому
-    маршруту lsof, не по конфигу; App-PID = path-сегмент /Claude.app/ — helper'ы тоже):
-      status="ok"      — маршрут через privoxy (канон плечо, wrapper);
-      status="warn"    — маршрут через SOCKS5 10808 (#127);
-      status="down"    — external-сокеты (прямой egress; GFW порвёт claude.ai);
-      status="unknown" — App не запущен / lsof недоступен / idle без ESTABLISHED
-                         (fail-closed; «не запущен» — не деградация, #362).
-    """
-    r = sys_probe.run([PS, "-axo", "pid=,comm="], timeout=3)
-    if r.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout ps"}
-    app_pids = []
-    for line in (r.get("out") or "").splitlines():
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        pid_s, comm = parts[0].strip(), parts[1].strip()
-        if pid_s.isdigit() and "/Claude.app/" in comm:
-            app_pids.append(pid_s)
-    if not app_pids:
-        return {"status": "unknown", "source": "n/a",
-                "detail": "Claude.app не запущен — проверять маршрут нечего"}
-    route = _app_pids_route(app_pids)
-    pid_hint = f"PID {','.join(app_pids)}"
-    if not route.get("verifiable"):
-        return {"status": "unknown", "source": "n/a",
-                "detail": (f"lsof недоступен — маршрут Claude.app недоказуем "
-                           f"(fail-closed; {pid_hint})")}
-    proxied = route.get("privoxy", set()) | route.get("socks", set())
-    public_ext = route.get("external", set())
-    if public_ext and not proxied:
-        # ТОЛЬКО публичный external (ни одного proxied-сокета) = App запущен мимо wrapper'а
-        # целиком — инцидент-класс (весь webview/bridge за GFW).
-        ext = ",".join(sorted(public_ext))
-        return {"status": "down", "source": "runtime",
-                "detail": (f"Claude.app НАПРЯМУЮ (PID {ext} держит external-сокеты; GFW порвёт "
-                           f"claude.ai → ERR_CONNECTION_CLOSED). Запускай через ~/bin/claude-app "
-                           f"(wrapper: env + --proxy-server; Chromium env игнорирует — эмпирия "
-                           f"2026-10-07; плечо privoxy {PRIVOXY_PORT} — #127). Перезапусти App "
-                           f"через wrapper")}
-    if public_ext:
-        # Mixed: основной трафик через прокси, но часть ПУБЛИЧНЫХ сокетов напрямую —
-        # известная app-internal утечка (remote-tools net.WebSocket игнорирует и env, и
-        # --proxy-server). НЕ driver: лечения у оператора нет до системного enforcement
-        # (PF fail-closed, follow-up) — вечный degraded на рабочей машине = анти-паттерн
-        # #403 и глушит /health 503-канал; info-only по прецеденту _codex_isolation_check
-        # (known_limitation в health.py). Detail называет ФАКТИЧЕСКОЕ плечо (ревью #404:
-        # «privoxy 8118» при socks-only миксе был ложным диагнозом).
-        shoulder = f"privoxy {PRIVOXY_PORT}" if route.get("privoxy") else "SOCKS5 10808"
-        ext = ",".join(sorted(public_ext))
-        pv = ",".join(sorted(proxied))
-        return {"status": "warn", "known_limitation": True, "source": "runtime",
-                "detail": (f"Claude.app частично проксирован (через {shoulder}; PID {pv}), "
-                           f"часть сокетов напрямую (PID {ext} — app-internal WebSocket, "
-                           f"игнорирует и env, и --proxy-server). Известная граница без "
-                           f"операторского лечения до системного enforcement (PF fail-closed "
-                           f"Anthropic-CIDR, follow-up) — info-only")}
-    if route.get("socks"):
-        sv = ",".join(sorted(route["socks"]))
-        return {"status": "warn", "source": "runtime",
-                "detail": (f"Claude.app через SOCKS5 10808 (PID {sv}) — Claude-приложения на "
-                           f"SOCKS5 ломаются (#127); лучше wrapper ~/bin/claude-app с privoxy "
-                           f"{PRIVOXY_PORT}")}
-    if route.get("privoxy"):
-        pv = ",".join(sorted(route["privoxy"]))
-        return {"status": "ok", "source": "runtime",
-                "detail": (f"Claude.app через privoxy {PRIVOXY_PORT} (PID {pv} — wrapper "
-                           f"~/bin/claude-app: env + --proxy-server для Chromium-стека)")}
-    if route.get("external_private"):
-        pv = ",".join(sorted(route["external_private"]))
-        return {"status": "unknown", "source": "runtime",
-                "detail": (f"Claude.app активен, но публичных/прокси-сокетов нет — только "
-                           f"локальные/приватные назначения (PID {pv}; не GFW-путь) — idle")}
-    return {"status": "unknown", "source": "runtime",
-            "detail": (f"Claude.app активен, прокси/external-сокеты не доказаны — idle "
-                       f"(переподключение; {pid_hint})")}
-
-
-# Chromium network-service подпроцесс ChatGPT.app/Codex.app — единственный сетевой стек
-# внутри Chromium-оболочки: --utility-sub-type=network.mojom.NetworkService (Chromium contract,
-# см. канон Chromium services). GPU-process/storage-service/renderer НЕ делают внешних запросов
-# по протоколу HTTP(S) — только NetworkService реально держит сокеты к chatgpt.com.
-_NETWORK_SERVICE_MARK = "--utility-sub-type=network.mojom.NetworkService"
-
-
-def _codex_app_effective_proxy_snapshot():
-    """Эффективный системный снапшот (scutil --proxy, canon system_proxy.py:95).
-    True = хоть что-то включено (включая PAC) — Chromium есть через что ходить;
-    False = снапшот ПУСТ (NE-VPN primary / ничего не включено) → Chromium direct;
-    None = нечитаем (timeout/формат) — fail-closed, вердикт по нему не строится."""
-    snap = system_proxy.status()
-    if snap.get("status") != "ok":
-        return None
-    return bool(snap.get("any_enabled"))
+    """Проверять в том числе частичный обход HTTP-прокси."""
+    result = proxy_routes.probe(("claude-app",), "Claude.app")
+    if result["status"] in ("down", "mixed"):
+        result["detail"] += ". Проверь запуск через ~/bin/claude-app"
+    # Исключение #404 касается только прямого выхода при работающем прокси. Два прокси — сбой (#476).
+    if result["status"] == "mixed" and result["has_direct"]:
+        result = {**result, "status": "warn", "known_limitation": True}
+    return result
 
 
 def _codex_app_chromium_proxy_check():
-    """ChatGPT.app Chromium NetworkService без прокси → down DRIVER (обычный запуск из Dock).
-
-    Живая регрессия (issue-обсуждение 2026-08-28): у Wi-Fi endpoint был сохранён верно
-    (127.0.0.1:10808), но SOCKS-канал был ВЫКЛЮЧЕН. Rust app-server (см. _codex_app_proxy_check)
-    уже шёл через launchd-env (codenv) и был здоров — но Chromium NetworkService подпроцесс
-    читает СИСТЕМНЫЙ macOS SOCKS активного network service, а не launchd gui-env, и уходил
-    напрямую. Старый doctor не видел системный SOCKS вообще и советовал `~/bin/codex-app-proxy`
-    (ручной wrapper с `--proxy-server`) — не тот контракт: обычный запуск из Dock ДОЛЖЕН работать
-    сам по себе, чинить нужно системный SOCKS, а не подменять способ запуска приложения.
-
-    Чек:
-      1. Chromium NetworkService процесс(ы) ChatGPT/Codex.app активны? (ps, matched по
-         `_NETWORK_SERVICE_MARK` в comm/args-строке И path-сегменту .app/, см. _is_codex_app_comm).
-         Нет процесса → unknown (info-only, GPU/storage/renderer helper без NetworkService не
-         матчится — верно unknown, не down, канон fail-closed).
-      2. Эффективный снапшот + ps-argv (контракт владельца 2026-11-05: ChatGPT.app = группа
-         Claude.app — только 10808, никогда direct): scutil-снапшот ПУСТ (system_proxy.status
-         any_enabled=False — NE-VPN primary HitVPN/VeePN опустошает снапшот, канон
-         hitvpn-ikev2-ephemeral-session-empties-proxy-snapshot) и main-процесс запущен БЕЗ
-         --proxy-server (Dock-запуск мимо wrapper) → Chromium пойдёт direct детерминированно,
-         независимо от lsof (config-level evidence, не wall-clock). Вердикт down DIRECT с
-         рецептом «обёртка ~/bin/codex-app-proxy или srouter wrappers codex-app install» —
-         НЕ ok по именным сервисам (system_proxy_control target=True при пустом снапшоте
-         врёт: named services настроены, а primary пуст) и НЕ «system-proxy repair»
-         (repair именных сервисов пустой снапшот не чинит). Снапшот нечитаем → ветка
-         пропускается (fail-closed), вердикт по маршруту.
-      3. Реальный runtime-маршрут (lsof): external ESTABLISHED → мимо прокси; socks к
-         127.0.0.1:XRAY_PORT → доказанный прокси-путь.
-      4. Если маршрут доказанно external — смотрим `system_proxy_control.status()`:
-         SOCKS-канал активного network service выключен/не тот endpoint → это и есть причина,
-         detail называет ИМЕННО её и предлагает `srouter system-proxy repair`.
-
-      status="ok"      — NetworkService активен, lsof доказывает SOCKS-маршрут;
-      status="down"    — direct доказан (пустой снапшот+без флага ИЛИ lsof external);
-      status="unknown" — NetworkService не активен ИЛИ маршрут не доказан (idle/lsof-сбой).
-    """
-    r = sys_probe.run([PS, "-axo", "pid=,args="], timeout=3)
-    if r.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout ps"}
-    network_pids = []
-    for line in (r.get("out") or "").splitlines():
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        pid_s, rest = parts[0].strip(), parts[1].strip()
-        if not pid_s.isdigit():
-            continue
-        if _NETWORK_SERVICE_MARK not in rest:
-            continue
-        if not _health_facade._is_codex_app_comm(rest):
-            continue
-        network_pids.append(pid_s)
-    if not network_pids:
-        return {"status": "unknown", "source": "n/a",
-                "detail": "ChatGPT.app/Codex.app Chromium network-service не активен"}
-
-    # Ветка 2: эффективный снапшот + ps-argv — ДО lsof (детерминированная конфигурация).
-    # Детектор --proxy-server единый с codex_app_launcher (канон detector-must-be-function,
-    # ревью #457; импорт без цикла: codex_app_launcher не импортирует health*).
-    has_flag = codex_app_launcher.app_argv_has_proxy_flag(r.get("out"))
-    if not has_flag:
-        snapshot = _codex_app_effective_proxy_snapshot()
-        if snapshot is False:
-            return {"status": "down", "source": "effective-snapshot",
-                    "detail": ("ChatGPT.app/Codex.app Chromium идёт напрямую: эффективный "
-                               f"системный снапшот ПУСТ (scutil --proxy — ни одного прокси, "
-                               f"NE-VPN primary опустошает снапшот), а процесс запущен БЕЗ "
-                               f"--proxy-server (Dock-запуск мимо wrapper). Рецепт: ~/bin/"
-                               f"codex-app-proxy или srouter wrappers codex-app install "
-                               f"(Dock-launcher)")}
-
-    route = _app_pids_route(network_pids)
-    if not route.get("verifiable"):
-        return {"status": "unknown", "source": "runtime",
-                "detail": f"lsof не подтвердил маршрут (PID {','.join(network_pids)})"}
-    # codex-review (PR #314): external проверяем ПЕРВЫМ. Два NetworkService PID одновременно
-    # (перезапуск/апдейт App) — один может держать SOCKS5, другой течь external напрямую; наличие
-    # ЛЮБОГО socks-сокета раньше маскировало реальный direct-leak другого PID (false-ok на mixed).
-    if not route.get("external"):
-        if route.get("socks"):
-            return {"status": "ok", "source": "runtime",
-                    "detail": (f"ChatGPT.app Chromium network-service через SOCKS5 "
-                               f"(lsof PID {','.join(sorted(route['socks']))} -> {XRAY_PORT})")}
-        return {"status": "unknown", "source": "runtime",
-                "detail": f"ChatGPT.app Chromium network-service активен, но нет доказанного маршрута "
-                          f"(idle, PID {','.join(network_pids)})"}
-
-    ext = ",".join(sorted(route["external"]))
-    sys_status = system_proxy_control.status()
-    if sys_status.get("status") == "ok" and not sys_status.get("target"):
-        socks = sys_status.get("socks") or {}
-        service = sys_status.get("service", "")
-        return {"status": "down", "source": "system-proxy",
-                "detail": (f"ChatGPT.app Chromium network-service идёт напрямую (PID {ext}) — "
-                           f"системный SOCKS-прокси {service} выключен/настроен неверно "
-                           f"(enabled={socks.get('enabled')}, {socks.get('server')}:{socks.get('port')}). "
-                           f"Почини: srouter system-proxy repair")}
-    if sys_status.get("status") != "ok":
-        # codex-review (adversarial-review, PR #314): status() сам не смог проверить системный SOCKS
-        # (unknown — нет default route/networksetup не читается) — НЕ заявляем "настроен корректно"
-        # (мы этого не знаем), не прячем совет по фиксу.
-        return {"status": "down", "source": "runtime",
-                "detail": (f"ChatGPT.app Chromium network-service идёт напрямую (PID {ext}); системный "
-                           f"SOCKS не удалось проверить ({sys_status.get('detail', 'unknown')}). "
-                           f"Проверь: srouter system-proxy status / repair")}
-    return {"status": "down", "source": "runtime",
-            "detail": (f"ChatGPT.app Chromium network-service идёт напрямую (PID {ext}), хотя "
-                       f"системный SOCKS настроен корректно — проверь вручную: "
-                       f"lsof -nP -p {','.join(network_pids)}")}
+    """Системный снимок объясняет сбой, фактический маршрут показывает сокет."""
+    observed = proxy_routes.snapshot()
+    result = proxy_routes.probe(("chromium",), "ChatGPT.app Chromium", observed=observed)
+    if result["status"] not in ("down", "mixed"):
+        return result
+    if not observed.app_proxy_flag:
+        system = system_proxy.status()
+        if system.get("status") == "ok" and system.get("any_enabled") is False:
+            # При VPN снимок scutil бывает пустым и при включённом SOCKS на Wi-Fi.
+            service = system_proxy_control.status()
+            socks = service.get("socks") or {}
+            if (service.get("status") == "ok" and service.get("service") == "Wi-Fi"
+                    and (service.get("interface") or "").startswith("en")
+                    and socks.get("enabled") is False
+                    and socks.get("server") == system_proxy_control.TARGET_SERVER
+                    and socks.get("port") == XRAY_PORT):
+                result["source"] = "wifi-socks-off"
+                result["detail"] += ". SOCKS для Wi-Fi выключен. Включи его через srouter system-proxy repair"
+                return result
+            result["detail"] += (". Эффективный системный прокси пуст. Проверь запуск "
+                                 "через ~/bin/codex-app-proxy после штатного перезапуска приложения")
+            return result
+    service = system_proxy_control.status()
+    if service.get("status") != "ok":
+        result["detail"] += ". Системный SOCKS не удалось проверить. srouter system-proxy status"
+    elif not service.get("target"):
+        result["detail"] += (f". Системный SOCKS {service.get('service', '')} выключен или задан неверно. "
+                             "Проверь srouter system-proxy repair")
+    return result

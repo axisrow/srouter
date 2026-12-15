@@ -353,9 +353,12 @@
         isolate_refreshed: "IPs refreshed", isolate_cancelled: "Cancelled (password dialog)", isolate_failed: "Isolation failed: {0}",
         proxy_panel_title: "Proxy", proxy_measure: "Check",
         proxy_col_consumer: "Consumer", proxy_col_configured: "configured",
-        proxy_col_effective: "actually working", proxy_col_where: "where",
+        proxy_col_effective: "first hop", proxy_col_where: "expected",
+        proxy_exit: "Xray exit", proxy_delivery: "delivery", proxy_delivered: "confirmed", proxy_processes: "Processes",
+        proxy_peer: "Connection", proxy_incomplete: "INCOMPLETE", proxy_channel: "Channel test",
+        proxy_unavailable: "Could not load the route audit",
         proxy_yes: "yes", proxy_no: "no", proxy_unknown: "?",
-        proxy_works: "working", proxy_broken: "not flowing", proxy_na: "—",
+        proxy_works: "confirmed", proxy_broken: "failed", proxy_na: "—",
         proxy_state_unknown: "unknown", proxy_mixed: "partial",
         proxy_foreign: "foreign value", proxy_mixed_state: "mixed settings",
         proxy_running_yes: "process alive", proxy_running_no: "process not found",
@@ -493,9 +496,12 @@
         isolate_refreshed: "IP обновлены", isolate_cancelled: "Отменено (диалог пароля)", isolate_failed: "Ошибка изоляции: {0}",
         proxy_panel_title: "Прокси", proxy_measure: "Проверить",
         proxy_col_consumer: "Потребитель", proxy_col_configured: "настроен",
-        proxy_col_effective: "физически работает", proxy_col_where: "куда",
+        proxy_col_effective: "первый переход", proxy_col_where: "ожидается",
+        proxy_exit: "выход Xray", proxy_delivery: "доставка", proxy_delivered: "подтверждена", proxy_processes: "Процессы",
+        proxy_peer: "Соединение", proxy_incomplete: "НЕПОЛНЫЕ ДАННЫЕ", proxy_channel: "Проверка канала",
+        proxy_unavailable: "Не удалось получить аудит маршрутов",
         proxy_yes: "да", proxy_no: "нет", proxy_unknown: "?",
-        proxy_works: "работает", proxy_broken: "не идёт", proxy_na: "—",
+        proxy_works: "подтверждён", proxy_broken: "сбой", proxy_na: "—",
         proxy_state_unknown: "неизвестно", proxy_mixed: "частично",
         proxy_foreign: "чужое значение", proxy_mixed_state: "разные значения",
         proxy_running_yes: "процесс жив", proxy_running_no: "процесс не найден",
@@ -633,7 +639,10 @@
         isolate_refreshed: "IP 已刷新", isolate_cancelled: "已取消（密码对话框）", isolate_failed: "隔离失败：{0}",
         proxy_panel_title: "代理", proxy_measure: "检测",
         proxy_col_consumer: "使用方", proxy_col_configured: "已配置",
-        proxy_col_effective: "实际可用", proxy_col_where: "去向",
+        proxy_col_effective: "第一跳", proxy_col_where: "预期",
+        proxy_exit: "Xray 出口", proxy_delivery: "请求结果", proxy_delivered: "已确认", proxy_processes: "进程",
+        proxy_peer: "连接", proxy_incomplete: "数据不完整", proxy_channel: "通道检查",
+        proxy_unavailable: "无法加载路由检查结果",
         proxy_yes: "是", proxy_no: "否", proxy_unknown: "?",
         proxy_works: "正常", proxy_broken: "不通", proxy_na: "—",
         proxy_state_unknown: "未知", proxy_mixed: "部分",
@@ -1634,15 +1643,15 @@
       var runMap = {
         ok: ['proxy_works', 'text-success'],
         down: ['proxy_broken', 'text-danger'],
-        warn: ['proxy_mixed', 'text-warning'],
-        mixed: ['proxy_mixed', 'text-warning'],
+        warn: ['proxy_mixed', 'text-warning-emphasis'],
+        mixed: ['proxy_mixed', 'text-warning-emphasis'],
         'n/a': ['proxy_na', 'text-secondary'],
         unknown: ['proxy_state_unknown', 'text-secondary']
       };
       var run = runMap[c.runtime] || runMap.unknown;
 
       // Расхождение «настроен, но не идёт» подсвечиваем строкой целиком — это главный сигнал.
-      var rowCls = (c.configured === true && c.runtime === 'down') ? ' class="table-danger"' : '';
+      var rowCls = c.mismatch || c.runtime === 'down' ? ' class="table-danger"' : '';
 
       var btn = '';
       if (c.manageable) {
@@ -1667,15 +1676,61 @@
       var detailRow = '';
       if (flat0) {
         var short0 = flat0.length > 160 ? flat0.slice(0, 160) + '…' : flat0;
-        detailRow = '<tr' + rowCls + '><td colspan="5" class="sub text-secondary pt-0 border-0" title="' +
+        detailRow = '<tr' + rowCls + '><td colspan="7" class="sub text-secondary pt-0 border-0" title="' +
                     esc(flat0) + '">' + esc(short0) + '</td></tr>';
       }
 
+      var processes = c.processes || [];
+      var unknown = t('proxy_state_unknown');
+      var connectionRows = processes.map(function (process) {
+        var settings = Object.entries(process.settings || {}).map(function (entry) {
+          return esc(entry[0]) + '=' + esc(entry[1]);
+        }).join('<br>');
+        if (typeof process.node_env_proxy === 'boolean') {
+          settings += (settings ? '<br>' : '') + 'NODE_USE_ENV_PROXY=' + (process.node_env_proxy ? '1' : '?');
+        }
+        var peers = (process.sockets || []).map(function (socket) {
+          var peer = socket.peer.includes(':') ? '[' + socket.peer + ']' : socket.peer;
+          var target = socket.destination ? ' → ' + socket.destination : '';
+          var route = socket.outbound && socket.outbound !== 'unknown' ? ' · ' + socket.outbound : '';
+          return esc(socket.path + ' ' + peer + ':' + socket.port + ' · ' + socket.state + target + route);
+        });
+        return '<tr><td>' + (process.origin === 'ao' ? 'AO · ' : '') + esc(process.component) + ' · PID ' + esc(process.pid) +
+          (process.profile ? '<div class="small ops">' + esc(process.profile) + '</div>' : '') + '</td>' +
+          '<td class="text-break">' + (settings || '—') + '</td><td class="text-break">' +
+          (peers.join('<br>') || esc(unknown)) + '</td></tr>';
+      }).join('');
+      if (connectionRows) {
+        detailRow += '<tr><td colspan="7" class="pt-0"><details><summary class="small">' +
+          esc(t('proxy_processes')) + ' (' + processes.length + ')</summary>' +
+          '<table class="table table-sm small mb-0"><thead><tr><th>PID</th><th>' +
+          esc(t('proxy_col_configured')) + '</th><th>' + esc(t('proxy_peer')) +
+          '</th></tr></thead><tbody>' + connectionRows + '</tbody></table></details></td></tr>';
+      }
+      var paths = new Set();
+      processes.forEach(function (process) {
+        (process.sockets || []).forEach(function (socket) {
+          if (socket.path !== 'loopback' && socket.path !== 'private') paths.add(socket.path);
+        });
+      });
+      var delivery = runMap[c.delivery] || runMap.unknown;
+      var source = c.delivery_source ? '<div class="small">' + esc(c.delivery_source) + '</div>' : '';
+      var configured = c.effective_proxy || c.proxy || '';
+      var exclusions = (c.direct_exceptions || []).join(', ');
       return '<tr' + rowCls + '>' +
         '<td class="fw-semibold">' + esc(c.title) + '</td>' +
-        '<td class="' + confCls + '">' + esc(t(confKey)) + '</td>' +
-        '<td class="' + run[1] + '">' + esc(t(run[0])) + '</td>' +
-        '<td class="ops text-secondary text-break">' + esc(c.proxy || '—') + '</td>' +
+        '<td class="ops">' + esc(c.expected && c.expected !== 'unknown' ? c.expected : unknown) +
+          (exclusions ? '<div class="small text-break">direct · ' + esc(exclusions) + '</div>' : '') + '</td>' +
+        '<td class="text-break ' + confCls + '">' + esc(t(confKey)) +
+          (configured ? '<div class="small ops">' + esc(configured) + '</div>' : '') +
+          '<div class="small text-secondary">' + esc(c.setting_source || '') + '</div>' +
+          (c.codex_proxy ? '<div class="small ops">codexProxyUrl · ' + esc(c.codex_proxy) + '</div>' : '') + '</td>' +
+        '<td class="' + run[1] + '">' + esc(t(run[0])) +
+          '<div class="small">' + esc(Array.from(paths).join(' + ')) + '</div></td>' +
+        '<td class="ops">' + esc(c.outbound && c.outbound !== 'unknown' ? c.outbound :
+          paths.has('xray') ? unknown : '—') + '</td>' +
+        '<td class="' + delivery[1] + '">' + esc(c.delivery === 'ok' ? t('proxy_delivered') :
+          c.delivery === 'unknown' && !source ? '—' : t(delivery[0])) + source + '</td>' +
         '<td class="text-end">' + btn + '</td>' +
         '</tr>' + detailRow;
     }
@@ -1684,7 +1739,12 @@
       var box = document.getElementById('proxy-panel');
       if (!box) return;
       var d = PROXY_DATA;
-      if (!d) { box.innerHTML = '<div class="text-secondary ops">' + esc(t('no_data')) + '</div>'; return; }
+      var badge = document.getElementById('proxy-panel-badge');
+      if (!d || d.error) {
+        box.innerHTML = '<div class="text-secondary ops">' + esc(t(d ? 'proxy_unavailable' : 'no_data')) + '</div>';
+        if (badge) { badge.textContent = '—'; badge.className = 'badge bg-secondary ops'; }
+        return;
+      }
 
       var rows = (d.consumers || []).map(proxyRowHtml).join('');
       var stack = d.stack || {};
@@ -1698,33 +1758,40 @@
         return '<div class="alert alert-warning py-2 mb-2 sub">' + esc(w) + '</div>';
       }).join('');
 
+      var channel = (d.consumers || []).find(function (client) { return client.channel_probe; });
+      if (channel) {
+        stackHtml += '<div class="sub text-secondary">' + esc(t('proxy_channel')) + ' · curl → ' +
+          esc(channel.channel_probe.host + ' · ' + channel.channel_probe.kind) + '</div>';
+      }
       box.innerHTML =
         warn +
         '<div class="table-responsive"><table class="table table-sm align-middle mb-0">' +
           '<thead><tr class="text-secondary sub">' +
             '<th>' + esc(t('proxy_col_consumer')) + '</th>' +
+            '<th>' + esc(t('proxy_col_where')) + '</th>' +
             '<th>' + esc(t('proxy_col_configured')) + '</th>' +
             '<th>' + esc(t('proxy_col_effective')) + '</th>' +
-            '<th>' + esc(t('proxy_col_where')) + '</th>' +
+            '<th>' + esc(t('proxy_exit')) + '</th>' +
+            '<th>' + esc(t('proxy_delivery')) + '</th>' +
             '<th></th>' +
           '</tr></thead><tbody>' + rows + '</tbody>' +
         '</table></div>' + stackHtml;
 
-      var badge = document.getElementById('proxy-panel-badge');
       if (badge) {
-        // Бейдж панели = есть ли хоть одно расхождение «настроен, но не идёт».
-        var bad = (d.consumers || []).some(function (c) {
-          return c.configured === true && c.runtime === 'down';
+        var bad = (d.warnings || []).length || (d.consumers || []).some(function (client) { return client.mismatch; });
+        var incomplete = !(d.consumers || []).length || (d.consumers || []).some(function (client) {
+          return client.running !== false && (client.runtime === 'unknown' ||
+            (client.evidence === 'physical' && client.delivery === 'unknown'));
         });
         badge.className = 'badge ops ' + (bad ? 'bg-danger' : 'bg-secondary');
-        badge.textContent = bad ? t('proxy_mismatch') : t('proxy_ok_badge');
+        badge.textContent = t(bad ? 'proxy_mismatch' : incomplete ? 'proxy_incomplete' : 'proxy_ok_badge');
       }
     }
 
     function loadProxyPanel(probe) {
       return fetchJson('/api/proxy/overview' + (probe ? '?probe=1' : ''))
         .then(function (d) { PROXY_DATA = d; })
-        .catch(function () {})
+        .catch(function () { PROXY_DATA = {error: true}; })
         .then(function () { renderProxyPanel(); });
     }
 
