@@ -753,3 +753,69 @@ def test_status_reports_socks_neutralized(monkeypatch, tmp_path):
     assert claude_proxy.status()["socks_neutralized"] is True
     claude_proxy.disable()
     assert claude_proxy.status()["socks_neutralized"] is False
+
+
+# ============ #465: клиенты-настройка clients.claude_code ============
+
+def _write_state(tmp_path, clients):
+    """State с секцией clients по tmp-пути — единственный источник плеча Claude Code (#465)."""
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"clients": clients}), encoding="utf-8")
+    return state
+
+
+def test_enable_writes_configured_claude_code_proxy(monkeypatch, tmp_path):
+    """Плечо Claude Code — clients.claude_code.proxy из srouter.local.json: независимая
+    от Claude.app настройка того же файла; settings.json получает именно настроенное."""
+    settings = _setup(monkeypatch, tmp_path)
+    state = _write_state(tmp_path, {"claude_code": {"proxy": "http://127.0.0.1:9119"}})
+
+    assert claude_proxy.enable(state_path=state)["ok"]
+
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["env"]["HTTPS_PROXY"] == "http://127.0.0.1:9119"
+    assert data["env"]["HTTP_PROXY"] == "http://127.0.0.1:9119"
+    s = claude_proxy.status(state_path=state)
+    assert s["enabled"] is True and s["proxy"] == "http://127.0.0.1:9119"
+    assert s["proxy_source"] == "config" and s["proxy_err"] == ""
+
+
+def test_enable_refuses_invalid_configured_proxy_without_mutation(monkeypatch, tmp_path):
+    """Битое настроенное значение (SOCKS для Claude, #127/#130) → отказ БЕЗ мутации:
+    тихо записать дефолт = спрять ошибку конфига от оператора."""
+    settings = _setup(monkeypatch, tmp_path)
+    settings.write_text(json.dumps({"env": {"OTHER": "x"}}), encoding="utf-8")
+    state = _write_state(tmp_path, {"claude_code": {"proxy": "socks5h://127.0.0.1:10808"}})
+
+    r = claude_proxy.enable(state_path=state)
+
+    assert r["ok"] is False and "clients.claude_code.proxy" in r["err"]
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"env": {"OTHER": "x"}}
+    s = claude_proxy.status(state_path=state)
+    assert s["proxy_err"] != "" and s["proxy_source"] == "default"
+
+
+def test_disable_value_matches_configured_proxy(monkeypatch, tmp_path):
+    """value-match provenance против НАСТРОЕННОГО плеча: enable(9119) → disable снимает
+    именно 9119-ключи."""
+    settings = _setup(monkeypatch, tmp_path)
+    state = _write_state(tmp_path, {"claude_code": {"proxy": "http://127.0.0.1:9119"}})
+    assert claude_proxy.enable(state_path=state)["ok"]
+
+    assert claude_proxy.disable(state_path=state)["ok"]
+
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert "HTTPS_PROXY" not in data["env"] and "HTTP_PROXY" not in data["env"]
+
+
+def test_default_source_without_clients_section(monkeypatch, tmp_path):
+    """Нет секции clients → канонический дефолт (_PROXY, шов monkeypatch сохранён),
+    proxy_source=default, err пуст — поведение #127/#331 не изменилось."""
+    settings = _setup(monkeypatch, tmp_path)
+    state = tmp_path / "missing.json"
+
+    assert claude_proxy.enable(state_path=state)["ok"]
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["env"]["HTTPS_PROXY"] == EXPECTED_CLAUDE_PROXY
+    s = claude_proxy.status(state_path=state)
+    assert s["enabled"] is True and s["proxy_source"] == "default" and s["proxy_err"] == ""

@@ -11,6 +11,7 @@ pytest-xdist -n 8 несколько десятков таких вызовов 
 (эмпирически подтверждено: TimeoutExpired ровно на границе timeout, воспроизводится с чистым PATH без
 реального ~/bin — т.е. дело не в гонке за общий каталог, а в тесном таймауте под параллельной нагрузкой).
 """
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -108,7 +109,8 @@ def test_install_creates_wrappers(monkeypatch, tmp_path):
     assert 'APP_PROXY_URL="socks5h://127.0.0.1:10808"' in open_args
     assert 'LOOPBACK="localhost,127.0.0.1,::1"' in open_args
     assert '--env "NODE_USE_ENV_PROXY=1"' in open_args
-    assert 'APP_HTTP_PROXY_URL="http://${APP_PROXY_URL#*://}"' in open_args
+    assert 'APP_HTTP_PROXY_URL="http://127.0.0.1:10808"' in open_args, \
+        "HTTP-плечо Node рендерится из клиентов-настройки (#465), не деривируется в shell"
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         assert f'--env "{key}=$APP_HTTP_PROXY_URL"' in open_args
     for key in ("ALL_PROXY", "all_proxy"):
@@ -136,6 +138,92 @@ def test_install_marker_gate_foreign_not_touched(monkeypatch, tmp_path):
     assert "не трогаем" in note.lower() or "чуж" in note.lower(), \
         f"unmarked/foreign wrapper → WARN, не перезаписывать: {note}"
     assert (home / "bin" / "codex-srouter").read_text(encoding="utf-8") == foreign
+
+
+# ===================== #465: единые настройки клиентов (srouter.local.json) =====================
+
+def _write_clients_state(env, clients):
+    """Секция clients в state по каноническому пути env.state_path — единственный источник
+    настроек прокси клиентов (#465). Тесты не зависят от реального HOME/state."""
+    Path(env.state_path).write_text(json.dumps({"clients": clients}), encoding="utf-8")
+
+
+def test_app_wrapper_renders_independent_client_ports(monkeypatch, tmp_path):
+    """Критерий #465 «клиенты с разными настройками работают одновременно»: ChatGPT на
+    нестандартном порту 24680, CLI на другом 11080 — каждый по своему. Схемы по потребителям
+    App: Chromium socks5://, Node http://, Rust ALL_PROXY socks5h://. Dock-блок #469
+    (pgrep-отказ без принудительного завершения) сохранён."""
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    _write_clients_state(env, {
+        "chatgpt_app": {"proxy": "socks5h://127.0.0.1:24680"},
+        "codex_cli": {"proxy": "socks5h://127.0.0.1:11080"},
+    })
+
+    note = srouter._install_codex_wrappers(env)
+
+    assert "ВНИМАНИЕ" not in note, f"валидные настройки не дают предупреждений: {note}"
+    app_text = (home / "bin" / "codex-app-proxy").read_text(encoding="utf-8")
+    cli_text = (home / "bin" / "codex-srouter").read_text(encoding="utf-8")
+    # CLI — только свой порт.
+    assert 'PROXY="socks5h://127.0.0.1:11080"' in cli_text
+    assert "10808" not in cli_text and "24680" not in cli_text, "CLI изолирован от App-порта"
+    # App — три формы одного входа 24680.
+    assert 'CHROMIUM_PROXY_URL="socks5://127.0.0.1:24680"' in app_text, \
+        "Chromium получает socks5-форму (не понимает socks5h)"
+    assert 'APP_PROXY_URL="socks5h://127.0.0.1:24680"' in app_text, "Rust ALL_PROXY — socks5h"
+    assert 'APP_HTTP_PROXY_URL="http://127.0.0.1:24680"' in app_text, "Node — http-форма"
+    assert "11080" not in app_text, "App изолирован от CLI-порта"
+    # Dock-блок #469: штатный отказ при живом приложении, никаких принудительных завершений.
+    assert 'pgrep -x "$APP_EXEC_NAME"' in app_text
+    assert "Заверши его штатно" in app_text
+    assert "pkill" not in app_text and "tell application id" not in app_text
+
+
+def test_https_client_proxy_not_downgraded(monkeypatch, tmp_path):
+    """https-настройка ChatGPT не понижается до http: Node/Rust плечо и Chromium-форма
+    остаются https (тихое ослабление TLS запрещено)."""
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    _write_clients_state(env, {"chatgpt_app": {"proxy": "https://127.0.0.1:8443"}})
+
+    srouter._install_codex_wrappers(env)
+
+    app_text = (home / "bin" / "codex-app-proxy").read_text(encoding="utf-8")
+    assert 'APP_PROXY_URL="https://127.0.0.1:8443"' in app_text
+    assert 'APP_HTTP_PROXY_URL="https://127.0.0.1:8443"' in app_text
+    assert 'CHROMIUM_PROXY_URL="https://127.0.0.1:8443"' in app_text
+
+
+def test_invalid_configured_client_proxy_falls_back_with_warning(monkeypatch, tmp_path):
+    """Битые настроенные значения (не loopback / без порта) → канонический дефолт в рендере
+    + ВНИМАНИЕ в статусе на каждый клиент; исходная строка не эхится; fallback не молчит."""
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    _write_clients_state(env, {"chatgpt_app": {"proxy": "http://10.9.9.9:8118"},
+                               "codex_cli": {"proxy": "socks5h://127.0.0.1"}})
+
+    note = srouter._install_codex_wrappers(env)
+
+    app_text = (home / "bin" / "codex-app-proxy").read_text(encoding="utf-8")
+    cli_text = (home / "bin" / "codex-srouter").read_text(encoding="utf-8")
+    assert 'CHROMIUM_PROXY_URL="socks5://127.0.0.1:10808"' in app_text, "App — канонический дефолт"
+    assert "10808" in cli_text, "CLI — канонический дефолт"
+    assert note.count("ВНИМАНИЕ") == 2, f"по предупреждению на каждый битый клиент: {note}"
+    assert "10.9.9.9" not in note, "сырое настроенное значение не эхится в статусе"
+
+
+def test_unreadable_state_falls_back_with_warning(monkeypatch, tmp_path):
+    """Нечитаемый state → канонический дефолт + ВНИМАНИЕ (не тихий дефолт)."""
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    Path(env.state_path).write_text("{broken json", encoding="utf-8")
+
+    note = srouter._install_codex_wrappers(env)
+
+    assert "нечитаем" in note and "ВНИМАНИЕ" in note
+    app_text = (home / "bin" / "codex-app-proxy").read_text(encoding="utf-8")
+    assert 'CHROMIUM_PROXY_URL="socks5://127.0.0.1:10808"' in app_text
 
 
 def test_cli_launcher_renders_configured_proxy(monkeypatch, tmp_path):

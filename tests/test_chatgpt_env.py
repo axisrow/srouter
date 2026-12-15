@@ -132,3 +132,91 @@ def test_only_chatgpt_parent_and_exact_env_request(zshrc):
                   shell(parent="/usr/local/bin/codex"), shell(parent="ao"), shell(parent="Claude")):
         assert "NODE_USE_ENV_PROXY" not in other and "HTTP_PROXY" not in other
         assert other["https_proxy"] == "untouched" and other["NO_PROXY"] == "*"
+
+
+# ========== #465: переход блока при смене clients.chatgpt_app ==========
+
+@pytest.fixture
+def chatgpt_state(tmp_path, monkeypatch):
+    """State по SROUTER_STATE_PATH (канонический шов InstallEnv.from_env) — клиенты-настройка
+    без касания реального state."""
+    state = tmp_path / "state.json"
+    monkeypatch.setenv("SROUTER_STATE_PATH", str(state))
+    return state
+
+
+def _set_app_proxy(state, url):
+    import json
+    state.write_text(json.dumps({"clients": {"chatgpt_app": {"proxy": url}}}), encoding="utf-8")
+
+
+def _env():
+    import install_lib
+    return install_lib.InstallEnv.from_env()
+
+
+def test_proxy_change_transitions_recognized_block(zshrc, chatgpt_state):
+    """Смена clients.chatgpt_app после установки блока: канонический блок со СТАРЫМ валидным
+    плечом — не «повреждение». status честно рапортует stale; install переписывает плечо
+    на месте (соседние правки сохранены, бэкап сделан); uninstall снимает старый блок."""
+    assert command("install") == 0                     # дефолтное плечо 10808
+    first = zshrc.read_text()
+    assert "127.0.0.1:10808" in first
+    zshrc.write_text(first + "export CUSTOM=keep\n")   # соседняя правка пользователя
+    _set_app_proxy(chatgpt_state, "socks5h://127.0.0.1:24680")
+
+    note, ok = wrappers.chatgpt_env(_env(), "status")
+    assert ok, f"статус не отказ: {note}"
+    assert "старым плечом http://127.0.0.1:10808" in note and "24680" in note
+
+    assert command("install") == 0
+    text = zshrc.read_text()
+    assert "127.0.0.1:24680" in text and "127.0.0.1:10808" not in text
+    assert text.endswith("export CUSTOM=keep\n"), "соседняя правка сохранена"
+    assert list(zshrc.parent.glob(".zshrc.srouter-backup-*")), "бэкап перед переходом"
+    assert command("install") == command("status") == 0, "на новом плече идемпотентен"
+
+    # uninstall снимает блок и при другой (третьей) настройке
+    _set_app_proxy(chatgpt_state, "https://127.0.0.1:8443")
+    assert command("uninstall") == command("uninstall") == 0
+    text = zshrc.read_text()
+    assert wrappers.CHATGPT_ENV_BEGIN not in text and "export CUSTOM=keep" in text
+
+
+def test_socks_shoulder_block_not_transitioned(zshrc, chatgpt_state):
+    """Блок с socks-плечом внутри (ручная правка) не распознаётся как «старый канон»:
+    HTTP_PROXY для Node с socks-схемой — refuse, не перезапись и не удаление."""
+    assert command("install") == 0
+    bad = zshrc.read_text().replace("http://127.0.0.1:10808", "socks5h://127.0.0.1:10808")
+    zshrc.write_text(bad)
+    _set_app_proxy(chatgpt_state, "socks5h://127.0.0.1:24680")
+    assert command("install") == 1 and command("uninstall") == 1
+    assert zshrc.read_text() == bad
+
+
+def test_manual_edit_still_refused_after_config_change(zshrc, chatgpt_state):
+    """Ручная правка распознанного блока — refuse всех трёх действий даже при смене настройки
+    (лояльность перехода только к точному каноническому шаблону)."""
+    assert command("install") == 0
+    damaged = zshrc.read_text().replace("NODE_USE_ENV_PROXY=1", "NODE_USE_ENV_PROXY=0")
+    zshrc.write_text(damaged)
+    _set_app_proxy(chatgpt_state, "socks5h://127.0.0.1:24680")
+    for action in ("install", "status", "uninstall"):
+        assert command(action) == 1
+        assert zshrc.read_text() == damaged
+
+
+def test_stale_transition_preserves_concurrent_edit_refusal(zshrc, chatgpt_state, monkeypatch):
+    """Переход не отменяет откат при изменившемся ~/.zshrc: файл, правленный во время
+    операции, — refusal без записи (тот же контракт, что у штатной установки #469)."""
+    assert command("install") == 0
+    zshrc.write_text(zshrc.read_text() + "export CUSTOM=keep\n")
+    _set_app_proxy(chatgpt_state, "socks5h://127.0.0.1:24680")
+
+    def edit(path, env):
+        path.write_text("# saved during transition\n")
+        return "backup"
+
+    monkeypatch.setattr(wrappers, "_backup_and_rotate", edit)
+    assert command("install") == 1
+    assert zshrc.read_text() == "# saved during transition\n"

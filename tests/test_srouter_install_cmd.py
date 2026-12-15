@@ -65,7 +65,9 @@ def _stub_cmd_install_internals(monkeypatch, *, apply_ok=True, tty=True):
                         lambda **k: {"ok": apply_ok, "blocked": []})
     # best-effort хелперы после успешного apply (мокаем, чтобы не трогать реальную ФС/сеть).
     monkeypatch.setattr(srouter_cli, "claude_proxy", SimpleNamespace(
-        enable=lambda force=False: (_force_seen("claude", force), {"ok": True})[1]))
+        # state_path=#465: run_post_install передаёт путь выбранного state-файла.
+        enable=lambda force=False, state_path=None: (
+            _force_seen("claude", force), {"ok": True})[1]))
     # issue #130: git → SOCKS5 (xray 10808) через gitconfig, симметрично claude_proxy/vscode_proxy.
     monkeypatch.setattr(srouter_cli, "git_proxy", SimpleNamespace(
         enable=lambda force=False: (_force_seen("git", force),
@@ -307,3 +309,64 @@ def test_cmd_install_force_proxy_overwrite_flag_forces(monkeypatch):
 
     assert rc == 0
     assert mod._FORCE_SEEN == {"claude": True, "git": True, "vscode": True}, mod._FORCE_SEEN
+
+
+# ============ #465: согласованный выбор state-файла всеми клиентами ============
+
+def test_install_uninstall_use_selected_state_for_claude_code(monkeypatch, tmp_path):
+    """--state выбирает ОДИН state-файл для всех клиентов (#465): claude_proxy.enable внутри
+    run_post_install берёт clients.claude_code из НЕГО (а не из канонического расположения),
+    uninstall симметрично снимает value-match'ем против того же плеча. Wrappers и так читают
+    env.state_path — дыра была именно в enable/disable без state_path."""
+    import json
+
+    import claude_proxy
+    from test_srouter_uninstall_cmd import _args as uninstall_args
+    from test_srouter_uninstall_cmd import _stub_cmd_uninstall_internals
+
+    settings = tmp_path / "settings.json"
+    monkeypatch.setattr(claude_proxy, "SETTINGS", settings)
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps(
+        {"clients": {"claude_code": {"proxy": "http://127.0.0.1:23459"}}}), encoding="utf-8")
+
+    _stub_cmd_install_internals(monkeypatch, apply_ok=True, tty=False)
+    # -state: _env_from_args стаба игнорирует args → пере-стаб с выбранным файлом.
+    monkeypatch.setattr(
+        srouter_cli, "_env_from_args",
+        lambda args: SimpleNamespace(root=Path("."), state_path=Path(str(state))))
+    monkeypatch.setattr(srouter_cli, "claude_proxy", claude_proxy)  # реальный модуль поверх стаба
+    assert srouter.cmd_install(_args(yes=True, state=str(state))) == 0
+    env_data = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env_data["HTTPS_PROXY"] == "http://127.0.0.1:23459", \
+        "плечо из ВЫБРАННОГО --state файла, не из канонического расположения"
+
+    _stub_cmd_uninstall_internals(monkeypatch, env_ok=True, tty=False)
+    monkeypatch.setattr(srouter_cli, "claude_proxy", claude_proxy)
+    assert srouter.cmd_uninstall(uninstall_args(yes=True, state=str(state))) == 0
+    env_data = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert "HTTPS_PROXY" not in env_data and "HTTP_PROXY" not in env_data, \
+        "disable снял ключ value-match'ем против плеча из того же файла"
+
+
+def test_install_honors_srouter_state_path_env(monkeypatch, tmp_path):
+    """SROUTER_STATE_PATH (env-форма выбора state) — тот же согласованный маршрут плеча."""
+    import json
+
+    import claude_proxy
+
+    settings = tmp_path / "settings.json"
+    monkeypatch.setattr(claude_proxy, "SETTINGS", settings)
+    state = tmp_path / "env-state.json"
+    state.write_text(json.dumps(
+        {"clients": {"claude_code": {"proxy": "http://127.0.0.1:23460"}}}), encoding="utf-8")
+    monkeypatch.setenv("SROUTER_STATE_PATH", str(state))
+
+    _stub_cmd_install_internals(monkeypatch, apply_ok=True, tty=False)
+    monkeypatch.setattr(
+        srouter_cli, "_env_from_args",
+        lambda args: SimpleNamespace(root=Path("."), state_path=Path(str(state))))
+    monkeypatch.setattr(srouter_cli, "claude_proxy", claude_proxy)
+    assert srouter.cmd_install(_args(yes=True)) == 0
+    env_data = json.loads(settings.read_text(encoding="utf-8"))["env"]
+    assert env_data["HTTPS_PROXY"] == "http://127.0.0.1:23460"

@@ -295,7 +295,10 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
     # Issue #307 round 2 (Codex cycle-review finding 1): -y НЕ разрешает перезапись ЧУЖИХ
     # значений; force — только явный --force-proxy-overwrite (прецедент force_endpoint_overwrite).
     _proxy_force = bool(proxy_force)
-    cp = tracked("claude", lambda: claude_proxy.enable(force=_proxy_force))
+    # #465: плечо Claude Code — clients.claude_code из ТОГО ЖЕ state-файла, что выбрал
+    # --state/SROUTER_STATE_PATH (согласованный выбор файлов настроек всех клиентов).
+    cp = tracked("claude", lambda: claude_proxy.enable(
+        force=_proxy_force, state_path=getattr(env, "state_path", None)))
     cp_note = ("Claude Code: HTTPS_PROXY прописан в ~/.claude/settings.json."
                if cp.get("ok") else
                f"Claude Code: не удалось прописать HTTPS_PROXY ({cp.get('err', 'unknown')}).")
@@ -623,7 +626,9 @@ def cmd_uninstall(args, *, runner=None) -> int:
         paths = {str(Path(path).absolute()) for path in files[group]}
         return bool(paths) and (paths <= handled or bool(paths & blocked))
 
-    cp = {"ok": True} if skip("claude") else claude_proxy.disable()
+    # #465: value-match против плеча из ВЫБРАННОГО state (тот же файл, что читали wrappers
+    # при install) — иначе disable сравнил бы с дефолтом из другого файла и не снял наш ключ.
+    cp = {"ok": True} if skip("claude") else claude_proxy.disable(state_path=state_path)
     gp = {"ok": True} if skip("git") else git_proxy.disable()
     vp = (vscode_proxy.disable(skip_paths=handled | blocked)
           if (handled | blocked) and not skip("vscode") else

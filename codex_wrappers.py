@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from urllib.parse import urlparse
 
 import health
 import install_restore
@@ -54,6 +55,24 @@ CODEX_NO_PROXY = _GUI_NO_PROXY
 # (#96 core), НЕ provider-direct. z.ai-прямой-доступ релевантен moonbridge (GUI launchctl-gui выше),
 # а не CLI-codex. Две разные границы = две константы (канон route-scope-not-shared-validator).
 CODEX_NO_PROXY_LOOPBACK = "localhost,127.0.0.1,::1"
+
+
+def _http_proxy_form(proxy_url):
+    """HTTP-форма того же входа для HTTP-клиентов: socks5h://h:p → http://h:p (Node не
+    принимает SOCKS в HTTPS_PROXY; xray вход смешанный — HTTP CONNECT и SOCKS на одном
+    порту). http/https — БЕЗ изменений: тихая подмена https→http = тихое ослабление TLS."""
+    parts = urlparse(proxy_url)
+    if parts.scheme in ("http", "https"):
+        return f"{parts.scheme}://{parts.netloc}"
+    return "http://" + parts.netloc
+
+
+def _chromium_proxy_url(proxy_url):
+    """Chromium-форма (--proxy-server не понимает socks5h): socks5(h):// → socks5://,
+    http(s):// — как есть. Единая деривация для обёртки App (#465) — не хардкод 10808."""
+    parts = urlparse(proxy_url)
+    scheme = "socks5" if parts.scheme in ("socks5", "socks5h") else parts.scheme
+    return f"{scheme}://{parts.netloc}"
 
 _log = logging.getLogger("srouter.codex_wrappers")
 # SET-список (env-key, value) для gui-домена УДАЛЁН (контракт маршрутизации 2026-10-07):
@@ -152,6 +171,43 @@ def _codex_bin_path() -> str:
     return ""  # не найден — _install_one_wrapper покажет WARN
 
 
+# #465: шаблон → клиент секции clients (srouter.local.json). CLI и App получают НЕЗАВИСИМЫЕ
+# настройки прокси — разные порты работают одновременно (критерий приёмки #465).
+_WRAPPER_CLIENTS = {
+    "srouter-codex-cli-wrapper.sh": "codex_cli",
+    "srouter-codex-app-proxy-wrapper.sh": "chatgpt_app",
+}
+
+
+def _client_proxy(env, client, fallback):
+    """(url, warn): настройка клиента из srouter.local.json (#465) или fallback-константа.
+
+    source=config → настроенное значение (валидатор local_state уже отклонил чужие схемы/
+    не-loopback/бессхемные URL). Иначе fallback (канонический дефолт) + warn при отброшенном
+    настроенном значении или нечитаемом state — fallback никогда не молчит."""
+    state, readable = local_state.load_state_checked(path=env.state_path)
+    entry = local_state.client_proxy_settings(state if readable else None)[client]
+    if entry["source"] == "config":
+        return entry["url"], ""
+    warn = entry["err"]
+    if not readable:
+        warn = (f"{warn}; " if warn else "") + \
+               "srouter.local.json нечитаем — использован канонический дефолт"
+    return fallback, warn
+
+
+def _render_codex_wrapper(template_text, proxy_url):
+    """Рендер плейсхолдеров codex-обёртки из URL клиента (#465). CLI и App делят плейсхолдеры
+    прокси/NO_PROXY; для App выводятся обе производные формы того же входа: Chromium (socks5:// —
+    не понимает socks5h) и HTTP-плечо для Node/Rust (https-настройка НЕ понижается до http).
+    Чистая функция — parity-гвард портов гоняет её на дефолте."""
+    return (template_text
+            .replace("__SROUTER_CODEX_PROXY_URL__", proxy_url)
+            .replace("__SROUTER_CODEX_APP_CHROMIUM_PROXY_URL__", _chromium_proxy_url(proxy_url))
+            .replace("__SROUTER_CODEX_APP_HTTP_PROXY_URL__", _http_proxy_form(proxy_url))
+            .replace("__SROUTER_CODEX_NO_PROXY__", CODEX_NO_PROXY_LOOPBACK))
+
+
 def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: str) -> str:
     """Поставить один wrapper. Marker-gate + marker-migration + atomic write + chmod +x.
 
@@ -160,6 +216,11 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
       - legacy-маркер из known_markers → МИГРИРОВАТЬ (перезаписать с current-маркером). Смена версии
         маркера: старый «свой» распознаётся через state-таблицу, иначе залипал бы на старой версии.
       - unmarked (нет ни current, ни legacy) → WARN, НЕ adopt молча (канон fail-closed, чужое не трогаем).
+
+    #465: прокси рендерится из единого источника клиентов (srouter.local.json → clients):
+    CLI — clients.codex_cli, App — clients.chatgpt_app (независимые порты). Не задано/битое
+    значение → канонический дефолт (_CODEX_PROXY_URL) + предупреждение в статусе — fallback
+    никогда не молчит (канон loose-validator-recurring-leak).
     """
     try:
         if wrapper_path.exists():
@@ -179,21 +240,26 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
         if not codex_bin:
             return f"Codex {wrapper_path.name}: codex binary не найден — wrapper не установлен (установи codex)."
         template = (env.root / "launchagents" / template_name).read_text(encoding="utf-8")
-        # Обёртка приложения выводит HTTP URL из того же адреса Xray для Node.
-        rendered = (template
-                    .replace("__SROUTER_CODEX_PROXY_URL__", _CODEX_PROXY_URL)
-                    .replace("__SROUTER_CODEX_NO_PROXY__", CODEX_NO_PROXY_LOOPBACK))
+        client = _WRAPPER_CLIENTS.get(template_name)
+        warn = ""
+        if client is not None:
+            proxy_url, warn = _client_proxy(env, client, _CODEX_PROXY_URL)
+        else:
+            proxy_url = _CODEX_PROXY_URL
+        rendered = _render_codex_wrapper(template, proxy_url)
         wrapper_path.parent.mkdir(parents=True, exist_ok=True)
         if not _write_text_atomic(wrapper_path, rendered):
             return f"Codex {wrapper_path.name}: не записан (ошибка atomic write)."
         wrapper_path.chmod(0o755)
-        # CLI-wrapper: best-effort layer (#144). Не fail-closed — честная граница = PF kill-switch.
         if wrapper_path.name == CODEX_CLI_WRAPPER_NAME:
-            return (f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy). "
+            # CLI-wrapper: best-effort layer (#144). Не fail-closed — честная граница = PF kill-switch.
+            note = (f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy). "
                     f"Best-effort (НЕ fail-closed): runtime-резолвит codex по PATH вызывающего. "
                     f"НЕ перехватывает прямой абсолютный путь к binary, `node codex.js` и вызов с "
                     f"другим PATH — настоящая fail-closed граница = PF kill-switch (isolate_firewall.py).")
-        return f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy)."
+        else:
+            note = f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy)."
+        return f"{note} ВНИМАНИЕ: {warn}" if warn else note
     except (OSError, ValueError, TypeError) as exc:
         # Файловые операции + PATH-манипуляции → OSError, ValueError, TypeError
         return f"Codex {wrapper_path.name}: не установлен ({str(exc)[:80]})."
@@ -512,47 +578,111 @@ def _backup_and_rotate(zshrc, env):
 # CODEX_SHELL наследуют и дочерние процессы. Нужен именно запрос env от главного процесса (#468).
 CHATGPT_ENV_BEGIN = "# >>> srouter-managed-chatgpt-env-v1 >>>"
 CHATGPT_ENV_END = "# <<< srouter-managed-chatgpt-env-v1 <<<"
-_CHATGPT_HTTP = _CODEX_PROXY_URL.replace("socks5h://", "http://")
+_CHATGPT_HTTP = _http_proxy_form(_CODEX_PROXY_URL)
 _CHATGPT_DELIMITER = r"printf '\0%s\0' '_SHELL_ENV_DELIMITER_'"
-_CHATGPT_ENV_BLOCK = f"""{CHATGPT_ENV_BEGIN}
+
+
+def _chatgpt_env_block(http_proxy):
+    """Блок ~/.zshrc для env-запроса ChatGPT.app (#468/#469) с данным HTTP-плечом.
+
+    Содержимое зависит от clients.chatgpt_app (#465): Dock-запуск и обёртка codex-app-proxy
+    обязаны нести ОДНО плечо одного клиента. Смена настройки меняет блок; блок на диске,
+    не равный ожидаемому, — «повреждён/изменён» (fail-closed, не overwrite)."""
+    return f"""{CHATGPT_ENV_BEGIN}
 if [[ ${{CODEX_SHELL-}} == 1 && -o login && -o interactive &&
       ${{ZSH_EXECUTION_STRING-}} == "{_CHATGPT_DELIMITER}; command env -0 || exit; {_CHATGPT_DELIMITER}; exit" &&
       $(/bin/ps -p "$PPID" -o comm= 2>/dev/null) == /Applications/ChatGPT.app/Contents/MacOS/ChatGPT ]]; then
   export NODE_USE_ENV_PROXY=1
-  export HTTP_PROXY={_CHATGPT_HTTP} HTTPS_PROXY={_CHATGPT_HTTP}
+  export HTTP_PROXY={http_proxy} HTTPS_PROXY={http_proxy}
   export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY
   export NO_PROXY={CODEX_NO_PROXY_LOOPBACK} no_proxy={CODEX_NO_PROXY_LOOPBACK}
 fi
 {CHATGPT_ENV_END}"""
 
 
+_CHATGPT_ENV_BLOCK = _chatgpt_env_block(_CHATGPT_HTTP)
+
+
+def _chatgpt_span_proxy(span):
+    """HTTP-плечо блока на диске, ЕСЛИ span — байт-в-байт канонический шаблон с валидным
+    loopback http(s)-адресом; иначе None (повреждён/дублирован/ручная правка/socks-мусор).
+
+    Распознавание перехода #465: clients.chatgpt_app сменился → блок от ПРЕЖНЕЙ настройки
+    не равен ожидаемому, но это не «повреждение». Лояльны ТОЛЬКО к точному каноническому
+    шаблону с другим валидным адресом: rebuild `_chatgpt_env_block(candidate) == span`
+    гарантирует byte-exact всю форму, валидатор — локальный http(s)-endpoint. Чистая функция."""
+    match = re.search(r"^  export HTTP_PROXY=(\S+) HTTPS_PROXY=\S+$", span, re.MULTILINE)
+    if not match:
+        return None
+    candidate = match.group(1)
+    if _chatgpt_env_block(candidate) != span:
+        return None
+    if local_state._client_proxy_error(candidate, allow_socks=False) is not None:
+        return None
+    return candidate
+
+
+def _chatgpt_http_for(env):
+    """HTTP-плечо ChatGPT из единой настройки клиентов (#465): clients.chatgpt_app (любая
+    поддержанная схема → http(s)-форма, https не понижается); секция не задана/битая →
+    канонический _CHATGPT_HTTP (#469). env без state_path (stub cmd_uninstall) → дефолт."""
+    state_path = getattr(env, "state_path", None)
+    state, readable = local_state.load_state_checked(path=state_path)
+    entry = local_state.client_proxy_settings(state if readable else None)["chatgpt_app"]
+    if entry["source"] == "config":
+        return _http_proxy_form(entry["url"])
+    return _CHATGPT_HTTP
+
+
 def chatgpt_env(env, action: str) -> tuple[str, bool]:
-    """Ручная настройка для запуска ChatGPT.app из Dock. Откат сохраняет соседние правки."""
+    """Ручная настройка для запуска ChatGPT.app из Dock. Откат сохраняет соседние правки.
+
+    Переход настройки (#465): блок от ПРЕЖНЕГО clients.chatgpt_app (байт-в-байт канонический,
+    другой валидный loopback-адрес) — не «повреждение»: install переписывает плечо на месте,
+    uninstall снимает, status честно рапортует stale. Всё иное (ручная правка, дубль маркеров,
+    мусор) — refuse без мутации, как прежде."""
     path = _zshrc_path()
     try:
         original = install_restore._snapshot(path)
         if original and "link" in original:
             return "ChatGPT: ~/.zshrc — ссылка, оставлена без изменений.", False
         text = base64.b64decode(original["data"]).decode() if original else ""
+        http_proxy = _chatgpt_http_for(env)
+        expected_block = _chatgpt_env_block(http_proxy)
         block = marker_block.find_managed_block(text, CHATGPT_ENV_BEGIN, CHATGPT_ENV_END)
         marked = CHATGPT_ENV_BEGIN in text or CHATGPT_ENV_END in text
-        if marked and (not block or block.span_text != _CHATGPT_ENV_BLOCK):
-            return "ChatGPT: повреждён или изменён блок ~/.zshrc. Проверь его вручную.", False
-        if action == "status" or (action == "install" and block) or (action == "uninstall" and not block):
-            state = "установлен" if block else "отсутствует"
+        stale_proxy = None
+        if marked and (not block or block.span_text != expected_block):
+            stale_proxy = _chatgpt_span_proxy(block.span_text) if block else None
+            if stale_proxy is None:
+                return "ChatGPT: повреждён или изменён блок ~/.zshrc. Проверь его вручную.", False
+        stale_note = (f" со старым плечом {stale_proxy} (настройка теперь {http_proxy}) — "
+                      f"обнови: wrappers chatgpt-env install") if stale_proxy else ""
+        if action == "status":
+            state = "установлен" + stale_note if block else "отсутствует"
             return f"ChatGPT: блок ~/.zshrc {state}.", True
+        if action == "install" and block is not None and block.span_text == expected_block:
+            return "ChatGPT: блок ~/.zshrc установлен.", True
+        if action == "uninstall" and not block:
+            return "ChatGPT: блок ~/.zshrc отсутствует.", True
 
         backup = ""
         if action == "install":
-            if _CHATGPT_HTTP == _CODEX_PROXY_URL:
-                # replace("socks5h://") промахнулся (смена схемы в dashboard_common): HTTP_PROXY
+            if not http_proxy.startswith(("http://", "https://")):
+                # Derivation промахнулась (смена схемы в dashboard_common/конфиге): HTTP_PROXY
                 # ушёл бы с socks-схемой, Node её не примет — fail-closed вместо инертного блока.
-                return "ChatGPT: схема SOCKS_PROXY_URL не адаптируема в HTTP, блок не поставлен.", False
+                return ("ChatGPT: прокси "
+                        f"({http_proxy[:40]}) не адаптируема в HTTP-плечо, блок не поставлен.", False)
+            if block is not None:
+                # Переход со старой канонической настройки: блок переписывается на месте,
+                # соседние правки сохраняются (replace_managed_block — чистая нарезка по span).
+                updated = marker_block.replace_managed_block(text, block, expected_block)
+            else:
+                updated = (text + "\n" if original else "") + expected_block + "\n"
             if original:
                 backup = _backup_and_rotate(path, env)
                 if not backup:
                     return "ChatGPT: не удалось создать бэкап ~/.zshrc.", False
-            updated = (text + "\n" if original else "") + _CHATGPT_ENV_BLOCK + "\n"
         elif action == "uninstall" and block:
             before, after = text[:block.begin_idx], text[block.end_idx_inclusive + 1:]
             # Снимаем только свой разделитель. Не склеиваем команды, дописанные после блока.
@@ -563,8 +693,9 @@ def chatgpt_env(env, action: str) -> tuple[str, bool]:
             return "ChatGPT: неизвестное действие.", False
 
         if install_restore._snapshot(path) != original:
+            # Откат при изменившемся state (~/.zshrc менялся во время операции): ничего не пишем.
             return "ChatGPT: ~/.zshrc изменился, повтори команду.", False
-        if action == "uninstall" and text == _CHATGPT_ENV_BLOCK + "\n":
+        if action == "uninstall" and block is not None and text == block.span_text + "\n":
             # В существующий файл всегда добавляем разделитель перед блоком, даже в пустой.
             path.unlink()
         else:

@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 import proxy_config_contract as _contract
 
 import backup_lib  # sidecar_path: единый источник суффикса lease-бэкапа (PR-1 #339)
+import local_state  # клиенты-настройки #465 (stdlib-only, цикла импорта нет)
 
 # Прокси Claude Code = HTTP bridge privoxy 8118. Не заменять на SOCKS по одному lsof/exit-code:
 # black-box proof — реальный Claude Code должен получить ожидаемый API 401 (#127).
@@ -37,6 +38,19 @@ except SystemExit:
     # dashboard_common raises SystemExit (BaseException) when srouter_config.py is missing.
     # Fallback to canonical value (install-path compatibility — module must not crash).
     _PROXY = "http://127.0.0.1:8118"
+
+
+def _claude_code_entry(state_path=None):
+    """(effective_proxy, entry) клиента claude_code (#465).
+
+    source=config → clients.claude_code.proxy из srouter.local.json (валидатор local_state
+    гарантирует http(s)://loopback:порт); source=default → канонический _PROXY (шов
+    monkeypatch тестов сохранён). entry.err непуст при отброшенном настроенном значении —
+    enable обязан отказать, а не тихо записать дефолт (loose-validator-recurring-leak)."""
+    state, readable = local_state.load_state_checked(path=state_path)
+    entry = local_state.client_proxy_settings(state if readable else None)["claude_code"]
+    effective = entry["url"] if entry["source"] == "config" else _PROXY
+    return effective, entry
 
 SETTINGS = Path.home() / ".claude" / "settings.json"
 # Claude Code/node уважают HTTPS_PROXY; HTTP_PROXY добавляем для полноты (HTTP-эндпоинты).
@@ -121,7 +135,7 @@ def _save(data):
         return {"ok": False, "err": str(exc)[:200]}
 
 
-def status():
+def status(state_path=None):
     """Состояние прокси CC: {enabled, proxy, state, provider_direct, no_proxy}. Не бросает.
 
     state (issue #307) — absent/managed-on/foreign/unknown: чужое значение HTTPS_PROXY/HTTP_PROXY
@@ -130,14 +144,18 @@ def status():
     provider_direct = хост ANTHROPIC_BASE_URL реально в NO_PROXY (провайдер идёт напрямую).
     Это сырой state компонента, НЕ probe — runtime-вердикт для doctor/gather_status делает
     health._claude_proxy_probe() с каноничным {status}.
+    #465: proxy_source/proxy_err показывают, из clients.claude_code взято плечо или это
+    канонический дефолт (и почему настроенное отброшено).
     """
+    effective, entry = _claude_code_entry(state_path)
     data = _load()
     env = data.get("env") if isinstance(data, dict) else None
     if not isinstance(env, dict):
         unknown = data is None or not isinstance(data, dict)
         return {"enabled": False, "proxy": "",
                 "state": _contract.UNKNOWN if unknown else _contract.ABSENT,
-                "provider_direct": False, "no_proxy": "", "socks_neutralized": False}
+                "provider_direct": False, "no_proxy": "", "socks_neutralized": False,
+                "proxy_source": entry["source"], "proxy_err": entry["err"]}
     val = env.get("HTTPS_PROXY", "")
     no_proxy = env.get("NO_PROXY", "") or env.get("no_proxy", "")
     hosts = _base_url_hosts(data)
@@ -146,14 +164,15 @@ def status():
     np_set = {h.strip().lower() for h in no_proxy.split(",") if h.strip()}
     provider_direct = bool(host_set & np_set)
     state = _contract.aggregate(
-        _contract.classify(k in env, env.get(k, ""), _PROXY) for k in ENV_KEYS)
+        _contract.classify(k in env, env.get(k, ""), effective) for k in ENV_KEYS)
     # Issue #331: SOCKS-плечо нейтрализовано = оба neutral-ключа присутствуют с пустой строкой
     # (строгая форма: частичная нейтрализация — не нейтрализация, all_proxy без ALL_PROXY
     # всё ещё протекает в lower-first-стеки).
     socks_neutralized = all(k in env and env[k] == "" for k in NEUTRAL_PROXY_KEYS)
-    return {"enabled": val == _PROXY, "proxy": val, "state": state,
+    return {"enabled": val == effective, "proxy": val, "state": state,
             "provider_direct": provider_direct, "no_proxy": no_proxy,
-            "socks_neutralized": socks_neutralized}
+            "socks_neutralized": socks_neutralized,
+            "proxy_source": entry["source"], "proxy_err": entry["err"]}
 
 
 def _backup_path():
@@ -253,10 +272,14 @@ def _lock_release_note(r, lock):
     return r
 
 
-def enable(force=False):
+def enable(force=False, state_path=None):
     """Прописать env.HTTPS_PROXY/HTTP_PROXY = прокси + NO_PROXY (provider-direct). {ok, err}.
 
     Не трогает другие env-ключи (TRAVELPAYOUTS_TOKEN, IS_DEMO и т.д.) — read-modify-write.
+
+    #465: плечо — clients.claude_code из srouter.local.json (state_path= переопределяет путь
+    для тестов). Битое настроенное значение → отказ БЕЗ мутации (тихо записать дефолт =
+    спрять ошибку конфига от оператора). state_path=None → каноническое расположение state.
 
     Issue #307: если текущее значение proxy-ключей ЧУЖОЕ (не наш managed прокси) — отказ
     без мутации {ok: False, conflict: True, state}; перезапись только force=True, при этом
@@ -271,7 +294,11 @@ def enable(force=False):
     decision-snapshot, затем атомарный commit) — пост-recheck гонка кооперативных писателей
     закрыта, при отказе на гонке sidecar на диске не появляется.
     """
-    scheme = urlparse(_PROXY).scheme.lower()
+    effective, entry = _claude_code_entry(state_path)
+    if entry["err"]:
+        return {"ok": False, "err": f"{entry['err']}; включение отменено — "
+                                    "исправь clients.claude_code.proxy в srouter.local.json"}
+    scheme = urlparse(effective).scheme.lower()
     if scheme not in {"http", "https"}:
         return {"ok": False, "err": f"unsupported proxy scheme for Claude Code: {scheme or 'missing'}"}
 
@@ -285,7 +312,7 @@ def enable(force=False):
         data["env"] = env
 
     state = _contract.aggregate(
-        _contract.classify(k in env, env.get(k, ""), _PROXY) for k in ENV_KEYS)
+        _contract.classify(k in env, env.get(k, ""), effective) for k in ENV_KEYS)
     # Issue #331: чужое НЕпустое all_proxy/ALL_PROXY — FOREIGN (канон #307), тот же контракт,
     # что у ENV_KEYS: отказ без мутации, перезапись только force с backup. Пустая строка —
     # НАША нейтрализация (managed value = ""), не foreign (classify тут не применим: он считает
@@ -310,7 +337,7 @@ def enable(force=False):
     # значений, и следующий disable() восстановил бы их поверх более свежих.
     foreign = {}
     if force and (_contract.needs_force(state) or foreign_neutral):
-        foreign = {k: env[k] for k in ENV_KEYS if k in env and env[k] != _PROXY}
+        foreign = {k: env[k] for k in ENV_KEYS if k in env and env[k] != effective}
         foreign.update(foreign_neutral)
 
     # TOCTOU re-check (finding 4): снапшот proxy-ключей, на котором принято решение.
@@ -320,7 +347,7 @@ def enable(force=False):
     decision_snapshot = {k: (k in env, env.get(k)) for k in ENV_KEYS + NEUTRAL_PROXY_KEYS}
 
     for k in ENV_KEYS:
-        env[k] = _PROXY
+        env[k] = effective
     for k in NEUTRAL_PROXY_KEYS:
         env[k] = ""
     hosts = _base_url_hosts(data)
@@ -364,8 +391,10 @@ def enable(force=False):
     return _lock_release_note(r, lock)
 
 
-def disable():
+def disable(state_path=None):
     """Удалить env.HTTPS_PROXY/HTTP_PROXY + provider-хосты из NO_PROXY. {ok, err}. Идемпотентно.
+
+    #465: value-match против эффективного плеча (clients.claude_code или канонический дефолт).
 
     Issue #307 (value-match provenance, #112): удаляем proxy-ключ ТОЛЬКО когда его значение ==
     наш managed прокси; чужое (корпоративный/ручной) не трогаем. Если force-enable раньше
@@ -382,12 +411,13 @@ def disable():
     with _settings_lock() as lock:
         if lock.get("err"):
             return {"ok": False, "err": lock["err"]}
-        r = _disable_locked()
+        r = _disable_locked(state_path)
     return _lock_release_note(r, lock)
 
 
-def _disable_locked():
+def _disable_locked(state_path=None):
     """Тело disable() под _settings_lock (см. disable())."""
+    effective, _entry = _claude_code_entry(state_path)
     data = _load()
     if data is None:
         return {"ok": False, "err": "settings.json нечитаем/битый — отказ без мутации (issue #307)"}
@@ -398,7 +428,7 @@ def _disable_locked():
         changed = False
         managed_removed = False
         for k in ENV_KEYS:
-            if k in env and env[k] == _PROXY:
+            if k in env and env[k] == effective:
                 del env[k]
                 changed = True
                 managed_removed = True
@@ -424,7 +454,7 @@ def _disable_locked():
                     # Восстанавливаем всё с фильтром «!= managed-значению своего класса» —
                     # для neutral-класса фильтр defensive (нашcapture пустоту не пишет), но
                     # страхует от будущих писателей backup'а.
-                    managed_value = _PROXY if k in ENV_KEYS else ""
+                    managed_value = effective if k in ENV_KEYS else ""
                     if v != managed_value:
                         env[k] = v
                 # Finding 2: backup удаляем ТОЛЬКО после подтверждённой записи (ниже) —

@@ -3,6 +3,8 @@
 #
 # Один вход Xray. Chromium использует SOCKS5, HTTP(S) клиентов приложения
 # обслуживает тот же порт через HTTP CONNECT. Node не принимает SOCKS в HTTPS_PROXY.
+# URL — из clients.chatgpt_app в srouter.local.json (#465); Chromium-форма выводится
+# установщиком (socks5h → socks5).
 #
 # Запускает оригинальный App с прокси-флагами. Уже открытое приложение нужно штатно перезапустить.
 #
@@ -27,9 +29,9 @@ for candidate in "/Applications/ChatGPT.app" "/Applications/Codex.app"; do
   break
 done
 LOG="/tmp/codex-app-proxy.log"
-CHROMIUM_PROXY_URL="socks5://127.0.0.1:10808"
+CHROMIUM_PROXY_URL="__SROUTER_CODEX_APP_CHROMIUM_PROXY_URL__"
 APP_PROXY_URL="__SROUTER_CODEX_PROXY_URL__"
-APP_HTTP_PROXY_URL="http://${APP_PROXY_URL#*://}"
+APP_HTTP_PROXY_URL="__SROUTER_CODEX_APP_HTTP_PROXY_URL__"
 LOOPBACK="__SROUTER_CODEX_NO_PROXY__"
 
 if [[ -z "$APP_BUNDLE" || -z "$APP_ID" || ! -x "$APP_EXEC" ]]; then
