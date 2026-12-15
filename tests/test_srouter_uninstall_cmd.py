@@ -69,6 +69,7 @@ def _stub_cmd_uninstall_internals(monkeypatch, *, env_ok, leftover=None, tty=Tru
                         SimpleNamespace(disable=lambda: {"ok": True}))
     monkeypatch.setattr(srouter_cli, "_remove_ppp_hook", lambda *a, **k: "")
     monkeypatch.setattr(srouter_cli, "_remove_codex_wrappers", lambda: "")
+    monkeypatch.setattr(srouter_cli, "chatgpt_env", lambda *a: ("", True))
     if hasattr(srouter_cli, "_remove_codex_zsh_function"):
         # issue #97: лезет в реальный ~/.zshrc (_zshrc_path = Path.home()/.zshrc, не замокан).
         monkeypatch.setattr(srouter_cli, "_remove_codex_zsh_function", lambda: "")
