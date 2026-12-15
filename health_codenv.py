@@ -801,12 +801,8 @@ def _claude_app_proxy_check():
     result = proxy_routes.probe(("claude-app",), "Claude.app")
     if result["status"] in ("down", "mixed"):
         result["detail"] += ". Проверь запуск через ~/bin/claude-app"
-    if result["status"] == "mixed":
-        # Mixed = задокументированная app-internal утечка (remote-tools WS игнорирует и env,
-        # и --proxy-server): лечения до PF follow-up нет → warn + known_limitation, чтобы
-        # check_all вёл её info-only (ревью #404; анти-паттерн #403 — вечный driver на
-        # рабочей wrapper-машине глушит 503-канал и пушит watchdog). Полный обход без
-        # прокси-плеча (down) остаётся driver'ом.
+    # Исключение #404 касается только прямого выхода при работающем прокси. Два прокси — сбой (#476).
+    if result["status"] == "mixed" and result["has_direct"]:
         result = {**result, "status": "warn", "known_limitation": True}
     return result
 

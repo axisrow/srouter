@@ -74,6 +74,38 @@ def test_check_all_immediately_degrades_on_direct_syn(monkeypatch):
     assert "100" in failed[0]["detail"]
 
 
+@pytest.mark.usefixtures("offline_proxy_audit")
+@pytest.mark.parametrize("peer, expected, limited", [
+    ("127.0.0.1:10808", "mixed", False),
+    ("192.0.2.10:443", "warn", True),
+])
+def test_claude_mixed_routes_in_doctor_health_and_panel(monkeypatch, peer, expected, limited):
+    import dashboard
+    import srouter_cli
+
+    probe = health._claude_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_claude_app_proxy_check", probe)
+    monkeypatch.setattr(health, "cached_attribution", lambda: None)
+    ps = "100 1 /Applications/Claude.app/Contents/MacOS/Claude\n"
+    sockets = ("Claude 100 user 3u IPv4 TCP 127.0.0.1:50001->127.0.0.1:8118 (ESTABLISHED)\n"
+               f"Claude 100 user 4u IPv4 TCP 127.0.0.1:50002->{peer} (ESTABLISHED)\n")
+    calls = _sample(monkeypatch, sockets, ps, ps)
+    client = dashboard.app.test_client()
+    response = client.get("/health")
+    assert response.status_code == (200 if limited else 503)
+    assert response.get_json()["status"] == ("ok" if limited else "degraded")
+    assert srouter_cli.cmd_doctor(None) == (0 if limited else 1)
+
+    panel = client.get("/api/proxy/overview").get_json()
+    row = next(r for r in panel["consumers"] if r["id"] == "claude-app")
+    assert row["runtime"] == expected
+    assert row["known_limitation"] is limited
+    assert row["mismatch"] is not limited
+    assert any("Claude.app" in message for message in panel["warnings"]) is not limited
+    assert sum(cmd[0] == "/usr/sbin/lsof" for cmd in calls) == 3
+
+
 def test_specific_roles_and_address_boundaries(monkeypatch):
     cli = "/usr/local/bin/codex"
     processes = (f"21 1 {cli}\n22 1 {cli}\n23 1 {cli}\n24 1 {cli}\n"

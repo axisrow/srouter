@@ -373,8 +373,8 @@ def probe(clients, title, *, observed=None):
     sockets = observed.sockets(*clients)
     found = {route for route in ("xray", "privoxy")
              if any(conn["state"] == "ESTABLISHED" and conn["path"] == route for conn in sockets)}
-    direct = [conn for conn in sockets if conn["path"] == "direct"]
-    if direct:
+    has_direct = any(conn["path"] == "direct" for conn in sockets)
+    if has_direct:
         status = "mixed" if found else "down"
     elif len(found) > 1:
         status = "mixed"
@@ -392,4 +392,4 @@ def probe(clients, title, *, observed=None):
             if matches:
                 details.append(f"{label} {state} PID {','.join(matches)}")
     detail = "; ".join(details) or f"нет подтверждённого маршрута (PID {','.join(sorted(pids))})"
-    return {"status": status, "source": "runtime", "detail": f"{title} — {detail}"}
+    return {"status": status, "source": "runtime", "has_direct": has_direct, "detail": f"{title} — {detail}"}
