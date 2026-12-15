@@ -185,7 +185,12 @@ def _process(comm, parent):
 
 
 def _ao_origin(pid, parents, commands):
-    """Родитель AO может запускать Codex через оболочку или отдельный host."""
+    """Родитель AO может запускать Codex через оболочку или отдельный host.
+
+    Промежуточные codex-процессы (ao → codex exec → codex app-server) не прерывают
+    подъём по цепочке: иначе app-server получил бы профиль обычного сервера и чужие
+    разрешения. Обрыв — на launchd, пустом имени (обрезан ps) или независимом инструменте.
+    """
     seen = {pid}
     parent = parents.get(pid)
     while parent and parent not in seen:
@@ -193,7 +198,7 @@ def _ao_origin(pid, parents, commands):
         name = os.path.basename(commands.get(parent, ""))
         if name == "ao":
             return True
-        if not name or name in ("codex", "launchd") or name in _TOOLS:
+        if not name or name == "launchd" or name in _TOOLS:
             break
         parent = parents.get(parent)
     return False
@@ -251,6 +256,7 @@ class Snapshot:
         self.app_proxy_flag = False
         self.ps_ok = False
         self.partial = False
+        self.roles_confirmed = False
         result = sys_probe.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], timeout=3)
         if result.get("timeout") or result.get("rc") not in (0, None):
             self.error = "timeout ps" if result.get("timeout") else "ps недоступен"
@@ -270,6 +276,7 @@ class Snapshot:
                 self.processes[pid] = {"pid": pid, "client": role[0], "component": role[1],
                                        "settings": {}}
         if not self.processes:
+            self.roles_confirmed = True
             return
         pids = ",".join(self.processes)
         args = sys_probe.run(["/bin/ps", "-wwE", "-p", pids, "-o", "pid=,args="], timeout=3)
@@ -314,13 +321,24 @@ class Snapshot:
                             process.update(client="codex-server", component="daemon" if daemon else "app-server")
                     else:
                         process.update(client="codex", component=command)
+        # Второй ps — роли и env. Таймаут или ненулевой rc (исчезшие PID, частичный вывод)
+        # означают неполный снимок: роль не подтверждена, но уже собранные данные сохраняем.
+        if args.get("timeout") or args.get("rc") not in (0, None):
+            self.partial = True
+        else:
+            self.roles_confirmed = True
         _assign_profiles(self.processes, parents, commands)
         sockets = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
                                  "-iTCP", "-iUDP"], timeout=3)
-        if sockets.get("timeout") or sockets.get("rc") not in (0, 1, None):
-            self.error = "timeout lsof" if sockets.get("timeout") else "lsof недоступен"
+        # Частичный вывод lsof при таймауте всё равно содержит живые сокеты — сохраняем их.
+        lsof_degraded = sockets.get("timeout") or sockets.get("rc") == 1
+        if sockets.get("timeout"):
+            self.error = "timeout lsof"
+            self.partial = True
+        elif sockets.get("rc") not in (0, 1, None):
+            self.error = "lsof недоступен"
             return
-        self.partial = sockets.get("rc") == 1
+        self.partial = self.partial or lsof_degraded
         destinations = None
         for line in (sockets.get("out") or "").splitlines():
             match = _ENDPOINT.search(line)
@@ -347,8 +365,10 @@ class Snapshot:
                                      "peer": str(address), "port": port, "state": state or "UDP",
                                      "protocol": protocol.lower(),
                                      "destination": destination, "outbound": outbound})
-        if self.partial and not self.connections:
-            self.error = "lsof недоступен"
+        if lsof_degraded and not self.connections:
+            # Ноль данных при деградации lsof: нельзя утверждать «сокетов нет» — пробы
+            # обязаны уйти в unknown. Частичный снимок из второго ps сокеты не обесценивает.
+            self.error = self.error or "lsof недоступен"
 
     def pids(self, *clients):
         return {pid for pid, process in self.processes.items() if process["client"] in clients}

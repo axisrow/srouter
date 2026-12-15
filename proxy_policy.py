@@ -167,7 +167,9 @@ def audit(rows, path=None):
                 verdict = policy.socket(process["profile"], connection)
                 connection["policy"] = verdict
                 decisions.append(verdict["decision"])
-                if connection["path"] == "direct" or connection.get("outbound") == "direct":
+                # direct_forbidden покрывает public direct, частные IPv4/IPv6 и выход мимо
+                # туннеля — ровно те попытки, что policy.socket запретил как прямой обход.
+                if verdict["reason"] == "direct_forbidden":
                     bypass.add(f"PID {process['pid']} {connection['state']}")
         if row["id"] in CLIENTS or row["id"] == "tools" or decisions:
             row["policy"] = {**policy.summary(), "denied": decisions.count("deny"),

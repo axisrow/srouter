@@ -1079,14 +1079,22 @@ def _speedtest_list(limit) -> int:
 def cmd_proxy_policy(args) -> int:
     """Проверить правила или показать наблюдения/кандидатов без изменения настроек."""
     import proxy_policy
+    import proxy_routes
     policy = proxy_policy.load(args.state)
     report = policy.summary()
+    observation_error = ""
     if args.policy_action == "candidates":
         report["candidates"] = proxy_policy.candidates()
     elif args.policy_action == "observed":
-        report["observed"] = proxy_policy.observed()
+        # observed остаётся массивом; сбой/частичность снимка — рядом, отдельными полями.
+        snap = proxy_routes.snapshot()
+        report["observed"] = proxy_policy.observed(snap)
+        report["observation_error"] = snap.error
+        report["partial"] = bool(snap.partial)
+        report["roles_confirmed"] = bool(snap.roles_confirmed)
+        observation_error = snap.error
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 1 if policy.error else 0
+    return 1 if policy.error or observation_error else 0
 
 
 def cmd_doctor(args) -> int:
