@@ -4,6 +4,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
+from pathlib import Path
 import select
 import shutil
 import socket
@@ -19,7 +20,10 @@ from sys_probe import port_open, run
 
 NODE = "/Applications/ChatGPT.app/Contents/Resources/node"
 XRAY = shutil.which("xray") or "/opt/homebrew/bin/xray"
-pytestmark = pytest.mark.skipif(os.getenv("SROUTER_CHATGPT_LAB") != "1", reason="Отдельный прогон на macOS")
+pytestmark = pytest.mark.skipif(
+    os.getenv("SROUTER_CHATGPT_LAB") != "1" or not Path(NODE).is_file() or not Path(XRAY).is_file(),
+    reason="Отдельный прогон на macOS с ChatGPT.app и xray",
+)
 
 
 class Upgrade(BaseHTTPRequestHandler):

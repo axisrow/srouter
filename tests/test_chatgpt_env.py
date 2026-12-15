@@ -69,6 +69,18 @@ def test_refuse_symlink_and_backup_failure(zshrc, monkeypatch):
     assert zshrc.read_text() == "# user\n"
 
 
+def test_install_refuses_unadaptable_proxy_scheme(zshrc, monkeypatch):
+    # dashboard_common сменил scheme: replace промахнулся, HTTP_PROXY получил socks5:// —
+    # Node его не примет. Install обязан отказать, а не молча ставить инертный блок.
+    drifted = "socks5://127.0.0.1:10808"
+    monkeypatch.setattr(wrappers, "_CODEX_PROXY_URL", drifted)
+    monkeypatch.setattr(wrappers, "_CHATGPT_HTTP", drifted)
+    assert command("install") == 1
+    assert not zshrc.exists()
+    assert command("status") == 0
+    assert not zshrc.exists()
+
+
 def test_install_keeps_concurrent_edits(zshrc, monkeypatch):
     zshrc.write_text("# user\n")
 

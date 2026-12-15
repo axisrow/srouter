@@ -549,6 +549,10 @@ def chatgpt_env(env, action: str) -> tuple[str, bool]:
 
         backup = ""
         if action == "install":
+            if _CHATGPT_HTTP == _CODEX_PROXY_URL:
+                # replace("socks5h://") промахнулся (смена схемы в dashboard_common): HTTP_PROXY
+                # ушёл бы с socks-схемой, Node её не примет — fail-closed вместо инертного блока.
+                return "ChatGPT: схема SOCKS_PROXY_URL не адаптируема в HTTP, блок не поставлен.", False
             if original:
                 backup = _backup_and_rotate(path, env)
                 if not backup:
