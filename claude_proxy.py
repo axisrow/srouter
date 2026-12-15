@@ -44,13 +44,23 @@ def _claude_code_entry(state_path=None):
     """(effective_proxy, entry) клиента claude_code (#465).
 
     source=config → clients.claude_code.proxy из srouter.local.json (валидатор local_state
-    гарантирует http(s)://loopback:порт); source=default → канонический _PROXY (шов
-    monkeypatch тестов сохранён). entry.err непуст при отброшенном настроенном значении —
-    enable обязан отказать, а не тихо записать дефолт (loose-validator-recurring-leak)."""
+    гарантирует http(s)://loopback:порт); source=default → канонический _PROXY — missing-файл
+    (readable=True) и секция без настройки; source=unknown → файл существует, но нечитаем или
+    верхний уровень не JSON-object: выбранный адрес установить НЕВОЗМОЖНО → effective=None,
+    enable/disable отказывают без мутации, status показывает причину. Тихий дефолт здесь
+    особенно опасен: путь мутирующий — enable записал бы 8118 вместо настроенных 9119,
+    а disable удалил бы из settings ключи, совпавшие с угаданным дефолтом (ревью #472).
+    entry.err непуст при любом отброшенном настроенном значении (loose-validator-recurring-leak)."""
     state, readable = local_state.load_state_checked(path=state_path)
     entry = local_state.client_proxy_settings(state if readable else None)["claude_code"]
-    effective = entry["url"] if entry["source"] == "config" else _PROXY
-    return effective, entry
+    if entry["source"] == "config":
+        return entry["url"], entry
+    if readable:
+        return _PROXY, entry
+    unknown = {"url": "", "source": "unknown",
+               "err": "srouter.local.json нечитаем или не JSON-object — выбранный адрес "
+                      "clients.claude_code установить невозможно"}
+    return None, unknown
 
 SETTINGS = Path.home() / ".claude" / "settings.json"
 # Claude Code/node уважают HTTPS_PROXY; HTTP_PROXY добавляем для полноты (HTTP-эндпоинты).
@@ -151,7 +161,7 @@ def status(state_path=None):
     data = _load()
     env = data.get("env") if isinstance(data, dict) else None
     if not isinstance(env, dict):
-        unknown = data is None or not isinstance(data, dict)
+        unknown = entry["err"] != "" or data is None or not isinstance(data, dict)
         return {"enabled": False, "proxy": "",
                 "state": _contract.UNKNOWN if unknown else _contract.ABSENT,
                 "provider_direct": False, "no_proxy": "", "socks_neutralized": False,
@@ -163,12 +173,19 @@ def status(state_path=None):
     host_set = {h for h in hosts.split(",") if h}
     np_set = {h.strip().lower() for h in no_proxy.split(",") if h.strip()}
     provider_direct = bool(host_set & np_set)
-    state = _contract.aggregate(
-        _contract.classify(k in env, env.get(k, ""), effective) for k in ENV_KEYS)
     # Issue #331: SOCKS-плечо нейтрализовано = оба neutral-ключа присутствуют с пустой строкой
     # (строгая форма: частичная нейтрализация — не нейтрализация, all_proxy без ALL_PROXY
     # всё ещё протекает в lower-first-стеки).
     socks_neutralized = all(k in env and env[k] == "" for k in NEUTRAL_PROXY_KEYS)
+    if entry["err"]:
+        # Выбранный адрес неизвестен (битый clients / нечитаемый state) — классификацию
+        # managed/foreign по дефолту не делаем: честный unknown с причиной (ревью #472).
+        return {"enabled": False, "proxy": val, "state": _contract.UNKNOWN,
+                "provider_direct": provider_direct, "no_proxy": no_proxy,
+                "socks_neutralized": socks_neutralized,
+                "proxy_source": entry["source"], "proxy_err": entry["err"]}
+    state = _contract.aggregate(
+        _contract.classify(k in env, env.get(k, ""), effective) for k in ENV_KEYS)
     return {"enabled": val == effective, "proxy": val, "state": state,
             "provider_direct": provider_direct, "no_proxy": no_proxy,
             "socks_neutralized": socks_neutralized,
@@ -417,7 +434,12 @@ def disable(state_path=None):
 
 def _disable_locked(state_path=None):
     """Тело disable() под _settings_lock (см. disable())."""
-    effective, _entry = _claude_code_entry(state_path)
+    effective, entry = _claude_code_entry(state_path)
+    if entry["err"]:
+        # Выбранный адрес неизвестен (нечитаемый state / битый clients): value-match по
+        # угаданному дефолту удалил бы из settings ЧУЖИЕ или наши ключы неверно — fail-closed
+        # без мутации (ревью #472: disable не зная выбранного адреса ключи не трогает).
+        return {"ok": False, "err": f"{entry['err']}; настройки не тронуты"}
     data = _load()
     if data is None:
         return {"ok": False, "err": "settings.json нечитаем/битый — отказ без мутации (issue #307)"}

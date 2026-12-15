@@ -10,6 +10,7 @@ import os
 import pytest
 
 import claude_proxy
+import proxy_config_contract
 from dashboard_common import HTTP_PROXY_URL
 
 
@@ -819,3 +820,54 @@ def test_default_source_without_clients_section(monkeypatch, tmp_path):
     assert data["env"]["HTTPS_PROXY"] == EXPECTED_CLAUDE_PROXY
     s = claude_proxy.status(state_path=state)
     assert s["enabled"] is True and s["proxy_source"] == "default" and s["proxy_err"] == ""
+
+
+# ==== #465/ревью: нечитаемый state — выбранный адрес установить невозможно ====
+
+def test_enable_refuses_unreadable_state_without_mutation(monkeypatch, tmp_path):
+    """Битый JSON / верхний уровень не-object в state: выбранный адрес неизвестен →
+    enable (включая force=True) отказывает БЕЗ записи дефолта в settings.json.
+    Отсутствующий файл — НЕ этот случай: missing даёт readable=True и дефолты."""
+    settings = _setup(monkeypatch, tmp_path)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{truncated", encoding="utf-8")
+
+    r = claude_proxy.enable(state_path=broken)
+    assert r["ok"] is False and "нечитаем" in r["err"]
+    assert not settings.exists(), "тихая запись дефолта 8118 запрещена"
+
+    arr = tmp_path / "array.json"
+    arr.write_text("[]", encoding="utf-8")
+    r = claude_proxy.enable(force=True, state_path=arr)
+    assert r["ok"] is False and "нечитаем" in r["err"]
+    assert not settings.exists()
+
+
+def test_status_reports_unreadable_state_reason(monkeypatch, tmp_path):
+    """status на нечитаемом state показывает причину и unknown-вердикт —
+    неотличимо от «секции нет» быть не должно."""
+    _setup(monkeypatch, tmp_path)
+    broken = tmp_path / "broken.json"
+    broken.write_text("{truncated", encoding="utf-8")
+
+    s = claude_proxy.status(state_path=broken)
+
+    assert s["proxy_err"] != "" and "нечитаем" in s["proxy_err"]
+    assert s["proxy_source"] == "unknown" and s["enabled"] is False
+    assert s["state"] == proxy_config_contract.UNKNOWN
+
+
+def test_disable_refuses_unreadable_state_without_touching_settings(monkeypatch, tmp_path):
+    """disable при нечитаемом state НЕ удаляет ключи, совпавшие с дефолтом 8118:
+    value-match по угаданному адресу запрещён — настройки не тронуты."""
+    settings = _setup(monkeypatch, tmp_path)
+    settings.write_text(json.dumps(
+        {"env": {"HTTPS_PROXY": EXPECTED_CLAUDE_PROXY, "OTHER": "x"}}), encoding="utf-8")
+    broken = tmp_path / "broken.json"
+    broken.write_text("{truncated", encoding="utf-8")
+
+    r = claude_proxy.disable(state_path=broken)
+
+    assert r["ok"] is False and "нечитаем" in r["err"]
+    assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {
+        "HTTPS_PROXY": EXPECTED_CLAUDE_PROXY, "OTHER": "x"}, "файл неизменён"
