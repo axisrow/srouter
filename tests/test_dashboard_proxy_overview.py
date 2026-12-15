@@ -8,8 +8,12 @@
 GET (не POST) -> не попадает под _MUTATION_LOCK: чтение картины не должно конкурировать
 с мутациями и получать 409.
 """
+import pytest
+
 import dashboard
 import proxy_registry
+
+pytestmark = pytest.mark.usefixtures("offline_proxy_audit")
 
 
 def _get(path):

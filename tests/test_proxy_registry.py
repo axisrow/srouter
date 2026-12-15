@@ -14,7 +14,11 @@ runtime (идёт ли трафик на самом деле). Ни одна п�
   claude_proxy: нет ни present, ни status, ни paths
 Общее ядро всех трёх — только {enabled, proxy}.
 """
+import pytest
+
 import proxy_registry
+
+pytestmark = pytest.mark.usefixtures("offline_proxy_audit")
 
 
 def _spec(reg, consumer_id):
@@ -103,7 +107,8 @@ def test_mismatch_configured_but_not_working_is_surfaced(monkeypatch):
                         lambda: {"status": "down", "verdict": "proxy-broken", "works": False})
     reg = proxy_registry.overview(probe=True)
     git = _spec(reg, "git")
-    assert git["configured"] is True and git["runtime"] == "down"
+    assert git["configured"] is True and git["delivery"] == "down"
+    assert git["runtime"] == "unknown"
     assert any("git" in w for w in reg["warnings"]), reg["warnings"]
 
 
@@ -253,7 +258,7 @@ def test_config_only_consumers_never_claim_runtime_ok(monkeypatch):
                         lambda fn: {"status": "ok", "detail": "якобы физически ok"})
     monkeypatch.setattr(proxy_registry, "_effective", lambda: {"status": "ok"})
     reg = proxy_registry.overview(probe=True)
-    for cid in ("vscode", "desktop"):
+    for cid in ("vscode", "gui"):
         row = _spec(reg, cid)
         assert row["evidence"] == "config-only", row
         assert row["runtime"] == "n/a", (
@@ -261,26 +266,73 @@ def test_config_only_consumers_never_claim_runtime_ok(monkeypatch):
             f"получено {row['runtime']}")
 
 
-def test_running_reflects_process_alive_gated(monkeypatch):
-    """running — process-alive ось (#302): заполняется ТОЛЬКО когда есть с чем сравнивать
-    (гейт по образцу #337), и не выдумывается для потребителей без процесса (git/system)."""
-    monkeypatch.setattr(proxy_registry, "_effective", lambda: {"status": "ok"})
-    monkeypatch.setattr(proxy_registry, "_process_running",
-                        lambda cid: {"claude": True, "desktop": True, "vscode": False}.get(cid))
-    reg = proxy_registry.overview(probe=True)
+def test_running_uses_passive_process_snapshot(monkeypatch):
+    commands = []
+
+    def fake_run(cmd, timeout):
+        commands.append(cmd[0])
+        processes = "42 1 /Applications/ChatGPT.app/Contents/Resources/codex\n43 1 /usr/bin/claude"
+        return {"rc": 0, "out": processes if cmd[0] == "/bin/ps" else "", "timeout": False}
+
+    monkeypatch.setattr(proxy_registry.sys_probe, "run", fake_run)
+    reg = proxy_registry.overview(probe=False)
     assert _spec(reg, "claude")["running"] is True
     assert _spec(reg, "desktop")["running"] is True
     assert _spec(reg, "vscode")["running"] is False
-    assert _spec(reg, "git")["running"] is None
+    assert _spec(reg, "git")["running"] is False
+    assert commands.count("/usr/sbin/lsof") == 1
 
 
-def test_running_not_measured_without_probe(monkeypatch):
-    """probe=False — открытие страницы лёгкое: running не измеряется (None), не выдумывается."""
-    monkeypatch.setattr(proxy_registry, "_effective", lambda: {"status": "ok"})
-    monkeypatch.setattr(proxy_registry, "_process_running",
-                        lambda cid: (_ for _ in ()).throw(AssertionError("ps не должен зваться без probe")))
-    reg = proxy_registry.overview(probe=False)
-    assert _spec(reg, "desktop")["running"] is None
+def _snapshot_run(sockets, processes, args):
+    def fake_run(cmd, timeout):
+        if cmd[0] == "/bin/ps" and cmd[1] == "-axo":
+            return {"rc": 0, "timeout": False, "out": processes}
+        if cmd[0] == "/bin/ps":
+            return {"rc": 0, "timeout": False, "out": args}
+        if cmd[0] == "/usr/sbin/lsof":
+            return {"rc": 0, "timeout": False, "out": sockets}
+        return {"rc": 0, "timeout": False, "out": ""}
+    return fake_run
+
+
+def test_config_only_runtime_requires_full_expected_match(monkeypatch):
+    """Ревью #471: пассивный апгрейд config-only честен — ok только когда ВСЕ
+    ESTABLISHED-пути совпадают с expected. Легитимный direct VSCode (telemetry/marketplace
+    по whitelist-контракту) не даёт вечных warn/mismatch на здоровой машине (#302)."""
+    vscode_comm = "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
+
+    def overview_with(sockets):
+        monkeypatch.setattr(proxy_registry.sys_probe, "run", _snapshot_run(
+            sockets, f"700 1 {vscode_comm}\n", f"700 {vscode_comm}\n"))
+        monkeypatch.setattr(proxy_registry.proxy_routes, "_xray_destinations", lambda: {})
+        return proxy_registry.overview()
+
+    reg = overview_with(
+        "Code 700 axisrow 33u IPv4 TCP 10.1.1.1:50000->93.184.216.34:443 (ESTABLISHED)\n")
+    row = _spec(reg, "vscode")
+    assert row["runtime"] in ("n/a", "unknown"), \
+        f"легитимный direct helper'а — не warn; got {row['runtime']}"
+    assert not row["mismatch"], row
+    assert not any("VSCode" in warning for warning in reg["warnings"]), reg["warnings"]
+
+    reg = overview_with(
+        "Code 700 axisrow 34u IPv4 TCP 127.0.0.1:50001->127.0.0.1:10808 (ESTABLISHED)\n")
+    row = _spec(reg, "vscode")
+    assert row["runtime"] == "ok", f"все пути совпали с expected — честный ok; got {row['runtime']}"
+
+
+def test_git_direct_passive_socket_is_not_a_false_warning(monkeypatch):
+    """github direct — легитимный режим (#199): прямой ESTABLISHED git'а не должен
+    превращаться пассивным аудитом в warn/mismatch на здоровой машине."""
+    comm = "/usr/bin/git-remote-https"
+    monkeypatch.setattr(proxy_registry.sys_probe, "run", _snapshot_run(
+        "git 800 axisrow 5u IPv4 TCP 10.1.1.1:51000->140.82.121.4:443 (ESTABLISHED)\n",
+        f"800 1 {comm}\n", f"800 {comm} fetch origin\n"))
+    reg = proxy_registry.overview()
+    row = _spec(reg, "git")
+    assert row["runtime"] in ("n/a", "unknown"), row
+    assert not row["mismatch"], row
+    assert not reg["warnings"], reg["warnings"]
 
 
 def test_git_active_probe_only_when_configured(monkeypatch):
@@ -314,9 +366,8 @@ def test_git_verified_probe_failure_explains_unknown(monkeypatch):
     assert "не удалась" in git["detail"], git
 
 
-def test_git_verified_probe_result_becomes_runtime(monkeypatch):
-    """configured=True + probe=True: активный ls-remote стеком самого git — настоящий
-    per-потребительский физический замер; его вердикт и есть runtime."""
+def test_git_verified_probe_measures_delivery(monkeypatch):
+    """Результат git ls-remote относится к доставке, маршрут измеряется отдельно."""
     monkeypatch.setattr(proxy_registry.git_proxy, "status",
                         lambda: {"enabled": True, "present": True,
                                  "proxy": "http://127.0.0.1:8118",
@@ -326,7 +377,8 @@ def test_git_verified_probe_result_becomes_runtime(monkeypatch):
     monkeypatch.setattr(proxy_registry, "_effective", lambda: {"status": "ok"})
     reg = proxy_registry.overview(probe=True)
     git = _spec(reg, "git")
-    assert git["runtime"] == "down"
+    assert git["delivery"] == "down"
+    assert git["runtime"] == "unknown"
     # главный сценарий панели работает и для git: настроен + не идёт = предупреждение
     assert any("git" in w for w in reg["warnings"]), reg["warnings"]
 

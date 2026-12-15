@@ -1,22 +1,9 @@
-"""ТДД-тесты health._codex_app_proxy_check: doctor диагностирует ChatGPT.app без прокси (#189).
+"""Аудит ChatGPT.app: сокеты Rust, Chromium и прочих помощников проверяются раздельно."""
+import pytest
 
-Корень #189 (verify, lsof per-process + logs_2.sqlite): ChatGPT.app = Electron-оболочка над
-Rust-бинарником. Rust app-server (/Resources/codex, основной WS к wss://chatgpt.com) НЕ уважает
-системный SOCKS, берёт ТОЛЬКО env SOCKS5 из launchd gui-домена (codenv LaunchAgent). codenv снят/битый
-→ env пуст → Rust app-server напрямую → GFW рвёт ('failed to connect... error_kind=TimedOut').
-
-Чек детектит фактический маршрут App-PID (lsof) — gui-env больше не источник прокси
-(контракт 2026-10-07: ambient не сеется, пустой gui-env — норма). Когда App не запущен /
-маршрут недоказуем → unknown (info-only, не роняет вердикт — fail-closed).
-
-Контракт _codex_app_proxy_check() → {status, source, detail}:
-  status="ok"      — App-PID идут через SOCKS5 10808 (env задан точечно, wrapper);
-  status="warn"    — маршрут через privoxy 8118 (рвёт long-lived WS #120);
-  status="down"    — App-PID реально держат external-сокеты (прямой egress, GFW порвёт
-                     chatgpt.com) — независимо от gui-env;
-  status="unknown" — App не запущен, lsof недоступен или маршрут недоказуем (idle).
-"""
 import health
+import health_codenv
+import proxy_routes
 
 APP_CODEX_COMM = "/Applications/ChatGPT.app/Contents/Resources/codex"  # Rust app-server ChatGPT.app
 SOCKS5 = "socks5h://127.0.0.1:10808"
@@ -151,20 +138,13 @@ def test_app_proxy_down_when_stale_app_direct_despite_gui_socks5(monkeypatch):
 
 
 def test_app_proxy_distinguishes_chromium_helper_direct_from_rust_stale(monkeypatch):
-    """Direct Chromium helper gets a Chromium-specific diagnosis, not a false Rust stale diagnosis."""
-    helper = (
-        "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/"
-        "151.0.7922.170/Helpers/Codex (Service).app/Contents/MacOS/Codex (Service)"
-    )
-    ps = f"96016 {helper}\n"
+    ps = f"96016 {CHROMIUM_HELPER_COMM}\n"
     monkeypatch.setattr(health.sys_probe, "run",
-                        _fake(ps, _gui_env({"ALL_PROXY": SOCKS5}),
-                              lsof_out=_lsof_external("96016")))
-    res = health._codex_app_proxy_check()
-    assert res["status"] == "down"
-    detail = res["detail"].lower()
-    assert "chromium" in detail or "helper" in detail
-    assert "rust app-server" not in detail
+                        _fake(ps, _gui_env({"ALL_PROXY": SOCKS5}), lsof_out=_lsof_external("96016")))
+    assert health._codex_app_proxy_check()["status"] == "unknown"
+    result = proxy_routes.probe(("desktop-helpers",), "ChatGPT.app helpers")
+    assert result["status"] == "down"
+    assert "96016" in result["detail"]
 
 
 def test_app_proxy_unknown_when_app_idle_no_socks_socket(monkeypatch):
@@ -454,26 +434,13 @@ def test_app_proxy_detects_chromium_helper_without_codex_basename(monkeypatch):
 
 
 def test_app_proxy_down_when_chromium_helper_leaks_direct_despite_gui_socks5(monkeypatch):
-    """Chromium helper держит external ESTABLISHED мимо прокси, хотя gui-env SOCKS5 корректен → down.
-
-    Живая эмпирика сессии: launchctl getenv показывал верный socks5h://127.0.0.1:10808, НО Chromium
-    network-service процесс (comm без basename 'codex') слал ~37 сокетов напрямую — ни один не шёл
-    через 10808/8118. Это ровно симптом net::ERR_CONNECTION_TIMED_OUT в UI (GFW режет прямой путь).
-    """
-    ps = f"71234 {CHROMIUM_HELPER_COMM}\n"
+    ps = f"71234 {CHROMIUM_HELPER_COMM} --utility-sub-type=network.mojom.NetworkService\n"
     monkeypatch.setattr(health.sys_probe, "run",
-                        _fake(ps, _gui_env({"HTTPS_PROXY": SOCKS5, "ALL_PROXY": SOCKS5}),
-                              lsof_out=_lsof_external("71234")))
-    res = health._codex_app_proxy_check()
-    assert res["status"] == "down", (
-        f"Chromium helper течёt мимо прокси (gui-env SOCKS5 корректен, lsof external) → down; got {res}"
-    )
+                        _fake(ps, _gui_env({"HTTPS_PROXY": SOCKS5}), lsof_out=_lsof_external("71234")))
+    monkeypatch.setattr(health_codenv.system_proxy_control, "status", lambda: {"status": "unknown"})
+    assert health._codex_app_chromium_proxy_check()["status"] == "down"
 
 
-# Generic .app-helper (ни rust, ни chromium network-service) — _codex_app_process_kind классифицирует
-# его как "helper" (docstring health_codex.py:73 «must not be reported as the Rust app-server»), но
-# _codex_app_proxy_check проверяет external_by_kind ТОЛЬКО по "chromium"/"rust" (health_codenv.py
-# :700-713) — leak с "helper"-kind PID падает в generic Rust-ветку и врёт диагнозом.
 GENERIC_HELPER_COMM = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
 
 
@@ -491,17 +458,37 @@ def test_app_proxy_rust_not_running_with_empty_gui_env_is_not_degradation(monkey
         f"detail честно называет причину: Rust не запущен; got {res}"
 
 
-def test_app_proxy_generic_helper_leak_stays_down_with_empty_gui_env(monkeypatch):
-    """#362 cycle-review: «не запущен» — не деградация, но ДОКАЗАННЫЙ утечный маршрут
-    generic (.app)-helper'а при пустом gui-env — по-прежнему down: unknown-ветка обязана
-    проверить сокеты через _app_pids_route, а не возвращать unknown вслепую
-    (chromium-check покрывает только NetworkService, generic-helper — только здесь)."""
+@pytest.mark.parametrize("gui", [{}, {"HTTPS_PROXY": SOCKS5}, {"HTTPS_PROXY": PRIVOXY}])
+@pytest.mark.parametrize("socket_state", ["SYN_SENT", "ESTABLISHED"])
+def test_app_proxy_chromium_socks_does_not_confirm_rust(monkeypatch, socket_state, gui):
+    ps = f"60826 {APP_CODEX_COMM}\n71234 {CHROMIUM_HELPER_COMM}\n"
+    rust_socket = _lsof_external("60826").replace("ESTABLISHED", socket_state)
+    monkeypatch.setattr(health.sys_probe, "run", _fake(ps, _gui_env(gui),
+                        lsof_out=_lsof_socks("71234") + rust_socket))
+    result = health._codex_app_proxy_check()
+    assert result["status"] == "down"
+    assert "60826" in result["detail"]
+    assert socket_state in result["detail"]
+
+
+def test_app_proxy_second_rust_pid_cannot_mask_syn_sent(monkeypatch):
+    ps = f"101 {APP_CODEX_COMM}\n102 {APP_CODEX_COMM}\n"
+    pending = _lsof_external("102").replace("ESTABLISHED", "SYN_SENT")
+    monkeypatch.setattr(health.sys_probe, "run", _fake(
+        ps, _gui_env({}), lsof_out=_lsof_socks("101") + pending))
+    result = health._codex_app_proxy_check()
+    assert result["status"] == "mixed"
+    assert "102" in result["detail"] and "SYN_SENT" in result["detail"]
+
+
+@pytest.mark.parametrize("gui", [{}, {"HTTPS_PROXY": SOCKS5}])
+def test_app_proxy_generic_helper_leak_uses_own_status(monkeypatch, gui):
     ps = f"81234 {GENERIC_HELPER_COMM}\n"
     monkeypatch.setattr(health.sys_probe, "run",
-                        _fake(ps, _gui_env({}), lsof_out=_lsof_external("81234")))
-    res = health._codex_app_proxy_check()
-    assert res["status"] == "down", \
-        f"generic helper с external-сокетом при пустом gui-env — driver, не observe: got {res}"
+                        _fake(ps, _gui_env(gui), lsof_out=_lsof_external("81234")))
+    with proxy_routes.audit_session():
+        assert health._codex_app_proxy_check()["status"] == "unknown"
+        assert proxy_routes.probe(("desktop-helpers",), "ChatGPT.app helpers")["status"] == "down"
 
 
 def test_app_proxy_empty_gui_env_does_not_blame_rust_when_only_chromium_running(monkeypatch):
@@ -520,18 +507,3 @@ def test_app_proxy_empty_gui_env_does_not_blame_rust_when_only_chromium_running(
         f"detail советует чинить codenv для Rust, хотя Rust не запущен (только Chromium); got {res}"
     )
     assert "не запущен" in detail, f"detail должен честно называть причину: Rust не запущен; got {res}"
-
-
-def test_app_proxy_down_diagnosis_does_not_blame_rust_for_generic_helper_leak(monkeypatch):
-    """Non-rust non-chromium .app-helper течёт мимо прокси → down НЕ должен обвинять Rust app-server
-    (никакого 'Resources/codex' PID вообще не запущено — обвинение было бы ложным).
-    """
-    ps = f"81234 {GENERIC_HELPER_COMM}\n"
-    monkeypatch.setattr(health.sys_probe, "run",
-                        _fake(ps, _gui_env({"HTTPS_PROXY": SOCKS5, "ALL_PROXY": SOCKS5}),
-                              lsof_out=_lsof_external("81234")))
-    res = health._codex_app_proxy_check()
-    assert res["status"] == "down", f"generic helper leak должен быть down; got {res}"
-    assert "rust app-server" not in res["detail"].lower(), (
-        f"detail ложно обвиняет Rust app-server, хотя течёт non-rust non-chromium helper; got {res}"
-    )
