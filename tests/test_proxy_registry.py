@@ -283,6 +283,58 @@ def test_running_uses_passive_process_snapshot(monkeypatch):
     assert commands.count("/usr/sbin/lsof") == 1
 
 
+def _snapshot_run(sockets, processes, args):
+    def fake_run(cmd, timeout):
+        if cmd[0] == "/bin/ps" and cmd[1] == "-axo":
+            return {"rc": 0, "timeout": False, "out": processes}
+        if cmd[0] == "/bin/ps":
+            return {"rc": 0, "timeout": False, "out": args}
+        if cmd[0] == "/usr/sbin/lsof":
+            return {"rc": 0, "timeout": False, "out": sockets}
+        return {"rc": 0, "timeout": False, "out": ""}
+    return fake_run
+
+
+def test_config_only_runtime_requires_full_expected_match(monkeypatch):
+    """Ревью #471: пассивный апгрейд config-only честен — ok только когда ВСЕ
+    ESTABLISHED-пути совпадают с expected. Легитимный direct VSCode (telemetry/marketplace
+    по whitelist-контракту) не даёт вечных warn/mismatch на здоровой машине (#302)."""
+    vscode_comm = "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
+
+    def overview_with(sockets):
+        monkeypatch.setattr(proxy_registry.sys_probe, "run", _snapshot_run(
+            sockets, f"700 1 {vscode_comm}\n", f"700 {vscode_comm}\n"))
+        monkeypatch.setattr(proxy_registry.proxy_routes, "_xray_destinations", lambda: {})
+        return proxy_registry.overview()
+
+    reg = overview_with(
+        "Code 700 axisrow 33u IPv4 TCP 10.1.1.1:50000->93.184.216.34:443 (ESTABLISHED)\n")
+    row = _spec(reg, "vscode")
+    assert row["runtime"] in ("n/a", "unknown"), \
+        f"легитимный direct helper'а — не warn; got {row['runtime']}"
+    assert not row["mismatch"], row
+    assert not any("VSCode" in warning for warning in reg["warnings"]), reg["warnings"]
+
+    reg = overview_with(
+        "Code 700 axisrow 34u IPv4 TCP 127.0.0.1:50001->127.0.0.1:10808 (ESTABLISHED)\n")
+    row = _spec(reg, "vscode")
+    assert row["runtime"] == "ok", f"все пути совпали с expected — честный ok; got {row['runtime']}"
+
+
+def test_git_direct_passive_socket_is_not_a_false_warning(monkeypatch):
+    """github direct — легитимный режим (#199): прямой ESTABLISHED git'а не должен
+    превращаться пассивным аудитом в warn/mismatch на здоровой машине."""
+    comm = "/usr/bin/git-remote-https"
+    monkeypatch.setattr(proxy_registry.sys_probe, "run", _snapshot_run(
+        "git 800 axisrow 5u IPv4 TCP 10.1.1.1:51000->140.82.121.4:443 (ESTABLISHED)\n",
+        f"800 1 {comm}\n", f"800 {comm} fetch origin\n"))
+    reg = proxy_registry.overview()
+    row = _spec(reg, "git")
+    assert row["runtime"] in ("n/a", "unknown"), row
+    assert not row["mismatch"], row
+    assert not reg["warnings"], reg["warnings"]
+
+
 def test_git_active_probe_only_when_configured(monkeypatch):
     """git (#302): физический замер возможен только АКТИВНЫЙ (процесс <2с, пассивный lsof
     промахивается — эмпирика design-анализа). runtime идёт из активной пробы; когда

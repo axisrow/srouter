@@ -571,6 +571,21 @@ def test_check_all_no_false_verdict_when_endpoint_override(monkeypatch, active_c
     assert "неприменима" in proxy_check["detail"]
 
 
+@pytest.mark.usefixtures("offline_proxy_audit")
+def test_check_all_claude_app_known_limitation_is_info_only(monkeypatch):
+    """Ревью #471: warn+known_limitation Claude.app (задокументированный app-internal WS-микс)
+    — info-only: не driver, вердикт остаётся ok, 503-канал и пуш watchdog не задеты (#404)."""
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_claude_app_proxy_check",
+                        lambda: {"status": "warn", "known_limitation": True, "source": "runtime",
+                                 "detail": "частично проксирован — известная утечка WS"})
+    result = health.check_all()
+    cap_check = next(check for check in result["checks"]
+                     if check["name"].startswith("claude-app-proxy"))
+    assert cap_check.get("info") is True, "known_limitation warn — info-only, не driver"
+    assert result["status"] == "ok", "известная утечка не роняет вердикт"
+
+
 def test_check_all_unknown_when_files_override_runtime_diverges(monkeypatch):
     """#337 интеграция: файловский override + дивергентный exec-env → unknown-чек, вердикт ok.
 

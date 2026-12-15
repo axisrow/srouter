@@ -58,15 +58,19 @@ def test_warn_when_route_socks(monkeypatch):
     assert res["status"] == "warn", f"SOCKS5-плечо (#127 Claude ломается) → warn; got {res}"
 
 
-def test_mixed_proxied_and_external_is_a_mismatch(monkeypatch):
+def test_mixed_proxied_and_external_is_known_limitation(monkeypatch):
+    """Ревью #471: mixed = задокументированная app-internal утечка (remote-tools WS игнорирует
+    и env, и --proxy-server, лечения до PF follow-up нет) → warn + known_limitation, чтобы
+    check_all вёл её info-only (#404/#403: вечный driver на рабочей wrapper-машине глушит
+    503-канал и пушит watchdog). Утечка остаётся видимой: плечо и PID в detail."""
     ps = f"83907 {APP_CLAUDE_COMM}\n83912 {HELPER_COMM}\n"
     for port in (8118, 10808):
         lsof = (_lsof_proxied("83912", f"127.0.0.1:{port}")
                 + _lsof_proxied("83907", "192.0.2.10:443"))
         monkeypatch.setattr(health.sys_probe, "run", _fake(ps, lsof))
         result = health._claude_app_proxy_check()
-        assert result["status"] == "mixed"
-        assert not result.get("known_limitation")
+        assert result["status"] == "warn"
+        assert result.get("known_limitation") is True
         assert str(port) in result["detail"]
         assert "83907" in result["detail"]
 

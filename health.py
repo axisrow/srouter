@@ -631,7 +631,10 @@ def check_all(*, active_claude=False):
         ("claude-app-proxy (Claude.app маршрут)", cap),
     ):
         route_check = {"name": name, "ok": result["status"] == "ok", "detail": result["detail"]}
-        if result["status"] == "unknown":
+        # unknown — fail-closed info (#362); known_limitation — задокументированный
+        # app-internal микс Claude.app: info-only, вечный driver на рабочей wrapper-машине
+        # глушит 503-канал (ревью #404, прецедент _codex_isolation_check).
+        if result["status"] == "unknown" or result.get("known_limitation"):
             route_check["info"] = True
         checks.append(route_check)
     # Семейство ~/bin-wrapper'ов (инцидент-класс 2026-10-07): file-evidence — симлинки в

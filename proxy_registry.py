@@ -252,6 +252,7 @@ def _row(spec, probe, checks, observed):
         else proxy_routes.safe_proxy(proxy),
         "runtime": "n/a", "running": None, "evidence": spec.evidence,
         "outbound": "unknown", "delivery": "unknown", "delivery_source": "",
+        "known_limitation": False,
         "partial": observed.partial or bool(observed.error),
         "processes": observed.rows(spec.id), "detail": spec.note,
         "manageable": spec.manageable, "note": spec.note, "direct_exceptions": [],
@@ -272,6 +273,7 @@ def _row(spec, probe, checks, observed):
                 check = proxy_routes.probe((spec.id,), spec.title, observed=observed)
             row["runtime"] = check["status"]
             row["detail"] = proxy_routes.safe_detail(check.get("detail"))
+            row["known_limitation"] = bool(check.get("known_limitation"))
             if check.get("direct_host") and re.fullmatch(r"[a-z0-9._:-]+", check["direct_host"]):
                 row["direct_exceptions"] = [check["direct_host"]]
         except Exception as exc:  # noqa: BLE001
@@ -294,14 +296,16 @@ def _row(spec, probe, checks, observed):
     if row["runtime"] not in _RUNTIME_ALLOWED:
         row["runtime"] = "unknown"
     if spec.evidence != "physical":
+        # Ревью #471: апгрейд evidence честен только при ПОЛНОМ совпадении ESTABLISHED-путей
+        # с expected. Легитимный direct (whitelist-контракт: VSCode telemetry/marketplace,
+        # github-direct #199) не превращается пассивным снимком в вечный warn/mismatch —
+        # решение #302 (config-only без runtime-вердикта) остаётся в силе.
         sockets = observed.sockets(spec.id)
         paths = {conn["path"] for conn in sockets if conn["state"] == "ESTABLISHED"
                  and conn["path"] not in ("private", "loopback")}
-        if paths:
+        if paths and paths == {row["expected"]}:
             row["evidence"] = "physical"
-            row["runtime"] = "ok" if len(paths) == 1 else "mixed"
-            if row["expected"] in ("xray", "privoxy") and row["expected"] not in paths:
-                row["runtime"] = "warn"
+            row["runtime"] = "ok"
         elif sockets:
             row["runtime"] = "unknown"
     endpoints = {endpoint for process in row["processes"] for endpoint in process["settings"].values()}
@@ -324,7 +328,10 @@ def _row(spec, probe, checks, observed):
                         for conn in observed.sockets(spec.id))
         if not remaining:
             row["outbound"] = next(iter(exits)) if len(exits) == 1 else "mixed"
-    row["mismatch"] = (row["runtime"] in ("down", "warn")
+    # known_limitation (задокументированный app-internal микс Claude.app) — виден в runtime,
+    # но не mismatch: лечения до PF follow-up нет (#404), вечный «настроен, но не идёт»
+    # на рабочей машине = анти-паттерн #403.
+    row["mismatch"] = ((row["runtime"] in ("down", "warn") and not row["known_limitation"])
                        or (spec.evidence == "physical" and row["runtime"] == "mixed")
                        or row["delivery"] == "down")
     return row
