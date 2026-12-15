@@ -1,0 +1,259 @@
+"""Регрессии #464. Все процессы и журналы в тестах искусственные."""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+import health
+import proxy_registry
+import proxy_routes
+from test_health import _all_up_monkey
+
+
+RUST = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+CHROMIUM = "/Applications/ChatGPT.app/Contents/Frameworks/Helpers/ChatGPT Helper.app/Contents/MacOS/ChatGPT Helper"
+PROCESSES = f"100 1 {RUST}\n200 1 {CHROMIUM}\n"
+ARGS = (f"100 {RUST} app-server HTTP_PROXY=socks5h://user:fake-secret@127.0.0.1:10808/test?key=hidden\n"
+        f"200 {CHROMIUM} --utility-sub-type=network.mojom.NetworkService\n")
+SOCKS = "Helper 200 user 3u IPv4 TCP 127.0.0.1:50200->127.0.0.1:10808 (ESTABLISHED)\n"
+DIRECT = "codex 100 user 5u IPv6 TCP [::1]:50100->[2001:db8::11]:443 (SYN_SENT)\n"
+
+
+def _sample(monkeypatch, sockets, processes=PROCESSES, args=ARGS):
+    calls = []
+
+    def run(cmd, timeout):
+        calls.append(cmd)
+        if cmd[0] == "/bin/ps":
+            output = processes if cmd[1] == "-axo" else args
+        elif cmd[0] == "/usr/sbin/lsof":
+            output = sockets
+        else:
+            output = ""
+        return {"out": output, "timeout": False, "rc": 0}
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", run)
+    monkeypatch.setattr(proxy_routes, "_xray_destinations", lambda: {})
+    monkeypatch.setattr(proxy_registry, "_stack", lambda: {"privoxy": True, "xray": True})
+    monkeypatch.setattr(proxy_registry, "_workspace_result", lambda observed: "unknown")
+    return calls
+
+
+def test_overview_passive_split_routes_and_redaction(monkeypatch):
+    calls = _sample(monkeypatch, SOCKS + DIRECT)
+    monkeypatch.setattr(proxy_registry.git_proxy, "status", lambda: {
+        "enabled": False, "state": "foreign", "proxy": "https://user:fake-secret@host.invalid:8080/a?key=hidden"})
+    monkeypatch.setattr(proxy_registry, "_effective", lambda: pytest.fail("active probe"))
+    result = proxy_registry.overview()
+    rows = {row["id"]: row for row in result["consumers"]}
+    assert {"git", "gh", "go", "ssh", "ao", "cursor", "vscode", "codex", "codex-server",
+            "codex-ide", "desktop", "desktop-helpers", "chromium", "claude-app", "claude"} <= rows.keys()
+    assert rows["desktop"]["runtime"] == "down"
+    assert rows["desktop"]["mismatch"]
+    assert rows["desktop"]["processes"][0]["sockets"][0]["state"] == "SYN_SENT"
+    assert rows["desktop"]["processes"][0]["settings"]["HTTP_PROXY"] == "socks5h://127.0.0.1:10808"
+    assert rows["chromium"]["runtime"] == "ok"
+    assert rows["chromium"]["delivery"] == rows["chromium"]["outbound"] == "unknown"
+    assert rows["git"]["proxy"] == "https://host.invalid:8080"
+    assert "fake-secret" not in json.dumps(result) and "hidden" not in json.dumps(result)
+    assert any("Rust" in warning for warning in result["warnings"])
+    assert sum(cmd[0] == "/usr/sbin/lsof" for cmd in calls) == 1
+
+
+def test_check_all_immediately_degrades_on_direct_syn(monkeypatch):
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    _sample(monkeypatch, SOCKS + DIRECT)
+    result = health.check_all()
+    assert result["status"] == "degraded"
+    failed = [check for check in result["checks"] if not check.get("info") and not check["ok"]]
+    assert len(failed) == 1
+    assert "SYN_SENT" in failed[0]["detail"]
+    assert "100" in failed[0]["detail"]
+
+
+@pytest.mark.usefixtures("offline_proxy_audit")
+@pytest.mark.parametrize("peer, expected, limited", [
+    ("127.0.0.1:10808", "mixed", False),
+    ("192.0.2.10:443", "warn", True),
+])
+def test_claude_mixed_routes_in_doctor_health_and_panel(monkeypatch, peer, expected, limited):
+    import dashboard
+    import srouter_cli
+
+    probe = health._claude_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_claude_app_proxy_check", probe)
+    monkeypatch.setattr(health, "cached_attribution", lambda: None)
+    ps = "100 1 /Applications/Claude.app/Contents/MacOS/Claude\n"
+    sockets = ("Claude 100 user 3u IPv4 TCP 127.0.0.1:50001->127.0.0.1:8118 (ESTABLISHED)\n"
+               f"Claude 100 user 4u IPv4 TCP 127.0.0.1:50002->{peer} (ESTABLISHED)\n")
+    calls = _sample(monkeypatch, sockets, ps, ps)
+    client = dashboard.app.test_client()
+    response = client.get("/health")
+    assert response.status_code == (200 if limited else 503)
+    assert response.get_json()["status"] == ("ok" if limited else "degraded")
+    assert srouter_cli.cmd_doctor(None) == (0 if limited else 1)
+
+    panel = client.get("/api/proxy/overview").get_json()
+    row = next(r for r in panel["consumers"] if r["id"] == "claude-app")
+    assert row["runtime"] == expected
+    assert row["known_limitation"] is limited
+    assert row["mismatch"] is not limited
+    assert any("Claude.app" in message for message in panel["warnings"]) is not limited
+    assert sum(cmd[0] == "/usr/sbin/lsof" for cmd in calls) == 3
+
+
+def test_specific_roles_and_address_boundaries(monkeypatch):
+    cli = "/usr/local/bin/codex"
+    processes = (f"21 1 {cli}\n22 1 {cli}\n23 1 {cli}\n24 1 {cli}\n"
+                 "25 1 /Applications/Cursor.app/Contents/MacOS/Cursor\n"
+                 f"26 25 {cli}\n27 1 /usr/bin/ssh\n28 27 /usr/bin/nc\n29 1 /usr/bin/nc\n")
+    args = f"21 {cli} resume\n22 {cli} exec\n23 {cli} app-server --listen unix://\n24 {cli} app-server\n"
+    sockets = ("codex 21 user 3u IPv6 TCP [::1]:50001->[::1]:10808 (ESTABLISHED)\n"
+               "codex 22 user 4u IPv4 TCP 127.0.0.1:50002->127.0.0.1:81180 (ESTABLISHED)\n"
+               "codex 23 user 5u IPv4 TCP 10.1.1.1:50003->10.1.1.2:443 (SYN_SENT)\n"
+               "codex 24 user 6u IPv4 TCP 10.1.1.1:50004->127.0.0.1:10808 (SYN_SENT)\n")
+    _sample(monkeypatch, sockets, processes, args)
+    observed = proxy_routes.snapshot()
+    assert [proc["component"] for proc in observed.rows("codex")] == ["resume", "exec"]
+    assert [proc["component"] for proc in observed.rows("codex-server")] == ["daemon", "app-server"]
+    assert observed.pids("codex-ide") == {"26"}
+    assert observed.pids("ssh") == {"27", "28"}
+    assert len(observed.sockets("codex")) == 1
+    assert proxy_routes.probe(("codex-server",), "daemon", observed=observed)["status"] == "unknown"
+
+
+def test_command_tools_do_not_inherit_the_desktop_verdict(monkeypatch):
+    tool = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    processes = f"100 1 {tool}\n200 1 {RUST}\n300 100 {RUST}\n"
+    args = f"100 {tool}\n200 {RUST} app-server\n300 {RUST} sandbox macos\n"
+    _sample(monkeypatch, SOCKS + DIRECT, processes, args)
+    with proxy_routes.audit_session():
+        observed = proxy_routes.snapshot()
+        assert observed.pids("tools") == {"100", "300"}
+        assert observed.pids("desktop") == {"200"}
+        assert health._codex_app_proxy_check()["status"] == "ok"
+
+
+def test_ao_origin_survives_shell_and_server_role(monkeypatch):
+    cli = "/home/example/.ao/bin/codex"
+    ps = ("10 1 /bin/ao\n20 10 /bin/zsh\n"
+          + "".join(f"{pid} 20 {cli}\n" for pid in (100, 101, 102, 103))
+          + f"104 1 {cli}\n105 101 /usr/bin/git\n")
+    args = (f"100 {cli} resume\n101 {cli} app-server\n102 {cli} app-server --listen unix://\n"
+            f"103 {cli} exec-server\n104 {cli} app-server\n")
+    _sample(monkeypatch, DIRECT.replace("100 user", "101 user"), ps, args)
+    observed = proxy_routes.snapshot()
+    assert [observed.processes[str(i)]["profile"] for i in range(100, 106)] == [
+        "codex-ao", "codex-ao-server", "codex-ao-daemon", "codex-ao-exec", "unknown", "tool-git"]
+    row = next(r for r in proxy_registry.audit_rows(observed) if r["id"] == "codex-server")
+    assert row["mismatch"] and "AO · app-server PID 101" in proxy_registry.route_summary(row)
+    assert not proxy_routes._ao_origin("1", {"1": "2", "2": "1"}, {"2": "/bin/sh"})
+
+
+def test_same_helper_binary_distinguishes_node_network_and_unknown(monkeypatch):
+    helper = CHROMIUM.replace("ChatGPT Helper", "Codex (Aperitif)")
+    ps = "".join(f"{pid} 1 {helper}\n" for pid in range(100, 105))
+    args = (f"100 {helper} --type=utility --utility-sub-type=node.mojom.NodeService NODE_USE_ENV_PROXY=1\n"
+            f"101 {helper} --type=utility --utility-sub-type=network.mojom.NetworkService\n"
+            f"102 {helper} --type=gpu-process\n103 {helper} --type=renderer\n"
+            f"104 {helper} --utility-sub-type=network.mojom.NetworkServiceOther\n")
+    _sample(monkeypatch, DIRECT + SOCKS.replace("200 user", "101 user"), ps, args)
+    observed = proxy_routes.snapshot()
+    assert [observed.processes[str(i)]["profile"] for i in range(100, 105)] == [
+        "desktop-node", "chromium", "desktop-gpu", "desktop-renderer", "unknown"]
+    rows = {r["id"]: r for r in proxy_registry.audit_rows(observed)}
+    assert rows["chromium"]["runtime"] == "ok"
+    assert rows["desktop-helpers"]["mismatch"]
+    assert "NODE_USE_ENV_PROXY=1" in proxy_registry.route_summary(rows["desktop-helpers"])
+    assert "NodeService PID 100" in proxy_registry.route_summary(rows["desktop-helpers"])
+
+
+def test_direct_provider_is_separate_from_forbidden_attempt(monkeypatch):
+    ps = "100 1 /usr/bin/claude\n"
+    monkeypatch.setattr(health, "_read_endpoint_config", lambda: {
+        "base_url": "https://api.z.ai/provider?secret=hidden", "no_proxy": ".Z.AI", "source": "settings.json"})
+    _sample(monkeypatch, DIRECT, ps, "")
+    rows = proxy_registry.overview()["consumers"]
+    claude = next(row for row in rows if row["id"] == "claude")
+    assert claude["direct_exceptions"] == ["api.z.ai"]
+    assert not claude["mismatch"] and "hidden" not in json.dumps(claude)
+    monkeypatch.setattr("health_claude.ANTHROPIC_SUBNETS", ("2001:db8::/32",))
+    _sample(monkeypatch, DIRECT, ps, "")
+    result = health._claude_proxy_probe()
+    assert result["status"] == "down" and "SYN_SENT" in result["detail"]
+
+
+def test_channel_success_cannot_mask_account_failure(monkeypatch):
+    _sample(monkeypatch, SOCKS + SOCKS.replace("200 user", "100 user"))
+    monkeypatch.setattr(proxy_registry, "_workspace_result", lambda observed: "down")
+    monkeypatch.setattr(proxy_registry, "_diagnose_config", lambda *args: None)
+    monkeypatch.setattr(proxy_registry, "_effective", lambda: {"status": "ok"})
+    monkeypatch.setattr(proxy_registry, "_git_verified", lambda: {"status": "ok"})
+    monkeypatch.setattr(proxy_routes.sys_probe, "socks_probe", lambda *args, **kwargs: {"kind": "ok"})
+    result = proxy_registry.overview(probe=True)
+    desktop = next(row for row in result["consumers"] if row["id"] == "desktop")
+    assert desktop["runtime"] == "ok" and desktop["channel_probe"]["kind"] == "ok"
+    assert desktop["mismatch"] and desktop["delivery"] == "down"
+    assert any("account/read" in warning for warning in result["warnings"])
+
+
+@pytest.mark.parametrize(("exit_tag", "expected"), [("reality", "tunnel"), ("direct", "direct")])
+def test_outbound_requires_recent_unique_access_record(monkeypatch, tmp_path, exit_tag, expected):
+    config = tmp_path / "config.json"
+    access = tmp_path / "access.log"
+    config.write_text(json.dumps({
+        "log": {"access": str(access)}, "inbounds": [{"tag": "entry", "port": 10808}],
+        "outbounds": [{"tag": "reality", "protocol": "vless"}, {"tag": "direct", "protocol": "freedom"}],
+    }))
+    monkeypatch.setattr(proxy_routes.local_state, "XRAY_CONFIG_PATH", str(config))
+    stamp = datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    line = f"{stamp} from tcp:127.0.0.1:50200 accepted tcp:example.org:443 [entry -> {exit_tag}]\n"
+    access.write_text(line + line.replace("50200", "50201").replace(stamp, "2000/01/01 00:00:00"))
+    matches = proxy_routes._xray_destinations()
+    source = proxy_routes._endpoint("127.0.0.1:50200")
+    assert matches == {source: ("example.org:443", expected)}
+    access.write_text(line + line)
+    assert proxy_routes._xray_destinations()[source] is None
+
+
+def test_workspace_requires_current_process_and_recent_reply(monkeypatch, tmp_path):
+    with monkeypatch.context() as context:
+        _sample(context, SOCKS)
+        observed = proxy_routes.snapshot()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    now = datetime.now(timezone.utc)
+    root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
+    root.mkdir(parents=True)
+    path = root / "codex-desktop-test-100-t0-i1.log"
+    stamp = now.isoformat()
+    path.write_text("2000-01-01T10:00:00Z response_routed method=account/read\n")
+    assert proxy_registry._workspace_result(observed) == "unknown"
+    path.write_text(f"{stamp} warning workspace routing discovery timed out\n")
+    assert proxy_registry._workspace_result(observed) == "down"
+    path.write_text(f"{stamp} response_routed method=account/read\n")
+    assert proxy_registry._workspace_result(observed) == "ok"
+    path.rename(path.with_name("codex-desktop-test-555-t0-i1.log"))
+    assert proxy_registry._workspace_result(observed) == "unknown"
+
+
+def test_ao_reports_separate_codex_and_scm_settings_with_one_read(monkeypatch):
+    ao = proxy_registry.ao_proxy
+    calls = []
+
+    def settings(method, url, timeout):
+        calls.append((method, url))
+        return {"status": 200, "data": {"scmProxyUrl": "", "codexProxyUrl": ao.PROXY}}
+
+    monkeypatch.setattr(ao, "_daemon_base_url", lambda: "http://127.0.0.1:12345")
+    monkeypatch.setattr(ao, "_request", settings)
+    monkeypatch.setattr(ao, "desired_url", lambda: "")
+    row = {}
+    spec = next(item for item in proxy_registry.CONSUMERS if item.id == "ao")
+    proxy_registry._diagnose_config(spec, row, True, {})
+    assert calls == [("GET", "http://127.0.0.1:12345/api/v1/settings")]
+    assert row["configured"] is False
+    assert row["codex_proxy"] == "configured"

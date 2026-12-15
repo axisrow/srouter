@@ -466,9 +466,9 @@ def test_cli_wired_into_wrappers_and_uninstall():
 def test_app_flag_detector_single_source():
     """Канон detector-must-be-function (ревью #457): ps-argv детектор --proxy-server один —
     в codex_app_launcher; health_codenv переиспользует, своего regex не держит."""
-    import health_codenv
-    hc_src = inspect.getsource(health_codenv)
-    assert "app_argv_has_proxy_flag" in hc_src, "health_codenv зовёт общий детектор"
+    import proxy_routes
+    hc_src = inspect.getsource(proxy_routes)
+    assert "app_argv_has_proxy_flag" in hc_src, "снимок использует общий детектор"
     assert "_CODEX_APP_MAIN_RE" not in hc_src, "дубль regex в health_codenv удалён"
     assert "app_argv_has_proxy_flag" in inspect.getsource(cal.status), "status() зовёт его же"
     # поведение детектора (контракт ps-argv канона) — по обеим сторонам один:

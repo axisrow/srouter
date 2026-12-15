@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import re
@@ -15,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 import health
+import install_restore
 import local_state
 import marker_block
 from install_lib import (
@@ -498,11 +500,80 @@ def _backup_and_rotate(zshrc, env):
     from backup_lib import create_backup, rotate_backups
 
     backup = create_backup(zshrc, env)  # timestamped generation, канон-примитив (PR-1 #339)
+    if not backup:
+        return ""
     rotation = rotate_backups(zshrc)
     if rotation["failed"]:
         _log.warning("zshrc: ротация бэкапов не удалила %d поколение(й): %s",
                      len(rotation["failed"]), ", ".join(str(p) for p in rotation["failed"]))
     return backup
+
+
+# CODEX_SHELL наследуют и дочерние процессы. Нужен именно запрос env от главного процесса (#468).
+CHATGPT_ENV_BEGIN = "# >>> srouter-managed-chatgpt-env-v1 >>>"
+CHATGPT_ENV_END = "# <<< srouter-managed-chatgpt-env-v1 <<<"
+_CHATGPT_HTTP = _CODEX_PROXY_URL.replace("socks5h://", "http://")
+_CHATGPT_DELIMITER = r"printf '\0%s\0' '_SHELL_ENV_DELIMITER_'"
+_CHATGPT_ENV_BLOCK = f"""{CHATGPT_ENV_BEGIN}
+if [[ ${{CODEX_SHELL-}} == 1 && -o login && -o interactive &&
+      ${{ZSH_EXECUTION_STRING-}} == "{_CHATGPT_DELIMITER}; command env -0 || exit; {_CHATGPT_DELIMITER}; exit" &&
+      $(/bin/ps -p "$PPID" -o comm= 2>/dev/null) == /Applications/ChatGPT.app/Contents/MacOS/ChatGPT ]]; then
+  export NODE_USE_ENV_PROXY=1
+  export HTTP_PROXY={_CHATGPT_HTTP} HTTPS_PROXY={_CHATGPT_HTTP}
+  export http_proxy=$HTTP_PROXY https_proxy=$HTTPS_PROXY
+  export NO_PROXY={CODEX_NO_PROXY_LOOPBACK} no_proxy={CODEX_NO_PROXY_LOOPBACK}
+fi
+{CHATGPT_ENV_END}"""
+
+
+def chatgpt_env(env, action: str) -> tuple[str, bool]:
+    """Ручная настройка для запуска ChatGPT.app из Dock. Откат сохраняет соседние правки."""
+    path = _zshrc_path()
+    try:
+        original = install_restore._snapshot(path)
+        if original and "link" in original:
+            return "ChatGPT: ~/.zshrc — ссылка, оставлена без изменений.", False
+        text = base64.b64decode(original["data"]).decode() if original else ""
+        block = marker_block.find_managed_block(text, CHATGPT_ENV_BEGIN, CHATGPT_ENV_END)
+        marked = CHATGPT_ENV_BEGIN in text or CHATGPT_ENV_END in text
+        if marked and (not block or block.span_text != _CHATGPT_ENV_BLOCK):
+            return "ChatGPT: повреждён или изменён блок ~/.zshrc. Проверь его вручную.", False
+        if action == "status" or (action == "install" and block) or (action == "uninstall" and not block):
+            state = "установлен" if block else "отсутствует"
+            return f"ChatGPT: блок ~/.zshrc {state}.", True
+
+        backup = ""
+        if action == "install":
+            if _CHATGPT_HTTP == _CODEX_PROXY_URL:
+                # replace("socks5h://") промахнулся (смена схемы в dashboard_common): HTTP_PROXY
+                # ушёл бы с socks-схемой, Node её не примет — fail-closed вместо инертного блока.
+                return "ChatGPT: схема SOCKS_PROXY_URL не адаптируема в HTTP, блок не поставлен.", False
+            if original:
+                backup = _backup_and_rotate(path, env)
+                if not backup:
+                    return "ChatGPT: не удалось создать бэкап ~/.zshrc.", False
+            updated = (text + "\n" if original else "") + _CHATGPT_ENV_BLOCK + "\n"
+        elif action == "uninstall" and block:
+            before, after = text[:block.begin_idx], text[block.end_idx_inclusive + 1:]
+            # Снимаем только свой разделитель. Не склеиваем команды, дописанные после блока.
+            if not after or before.endswith("\n\n") or before == "\n":
+                before = before[:-1]
+            updated = before + after
+        else:
+            return "ChatGPT: неизвестное действие.", False
+
+        if install_restore._snapshot(path) != original:
+            return "ChatGPT: ~/.zshrc изменился, повтори команду.", False
+        if action == "uninstall" and text == _CHATGPT_ENV_BLOCK + "\n":
+            # В существующий файл всегда добавляем разделитель перед блоком, даже в пустой.
+            path.unlink()
+        else:
+            metadata = original or {"mode": 0o600, "uid": os.getuid(), "gid": os.getgid(), "acl": ""}
+            install_restore._restore(path, dict(metadata, data=base64.b64encode(updated.encode()).decode()))
+        note = f" Бэкап: {backup}." if backup else ""
+        return "ChatGPT: ~/.zshrc обновлён." + note + " Перезапусти приложение штатно из Dock.", True
+    except (OSError, ValueError) as exc:
+        return f"ChatGPT: ошибка ~/.zshrc ({exc}).", False
 
 
 def _ensure_home_bin_in_path(env) -> str:

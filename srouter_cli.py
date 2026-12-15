@@ -100,6 +100,8 @@ from srouter_launchd import (
     _remove_ppp_hook,
 )
 from codex_wrappers import (
+    CHATGPT_ENV_BEGIN,
+    CHATGPT_ENV_END,
     CODEX_CLI_WRAPPER_LEGACY_NAME,  # noqa: F401 — публичный контракт srouter
     CODEX_CLI_WRAPPER_NAME,  # noqa: F401 — публичный контракт srouter
     CODEX_ENV_LABEL,  # noqa: F401 — публичный контракт srouter
@@ -130,6 +132,7 @@ from codex_wrappers import (
     _remove_launchctl_env,
     _remove_one_wrapper,  # noqa: F401 — публичный контракт srouter
     _zshrc_path,  # noqa: F401 — публичный контракт srouter
+    chatgpt_env,
 )
 
 # Claude.app wrapper (инцидент 2026-10-07): env + --proxy-server точечно, канон codex-wrappers.
@@ -183,7 +186,8 @@ def _remaining_user_artifacts(*, skip_paths=()):
     paths = [(path, [marker]) for name, _, marker in CODEX_WRAPPERS for path in [_codex_wrapper_path(name)]]
     paths.extend([
         (_codex_wrapper_path(CODEX_CLI_WRAPPER_LEGACY_NAME), [CODEX_WRAPPERS[0][2]]),
-        (_zshrc_path(), [ZSHRC_PATH_MARKER, ZSHRC_CODEX_FUNC_MARKER_BEGIN, ZSHRC_CODEX_FUNC_MARKER_END]),
+        (_zshrc_path(), [ZSHRC_PATH_MARKER, ZSHRC_CODEX_FUNC_MARKER_BEGIN, ZSHRC_CODEX_FUNC_MARKER_END,
+                         CHATGPT_ENV_BEGIN, CHATGPT_ENV_END]),
         (_claude_wrapper_path(), [CLAUDE_APP_MARKER]),
         (Path(PPP_HOOK_PATH), [PPP_HOOK_MARKER]),
     ])
@@ -500,6 +504,12 @@ def cmd_wrappers_repair(args) -> int:
     return 0
 
 
+def cmd_wrappers_chatgpt_env(args) -> int:
+    note, ok = chatgpt_env(InstallEnv.from_env(), args.action)
+    print(note)
+    return 0 if ok else 1
+
+
 def cmd_wrappers_codex_app(args) -> int:
     """Управление legacy Dock-launcher и проверка прокси ChatGPT/Codex.app."""
     env = _env_from_args(args)
@@ -634,6 +644,11 @@ def cmd_uninstall(args, *, runner=None) -> int:
             errors.append("PPP-hook: исходный файл не восстановлен; история сохранена")
     untouched = handled | blocked
     notes.append(_remove_codex_wrappers(skip_paths=untouched) if untouched else _remove_codex_wrappers())
+    # Блок мог появиться до install и попасть в восстановленный ~/.zshrc.
+    zshrc = _zshrc_path()
+    if str(zshrc.absolute()) not in blocked and not zshrc.is_symlink():
+        note, ok = chatgpt_env(env, "uninstall")
+        (notes if ok else errors).append(note)
     if not skip("zsh"):
         notes.append(_remove_codex_zsh_function())
         notes.append(_remove_home_bin_from_path())
@@ -1974,6 +1989,10 @@ def build_parser() -> argparse.ArgumentParser:
         "repair", help="Переустановить wrapper'ы (marker-gate: чужое не трогаем).")
     add_env_flags(p_wr_repair)
     p_wr_repair.set_defaults(func=cmd_wrappers_repair)
+    p_chatgpt = p_wr_sub.add_parser(
+        "chatgpt-env", help="Прокси NodeService для оригинального ChatGPT.app через ~/.zshrc без изменения Dock.")
+    p_chatgpt.add_argument("action", choices=("status", "install", "uninstall"))
+    p_chatgpt.set_defaults(func=cmd_wrappers_chatgpt_env)
     # codex-app (контракт владельца 2026-11-05): Dock-launcher ChatGPT.app — install ставит
     # launcher + подменяет Dock-тайл, uninstall обратимо возвращает, status read-only.
     # С #465 это только история команды. Создание launcher отключено, откат сохранён.

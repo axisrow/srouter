@@ -29,8 +29,7 @@ Env-override (more-options-better, канон SROUTER_VSCODE_SETTINGS):
   SROUTER_AO_BASE_URL      — прямой URL демона (мимо running.json; дев-старты, тесты);
   SROUTER_AO_RUNNING_JSON  — другой путь до running.json.
 
-Проксирует ТОЛЬКО SCM-клиентов демона (GitHub/GitLab); LLM-провайдеры демона ручкой не
-затрагиваются — NO_PROXY-исключения на стороне AO не нужны (by design, issue #436).
+Автосинхронизация касается только SCM (#436). Диагностика читает настройки Codex отдельно.
 
 Это dashboard-модуль, НЕ root-helper (там свой stdlib-only паритет — shared-код не тащить).
 """
@@ -81,6 +80,22 @@ def _running_json_path():
     return Path(override) if override else DEFAULT_RUNNING_JSON
 
 
+def codex_proxy_status(settings):
+    if "codexProxyUrl" not in settings:
+        return "unsupported"
+    value = settings["codexProxyUrl"]
+    if not isinstance(value, str):
+        return "invalid_response"
+    if value == PROXY:
+        return "configured"
+    return "foreign" if value else "unset"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _request(method, url, *, body=None, timeout=TIMEOUT):
     """Один HTTP-вызов к демону. {status: int|None, data: dict|None, err: str}.
 
@@ -94,7 +109,9 @@ def _request(method, url, *, body=None, timeout=TIMEOUT):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # AO обслуживает настройки на loopback даже при наличии HTTPS_PROXY.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
             try:
                 parsed = json.loads(raw) if raw else {}
