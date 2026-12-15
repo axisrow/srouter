@@ -816,6 +816,17 @@ def _codex_app_chromium_proxy_check():
     if not observed.app_proxy_flag:
         system = system_proxy.status()
         if system.get("status") == "ok" and system.get("any_enabled") is False:
+            # При VPN снимок scutil бывает пустым и при включённом SOCKS на Wi-Fi.
+            service = system_proxy_control.status()
+            socks = service.get("socks") or {}
+            if (service.get("status") == "ok" and service.get("service") == "Wi-Fi"
+                    and (service.get("interface") or "").startswith("en")
+                    and socks.get("enabled") is False
+                    and socks.get("server") == system_proxy_control.TARGET_SERVER
+                    and socks.get("port") == XRAY_PORT):
+                result["source"] = "wifi-socks-off"
+                result["detail"] += ". SOCKS для Wi-Fi выключен. Включи его через srouter system-proxy repair"
+                return result
             result["detail"] += (". Эффективный системный прокси пуст. Проверь запуск "
                                  "через ~/bin/codex-app-proxy после штатного перезапуска приложения")
             return result
