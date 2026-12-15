@@ -790,7 +790,8 @@ def test_enable_refuses_invalid_configured_proxy_without_mutation(monkeypatch, t
 
     r = claude_proxy.enable(state_path=state)
 
-    assert r["ok"] is False and "clients.claude_code.proxy" in r["err"]
+    assert r["ok"] is False
+    assert isinstance(r["err"], str) and "clients.claude_code.proxy" in r["err"]
     assert json.loads(settings.read_text(encoding="utf-8")) == {"env": {"OTHER": "x"}}
     s = claude_proxy.status(state_path=state)
     assert s["proxy_err"] != "" and s["proxy_source"] == "default"
@@ -833,13 +834,15 @@ def test_enable_refuses_unreadable_state_without_mutation(monkeypatch, tmp_path)
     broken.write_text("{truncated", encoding="utf-8")
 
     r = claude_proxy.enable(state_path=broken)
-    assert r["ok"] is False and "нечитаем" in r["err"]
+    assert r["ok"] is False
+    assert isinstance(r["err"], str) and "нечитаем" in r["err"]
     assert not settings.exists(), "тихая запись дефолта 8118 запрещена"
 
     arr = tmp_path / "array.json"
     arr.write_text("[]", encoding="utf-8")
     r = claude_proxy.enable(force=True, state_path=arr)
-    assert r["ok"] is False and "нечитаем" in r["err"]
+    assert r["ok"] is False
+    assert isinstance(r["err"], str) and "нечитаем" in r["err"]
     assert not settings.exists()
 
 
@@ -852,7 +855,8 @@ def test_status_reports_unreadable_state_reason(monkeypatch, tmp_path):
 
     s = claude_proxy.status(state_path=broken)
 
-    assert s["proxy_err"] != "" and "нечитаем" in s["proxy_err"]
+    assert s["proxy_err"] != ""
+    assert isinstance(s["proxy_err"], str) and "нечитаем" in s["proxy_err"]
     assert s["proxy_source"] == "unknown" and s["enabled"] is False
     assert s["state"] == proxy_config_contract.UNKNOWN
 
@@ -868,6 +872,7 @@ def test_disable_refuses_unreadable_state_without_touching_settings(monkeypatch,
 
     r = claude_proxy.disable(state_path=broken)
 
-    assert r["ok"] is False and "нечитаем" in r["err"]
+    assert r["ok"] is False
+    assert isinstance(r["err"], str) and "нечитаем" in r["err"]
     assert json.loads(settings.read_text(encoding="utf-8"))["env"] == {
         "HTTPS_PROXY": EXPECTED_CLAUDE_PROXY, "OTHER": "x"}, "файл неизменён"
