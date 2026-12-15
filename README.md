@@ -383,21 +383,17 @@ Wrappers **не являются границей изоляции** — у ни
 binary/exec.LookPath), поэтому границей служит именно PF. Wrappers остаются как переходный слой и
 оптимизация (направляют трафик по нужному каналу без необходимости полагаться на блок):
 
-- **`~/bin/codex-srouter`** — wrapper CLI: выставляет `HTTP_PROXY/HTTPS_PROXY=socks5h://127.0.0.1:10808`
-  перед вызовом реального codex (`socks5h` = DNS резолвится прокси, важно за GFW). Имя `codex-srouter`
+- **`~/bin/codex-srouter`** — wrapper CLI: выставляет `HTTP_PROXY/HTTPS_PROXY` = `clients.codex_cli.proxy`
+  из `srouter.local.json` (#465; дефолт `socks5h://127.0.0.1:10808`) перед вызовом реального codex
+  (`socks5h` = DNS резолвится прокси, важно за GFW). Имя `codex-srouter`
   (не `codex`) убирает коллизию неймспейса wrapper↔real-binary (issue #169). В интерактивном zsh
   shell-функция `codex()` зовёт его по абсолютному пути — привычный `codex …` сохранён.
-- **`~/bin/codex-app-proxy`** — резервный wrapper App: `open -na Codex.app --args
-  --proxy-server=socks5://...` (Chromium flag; env не дублирует). Нужен только как ручной
-  workaround, если системный SOCKS почему-то нельзя починить/включить — **обычный запуск из
-  Dock работает штатно**: Chromium-оболочка ChatGPT.app/Codex.app читает СИСТЕМНЫЙ macOS SOCKS
-  активного network service (`networksetup -getsocksfirewallproxy`), а не launchctl gui-env.
-  Если Chromium течёт мимо прокси при живом Dock-запуске, причина почти всегда — выключенный/
-  неверный системный SOCKS, а не отсутствие `--proxy-server`: `srouter doctor` покажет её явно
-  и подскажет `srouter system-proxy repair` (настраивает и включает SOCKS `127.0.0.1:10808` на
-  активном network service, бэкапя чужой выключенный endpoint; отказывает без мутации, если там
-  уже настроен чужой ВКЛЮЧЁННЫЙ прокси; мутации транзакции исполняются одной партией —
-  один admin-диалог вместо диалога на каждую команду). `srouter system-proxy restore` возвращает бэкап.
+- **`~/bin/codex-app-proxy`** направляет ChatGPT.app на один вход `clients.chatgpt_app.proxy` из
+  `srouter.local.json` (#465; дефолт — тот же Xray `127.0.0.1:10808`). Chromium использует SOCKS5
+  через `--proxy-server` (socks5-форма выводится установщиком), NodeService и Rust app-server
+  получают HTTP-плечо того же порта (https-настройка не понижается до http), `ALL_PROXY` остаётся
+  socks5h. `NODE_USE_ENV_PROXY=1` действует в дереве приложения. Программы с собственным
+  сетевым клиентом могут игнорировать окружение. Проверяйте каждый процесс отдельно.
 - **LaunchAgent `com.srouter.codenv` — residual-чистка gui-домена (контракт 2026-10-07)** —
   ambient env-прокси в launchd gui-домен НЕ сеется (через туннель ходит только явно попросившее:
   xray-правила, git per-host, per-tool wrappers, `curl -x`). Агент (RunAtLoad + StartInterval=300,
@@ -449,12 +445,49 @@ binary/exec.LookPath), поэтому границей служит именно
 > Фикс на стороне AO — `ALL_PROXY=socks5h://127.0.0.1:10808` в env воркера. Для AO-воркеров всё же лучше
 > держать `ALL_PROXY`, чтобы трафик шёл по нужному каналу сразу.
 
+**Единые настройки клиентов (#465).** Все четыре клиента настраиваются из одной секции
+`clients` в `srouter.local.json` — независимые настройки (например, ChatGPT на порту 24680
+и CLI на 11080 работают одновременно); секция не задана → канонические дефолты, битое
+значение → дефолт + `ВНИМАНИЕ` в статусе install (fallback не молчит):
+
+```json
+"clients": {
+  "chatgpt_app": { "proxy": "socks5h://127.0.0.1:10808" },
+  "codex_cli":   { "proxy": "socks5h://127.0.0.1:10808" },
+  "claude_app":  { "proxy": "http://127.0.0.1:8118" },
+  "claude_code": { "proxy": "http://127.0.0.1:8118" }
+}
+```
+
+Валидатор принимает только `http/https/socks5/socks5h://loopback:порт` без userinfo/пути/
+query/fragment; для `claude_*` socks-схема запрещена (#127/#130). Наследование вариантов
+запуска (проверено на фикстурах, не живыми запусками, кроме отмеченного):
+
+| Вариант | Настройка | Статус |
+|---|---|---|
+| ChatGPT.app: Chromium + NodeService + встроенный Rust app-server | `chatgpt_app` (обёртка: три формы одного входа) | поддержан (рендер проверен; живой запуск App — #469 Dock, SOCKS под VPN — #470) |
+| Codex CLI: интерактив, `exec`, `resume` | `codex_cli` (аргументы проходят через wrapper без изменений) | поддержан (env-композиция проверена на fake-codex) |
+| Codex из PATH мимо wrapper'а (абсолютный путь, `node codex.js`) | — | не перехватывается (best-effort граница, #144; честная граница = PF) |
+| Standalone `codex app-server` / daemon, запущенные через wrapper | наследует `codex_cli` (тот же binary/env) | поддержан по наследованию; живой запуск не проверялся |
+| IDE-расширение `openai.chatgpt` (scoped VSCode `http.proxy`) | канонический вход xray (#459), НЕ следует кастомному `codex_cli` | непроверенный вариант — перенос наследования в IDE отдельный шаг |
+| Claude.app | `claude_app` (обёртка `~/bin/claude-app`) | поддержан (рендер проверен) |
+| Claude Code | `claude_code` (переключатель «Прокси Claude Code» в единой панели прокси дашборда, `POST /api/claude-proxy/enable`, пишет в `~/.claude/settings.json`; битовое значение → отказ enable без мутации) | поддержан (fixture-тесты) |
+
+**Штатный запуск ChatGPT.app (#469).** Запуск через оригинальную иконку Dock
+проверен: zshrc-блок `wrappers chatgpt-env install` отдаёт HTTP-плечо Node-подпроцессам
+и следует за `clients.chatgpt_app` — смена настройки переписывает распознанный
+канонический блок на месте (соседние правки и бэкап сохраняются; ручные правки и
+дубли — отказ). Команда `wrappers codex-app install` больше не создаёт дубликат приложения.
+Важно: при запуске из Dock Chromium-оболочка следует СИСТЕМНОМУ macOS SOCKS активного
+network service (`srouter doctor`/`system-proxy repair` чинят выключенный endpoint);
+флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+
 ## Интеграции
 
 | Инструмент | Подключение |
 |---|---|
-| **Claude Code** | `HTTPS_PROXY=http://127.0.0.1:8118` в `~/.claude/settings.json` (privoxy HTTP; SOCKS5 CC не умеет) |
-| **Codex CLI/App** | **напрямую SOCKS5 в xray** (`socks5h://127.0.0.1:10808`) несколькими живыми путями, минуя privoxy: CLI-wrapper (env), СИСТЕМНЫЙ macOS SOCKS активного network service для Chromium-оболочки App (обычный запуск из Dock — `srouter doctor`/`srouter system-proxy repair` чинят выключенный/неверный SOCKS без переустановки), LaunchAgent `com.srouter.codenv` (residual-чистка gui-домена — контракт 2026-10-07: ambient-прокси не сеется; исторически #189/#190 — gui-SOCKS5 env для Rust app-server), scoped VSCode `http.proxy` (расширение `openai.chatgpt`, #185; только если install обновил существующий settings.json); + **PF kill-switch в ядре** (#168) как будущая fail-closed граница (режет прямой TCP-выход codex на en0–en6/ppp0–ppp1/ipsec0–2, разрешая loopback SOCKS5 по TCP; пока дормантен — пользователь uid 503 уже создаётся install (#186), активируется после полной активации: запуск codex под uid 503 **независимо от wrapper'а** (не sudo -u в wrapper) + доменная изоляция + TCP на en/ppp/ipsec, отдельный follow-up). privoxy портит WS-стриминг Codex (`Reconnecting`/`request timed out`); `[network] proxy_url` в `~/.codex/config.toml` мёртв в codex 0.146 (управляет execution-scoped sandbox-прокси для субпроцессов, не клиентом) — поэтому CLI-wrapper `~/bin/codex-srouter` (имя убирает коллизию wrapper↔real-binary #169) + системный SOCKS (App Chromium) + scoped VSCode `http.proxy` (расширение). `~/bin/codex-app-proxy` остаётся резервным ручным workaround'ом, не основным путём запуска App. См. раздел «Изоляция Codex». |
+| **Claude Code** | `HTTPS_PROXY` = `clients.claude_code.proxy` из `srouter.local.json` (#465; дефолт privoxy HTTP `http://127.0.0.1:8118`; SOCKS5 CC не умеет) в `~/.claude/settings.json` (переключатель «Прокси Claude Code» в панели дашборда; CLI-подкоманды переключения нет) |
+| **Codex CLI/App** | **Xray на одном порту** (дефолт `127.0.0.1:10808`; независимые `clients.chatgpt_app`/`clients.codex_cli` в `srouter.local.json`, #465). CLI использует SOCKS5h, Chromium использует SOCKS5, Node и Rust получают HTTP-прокси на том же входе Xray, LaunchAgent `com.srouter.codenv` (residual-чистка gui-домена — контракт 2026-10-07: ambient-прокси не сеется; исторически #189/#190 — gui-SOCKS5 env для Rust app-server), scoped VSCode `http.proxy` (расширение `openai.chatgpt`, #185/#459 — канонический вход xray, кастом `codex_cli` не наследует; только если install обновил существующий settings.json); + **PF kill-switch в ядре** (#168) как будущая fail-closed граница (режет прямой TCP-выход codex на en0–en6/ppp0–ppp1/ipsec0–2, разрешая loopback SOCKS5 по TCP; пока дормантен — пользователь uid 503 уже создаётся install (#186), активируется после полной активации: запуск codex под uid 503 **независимо от wrapper'а** (не sudo -u в wrapper) + доменная изоляция + TCP на en/ppp/ipsec, отдельный follow-up). privoxy портит WS-стриминг Codex (`Reconnecting`/`request timed out`); `[network] proxy_url` в `~/.codex/config.toml` мёртв в codex 0.146 (управляет execution-scoped sandbox-прокси для субпроцессов, не клиентом) — поэтому CLI-wrapper `~/bin/codex-srouter` (имя убирает коллизию wrapper↔real-binary #169) + App-wrapper `~/bin/codex-app-proxy` + scoped VSCode `http.proxy` (расширение). Для запуска оригинального App используйте `~/bin/codex-app-proxy` после штатного закрытия уже работающего приложения. См. раздел «Изоляция Codex». |
 | **git / gh** | scoped git-прокси `http.https://github.com.proxy → socks5h://127.0.0.1:10808` (xray, `git_proxy.py`); gh работает **напрямую** через Go-стек (GFW не режет) → для VPS-независимости: `gh` через `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy` (оба регистра), `git` через `git -c http.https://github.com.proxy=` (env -u НЕ трогает git-config) — см. раздел «gh / git: прямой доступ» |
 | **Браузер** | системный SOCKS5 `127.0.0.1:10808` (вайтлист разруливает сам) |
 
@@ -1000,20 +1033,18 @@ isolation boundary** — they have no closed invariant (bypassed via PATH / fore
 exec.LookPath), which is why PF is the real boundary. Wrappers remain as a transition layer and an
 optimization (they route traffic through the right channel without relying on the block):
 
-- **`~/bin/codex-srouter`** — CLI wrapper: sets `HTTP_PROXY/HTTPS_PROXY=socks5h://127.0.0.1:10808` before
+- **`~/bin/codex-srouter`** — CLI wrapper: sets `HTTP_PROXY/HTTPS_PROXY` to `clients.codex_cli.proxy`
+  from `srouter.local.json` (#465; default `socks5h://127.0.0.1:10808`) before
   calling the real codex (`socks5h` = DNS resolved by the proxy, matters behind GFW). The name
   `codex-srouter` (not `codex`) removes the wrapper↔real-binary namespace collision (issue #169). In
   interactive zsh a shell function `codex()` calls it by absolute path — the familiar `codex …` stays.
-- **`~/bin/codex-app-proxy`** — fallback App wrapper: `open -na Codex.app --args
-  --proxy-server=socks5://...` (Chromium flag; no env duplication). Only needed as a manual
-  workaround if the system SOCKS can't be fixed/enabled for some reason — **launching from the
-  Dock icon works normally**: ChatGPT.app/Codex.app's Chromium shell reads the SYSTEM macOS SOCKS
-  proxy of the active network service (`networksetup -getsocksfirewallproxy`), not launchd
-  gui-env. If Chromium leaks direct traffic on a normal Dock launch, the cause is almost always a
-  disabled/wrong system SOCKS endpoint, not a missing `--proxy-server`: `srouter doctor` names it
-  and points at `srouter system-proxy repair` (sets and enables SOCKS `127.0.0.1:10808` on the
-  active network service, backing up a disabled foreign endpoint; refuses without mutating if an
-  ENABLED foreign proxy is already there). `srouter system-proxy restore` reverts the backup.
+- **`~/bin/codex-app-proxy`** points ChatGPT.app at one listener, `clients.chatgpt_app.proxy` from
+  `srouter.local.json` (#465; default — the same Xray `127.0.0.1:10808`).
+  Chromium uses SOCKS5 (the installer derives the socks5 form). NodeService and
+  the bundled Rust app-server get the HTTP shoulder of the same port (an https
+  setting is not downgraded to http). The app environment enables Node's
+  built-in proxy support and keeps socks5h for `ALL_PROXY`. Check individual
+  helpers for clients that ignore these settings.
 - **LaunchAgent `com.srouter.codenv` — gui-domain residual cleanup (2026-10-07 contract)** —
   ambient env-proxy is NOT seeded into the launchd gui-domain (only explicitly opted-in traffic
   goes through the tunnel: xray rules, git per-host, per-tool wrappers, `curl -x`). The agent
@@ -1068,6 +1099,47 @@ lease, does not call `pfctl`, and does not verify codex actually runs under uid 
 > the worker env. AO workers should still
 > the fix is on the AO side (`ALL_PROXY=socks5h://127.0.0.1:10808` in the worker env). AO workers
 > should still keep `ALL_PROXY` so traffic takes the right channel immediately.
+
+**Unified client settings (#465).** All four clients are configured from one
+`clients` section of `srouter.local.json` — independent settings (ChatGPT on port
+24680 while the CLI uses 11080 works); when the section is absent the canonical
+defaults apply, and an invalid value falls back to the default with a warning in
+the install status (the fallback is never silent):
+
+```json
+"clients": {
+  "chatgpt_app": { "proxy": "socks5h://127.0.0.1:10808" },
+  "codex_cli":   { "proxy": "socks5h://127.0.0.1:10808" },
+  "claude_app":  { "proxy": "http://127.0.0.1:8118" },
+  "claude_code": { "proxy": "http://127.0.0.1:8118" }
+}
+```
+
+The validator accepts only `http/https/socks5/socks5h://loopback:port` without
+userinfo/path/query/fragment; socks is rejected for `claude_*` (#127/#130).
+Launch-variant inheritance (verified on fixtures, not live launches, except where
+noted): ChatGPT.app Chromium/NodeService/bundled app-server follow `chatgpt_app`
+(three forms of one listener; live Dock launch is #469, SOCKS under VPN is #470);
+Codex CLI interactive/`exec`/`resume` follow `codex_cli` (arguments pass through
+the wrapper unchanged, env composition verified on fake-codex); a standalone
+`codex app-server`/daemon launched through the wrapper inherits `codex_cli` by
+construction, live launch unverified; the IDE extension keeps the canonical xray
+listener (#459) and does NOT follow a custom `codex_cli` — that inheritance is an
+explicit unverified follow-up; Claude.app follows `claude_app` (`~/bin/claude-app`);
+Claude Code follows `claude_code` (the "Claude Code proxy" card in the dashboard
+proxy panel, `POST /api/claude-proxy/enable`; an invalid value refuses the
+enable without mutation — there is no CLI toggle subcommand).
+
+**Dock launch (#469).** Launching via the original Dock icon is covered: the
+`wrappers chatgpt-env install` zshrc block feeds the HTTP shoulder to
+Node subprocesses and follows `clients.chatgpt_app` — changing the setting
+rewrites a recognized canonical block in place (neighboring edits and the backup
+survive; manual edits and duplicates refuse). The legacy command
+`wrappers codex-app install` no longer creates a second application.
+Note: on a Dock launch the Chromium shell follows the SYSTEM macOS SOCKS of the
+active network service (`srouter doctor`/`system-proxy repair` fix a disabled
+endpoint); the `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
+wrapper.
 
 ## Rollback
 
@@ -1342,8 +1414,8 @@ remove it).
 
 | Tool | Wiring |
 |---|---|
-| **Claude Code** | `HTTPS_PROXY=http://127.0.0.1:8118` in `~/.claude/settings.json` |
-| **Codex** | **straight to xray** (`socks5h://127.0.0.1:10808`) via several live paths that bypass privoxy: a CLI env wrapper, the SYSTEM macOS SOCKS proxy of the active network service for the App Chromium shell (normal Dock launch — `srouter doctor`/`srouter system-proxy repair` fix a disabled/wrong SOCKS endpoint without reinstalling), the `com.srouter.codenv` LaunchAgent (gui-domain residual cleanup — 2026-10-07 contract: ambient proxy is seeded in no layer; historically #189/#190 gui-SOCKS5 env for ChatGPT.app's Rust app-server), and scoped VSCode `http.proxy` (the `openai.chatgpt` extension, #185; only if install updated an existing settings.json); + **a PF kill-switch in the kernel** (#168) as the future fail-closed boundary (cuts codex direct TCP egress on en0–en6/ppp0–ppp1/ipsec0–2, allowing TCP to loopback SOCKS5; dormant today — the uid 503 user is already created by install (#186), and activation requires full activation: launching codex under uid 503 **independently of the wrapper** (not via wrapper sudo -u) + domain isolation + TCP on en/ppp/ipsec, a separate follow-up). `[network] proxy_url` in `~/.codex/config.toml` is dead in codex 0.146 (it configures the execution-scoped sandbox proxy for spawned `codex` subprocesses, not the client) — hence the CLI wrapper + system SOCKS + VSCode http.proxy. `~/bin/codex-app-proxy` remains a manual fallback, not the primary launch path. See the "Codex isolation" section. |
+| **Claude Code** | `HTTPS_PROXY` = `clients.claude_code.proxy` from `srouter.local.json` (#465; default privoxy HTTP `http://127.0.0.1:8118`; CC cannot do SOCKS5) in `~/.claude/settings.json` (the "Claude Code proxy" card in the dashboard proxy panel; no CLI toggle subcommand) |
+| **Codex** | **One Xray port** (default `127.0.0.1:10808`; independent `clients.chatgpt_app`/`clients.codex_cli` in `srouter.local.json`, #465). The CLI uses SOCKS5h, Chromium uses SOCKS5, and Node and Rust use the same listener as an HTTP proxy, the `com.srouter.codenv` LaunchAgent (gui-domain residual cleanup — 2026-10-07 contract: ambient proxy is seeded in no layer; historically #189/#190 gui-SOCKS5 env for ChatGPT.app's Rust app-server), and scoped VSCode `http.proxy` (the `openai.chatgpt` extension, #185/#459 — the canonical xray listener, a custom `codex_cli` is NOT inherited; only if install updated an existing settings.json); + **a PF kill-switch in the kernel** (#168) as the future fail-closed boundary (cuts codex direct TCP egress on en0–en6/ppp0–ppp1/ipsec0–2, allowing TCP to loopback SOCKS5; dormant today — the uid 503 user is already created by install (#186), and activation requires full activation: launching codex under uid 503 **independently of the wrapper** (not via wrapper sudo -u) + domain isolation + TCP on en/ppp/ipsec, a separate follow-up). `[network] proxy_url` in `~/.codex/config.toml` is dead in codex 0.146 (it configures the execution-scoped sandbox proxy for spawned `codex` subprocesses, not the client) — hence the CLI wrapper + `~/bin/codex-app-proxy` + VSCode http.proxy. Launch the original app with `~/bin/codex-app-proxy` after normally quitting an already running instance. See the "Codex isolation" section. |
 | **git / gh** | scoped git proxy `http.https://github.com.proxy → socks5h://127.0.0.1:10808` (xray, `git_proxy.py`); gh works **direct** via its Go stack (GFW does not cut it) → for VPS-independence: `gh` with `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy` (both cases), `git` with `git -c http.https://github.com.proxy=` (env -u does NOT touch git-config) — see "gh / git: direct access" |
 | **Browser** | system SOCKS5 `127.0.0.1:10808` |
 

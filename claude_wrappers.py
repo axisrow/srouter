@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import local_state
 from install_lib import _write_text_atomic, load_known_markers
 
 # Плечо + NO_PROXY — единые источники правды (канон issue-155; ревью #404: NO_PROXY был
@@ -84,17 +85,27 @@ def _install_claude_app_wrapper(env) -> str:
             return (f"Claude {wrapper_path.name}: Claude.app не найден ({app_bin}) — "
                     f"wrapper не установлен.")
         template = (env.root / "launchagents" / CLAUDE_APP_TEMPLATE).read_text(encoding="utf-8")
+        # #465: прокси из clients.claude_app (srouter.local.json); не задано/битое → канонический
+        # дефолт (_PROXY_URL) + предупреждение — fallback никогда не молчит (канон codex_wrappers).
+        state, readable = local_state.load_state_checked(path=env.state_path)
+        entry = local_state.client_proxy_settings(state if readable else None)["claude_app"]
+        proxy_url = entry["url"] if entry["source"] == "config" else _PROXY_URL
+        warn = entry["err"]
+        if not readable:
+            warn = (f"{warn}; " if warn else "") + \
+                   "srouter.local.json нечитаем — использован канонический дефолт"
         rendered = (template
                     .replace("__SROUTER_CLAUDE_APP_BIN__", app_bin)
-                    .replace("__SROUTER_CLAUDE_PROXY_URL__", _PROXY_URL)
+                    .replace("__SROUTER_CLAUDE_PROXY_URL__", proxy_url)
                     .replace("__SROUTER_CLAUDE_NO_PROXY__", CLAUDE_NO_PROXY))
         wrapper_path.parent.mkdir(parents=True, exist_ok=True)
         if not _write_text_atomic(wrapper_path, rendered):
             return f"Claude {wrapper_path.name}: не записан (ошибка atomic write)."
         wrapper_path.chmod(0o755)
-        return (f"Claude {wrapper_path.name}: установлен ({wrapper_path} — env + --proxy-server "
-                f"через {_PROXY_URL}; запускай Claude.app им: {wrapper_path}; из Dock — прямой "
+        note = (f"Claude {wrapper_path.name}: установлен ({wrapper_path} — env + --proxy-server "
+                f"через {proxy_url}; запускай Claude.app им: {wrapper_path}; из Dock — прямой "
                 f"путь мимо туннеля).")
+        return f"{note} ВНИМАНИЕ: {warn}" if warn else note
     except (OSError, ValueError, TypeError) as exc:
         # Файловые операции + env-чтение → OSError, ValueError, TypeError
         return f"Claude {wrapper_path.name}: не установлен ({str(exc)[:80]})."

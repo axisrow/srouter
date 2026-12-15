@@ -1,13 +1,12 @@
 #!/bin/zsh
 # srouter: codex-app-proxy wrapper (managed)
 #
-# ChatGPT/Codex.app (GUI из Dock/Spotlight) → Chromium через SOCKS5 (--proxy-server=socks5://127.0.0.1:10808),
-# минуя privoxy (портит WS-стриминг Codex). Прокси задаёт ЭТОТ wrapper (--proxy-server):
-# env-прокси в gui-домен launchd не сеется (контракт 2026-10-07 — ambient-прокси не сеется ни
-# в один слой, агент com.srouter.codenv только вычищает residual-ключи).
+# Один вход Xray. Chromium использует SOCKS5, HTTP(S) клиентов приложения
+# обслуживает тот же порт через HTTP CONNECT. Node не принимает SOCKS в HTTPS_PROXY.
+# URL — из clients.chatgpt_app в srouter.local.json (#465); Chromium-форма выводится
+# установщиком (socks5h → socks5).
 #
-# Запускать Codex.app ЧЕРЕЗ ЭТОТ WRAPPER, а не иконку Dock (Dock не передаёт --proxy-server).
-# Electron single-instance: сначала quit/pkill старого Codex, иначе аргументы уйдут в старый процесс.
+# Запускает оригинальный App с прокси-флагами. Уже открытое приложение нужно штатно перезапустить.
 #
 # Ставится srouter install в ~/bin/codex-app-proxy.
 # Первый комментарий — маркер srouter (uninstall удаляет только своё).
@@ -30,24 +29,32 @@ for candidate in "/Applications/ChatGPT.app" "/Applications/Codex.app"; do
   break
 done
 LOG="/tmp/codex-app-proxy.log"
-CHROMIUM_PROXY_URL="socks5://127.0.0.1:10808"
+CHROMIUM_PROXY_URL="__SROUTER_CODEX_APP_CHROMIUM_PROXY_URL__"
+APP_PROXY_URL="__SROUTER_CODEX_PROXY_URL__"
+APP_HTTP_PROXY_URL="__SROUTER_CODEX_APP_HTTP_PROXY_URL__"
+LOOPBACK="__SROUTER_CODEX_NO_PROXY__"
 
 if [[ -z "$APP_BUNDLE" || -z "$APP_ID" || ! -x "$APP_EXEC" ]]; then
   print -ru2 -- "ChatGPT.app/Codex.app not found or not executable: ${APP_BUNDLE:-none}"
   exit 1
 fi
 
-# Single-instance: аргументы нового запуска уходят в уже running Codex → прокси не применится.
-osascript -e "tell application id \"$APP_ID\" to quit" >/dev/null 2>&1 || true
-pkill -x "$APP_EXEC_NAME" 2>/dev/null || true
-sleep 1
+if /usr/bin/pgrep -x "$APP_EXEC_NAME" >/dev/null 2>&1; then
+  print -ru2 -- "$APP_BUNDLE уже запущено. Заверши его штатно и повтори запуск через этот wrapper."
+  exit 1
+fi
 
 {
   print -r -- ""
-  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE via $CHROMIUM_PROXY_URL (chromium --proxy-server via wrapper)"
+  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE via $CHROMIUM_PROXY_URL (Chromium + app-server)"
 } >>"$LOG"
 
-open -na "$APP_BUNDLE" --args "--proxy-server=$CHROMIUM_PROXY_URL" "$@"
+/usr/bin/open -a "$APP_BUNDLE" \
+  --env "NODE_USE_ENV_PROXY=1" \
+  --env "HTTP_PROXY=$APP_HTTP_PROXY_URL" --env "HTTPS_PROXY=$APP_HTTP_PROXY_URL" --env "ALL_PROXY=$APP_PROXY_URL" \
+  --env "http_proxy=$APP_HTTP_PROXY_URL" --env "https_proxy=$APP_HTTP_PROXY_URL" --env "all_proxy=$APP_PROXY_URL" \
+  --env "NO_PROXY=$LOOPBACK" --env "no_proxy=$LOOPBACK" \
+  --args "--proxy-server=$CHROMIUM_PROXY_URL" "$@"
 
-print -r -- "Started $APP_BUNDLE through $CHROMIUM_PROXY_URL (Chromium --proxy-server задаёт wrapper; gui-домен без ambient-прокси — контракт 2026-10-07)"
+print -r -- "Started $APP_BUNDLE through $CHROMIUM_PROXY_URL (Chromium и app-server)"
 print -r -- "Log: $LOG"
