@@ -6,6 +6,8 @@ import threading
 
 from types import SimpleNamespace
 
+import pytest
+
 import local_state
 import system_proxy_control
 
@@ -1051,6 +1053,7 @@ def test_vpn_effective_socks_note_only_in_doctor(monkeypatch, offline_proxy_audi
     import health
     from test_health import _all_up_monkey
 
+    real_note = health._vpn_socks_note
     _all_up_monkey(monkeypatch)
     monkeypatch.setattr(health, "_codenv_job_check", lambda: {"status": "ok", "detail": "mock"})
     vpn = VpnServiceRunner()
@@ -1058,10 +1061,15 @@ def test_vpn_effective_socks_note_only_in_doctor(monkeypatch, offline_proxy_audi
     saved = system_proxy_control.status(runner=vpn)
     calls = []
 
+    def detector():
+        calls.append("detector")
+        return real_note()
+
     def configured(**kwargs):
         calls.append("networksetup")
         return saved
 
+    monkeypatch.setattr(health, "_vpn_socks_note", detector)
     monkeypatch.setattr(system_proxy_control, "status", configured)
     monkeypatch.setattr(system_proxy_control.system_proxy, "status",
                         lambda **kw: {"status": "ok", "socks": {"enabled": False}})
@@ -1069,7 +1077,62 @@ def test_vpn_effective_socks_note_only_in_doctor(monkeypatch, offline_proxy_audi
     assert not calls
     assert not any(c["name"] == "macOS SOCKS (VPN)" for c in light["checks"])
     full = health.check_all(active_claude=True)
-    assert calls == ["networksetup"]
+    assert calls == ["detector", "networksetup"]
     note, = [c for c in full["checks"] if c["name"] == "macOS SOCKS (VPN)"]
     assert note["info"] and "Chromium" in note["detail"]
     assert full["status"] == light["status"] == "ok"
+
+
+# Живой захват `scutil --proxy` при ipsec0 в default route (2026-12-17, #470): ключей SOCKS нет.
+SNAPSHOT_NO_SOCKS = "  FTPPassive : 1"
+
+
+@pytest.mark.parametrize("seeded, snapshot, exit_code, advisory", [
+    (("Wi-Fi", "HitVPN", "fastvpn"),
+     "  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 10808", 0, False),
+    (("Wi-Fi",), "  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 10808", 1, False),
+    ((), SNAPSHOT_NO_SOCKS, 1, False),
+    (("Wi-Fi", "HitVPN", "fastvpn"), SNAPSHOT_NO_SOCKS, 0, True),
+    (("Wi-Fi", "HitVPN", "fastvpn"), None, 0, True),
+], ids=["all-seeded-snapshot-confirms-xray", "partial-seed-snapshot-alive",
+        "no-seed-snapshot-empty", "snapshot-empty", "scutil-unavailable"])
+def test_vpn_socks_note_is_advisory_at_entry_points(monkeypatch, capsys, offline_proxy_audit,
+                                                    seeded, snapshot, exit_code, advisory):
+    """Живые состояния не деградируют (#470): подсказка не меняет exit code `system-proxy
+    status` и `doctor`, не мутирует службы, а «scutil недоступен» не выдаётся за «SOCKS выключен»."""
+    import health
+    import srouter_cli
+    from test_health import _all_up_monkey
+
+    vpn = VpnServiceRunner(default_iface="utun7")
+    for name, socks in vpn.socks.items():
+        socks.update(enabled=name in seeded, server="127.0.0.1", port=10808)
+
+    def runner(cmd, timeout):
+        if cmd == ["/usr/sbin/scutil", "--proxy"]:
+            return {"out": "<dictionary> {\n" + (snapshot or "") + "\n}",
+                    "rc": 0 if snapshot is not None else 1}
+        return vpn(cmd, timeout)
+
+    note = system_proxy_control.vpn_socks_note(system_proxy_control.status(runner=vpn), runner=runner)
+    assert bool(note) is advisory
+    if snapshot is None:
+        assert "Не удалось" in note and "не показывает" not in note
+
+    monkeypatch.setattr(srouter_cli, "make_privileged_runner", lambda *args: runner)
+    assert srouter_cli.cmd_system_proxy(SimpleNamespace(system_proxy_action="status")) == exit_code
+    out = capsys.readouterr().out
+    assert [line for line in out.splitlines() if line.startswith("  ⚠️")] == (
+        [f"  ⚠️ {note}"] if advisory else [])
+    assert not vpn.mutations()
+
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codenv_job_check", lambda: {"status": "ok", "detail": "mock"})
+    saved = system_proxy_control.status(runner=vpn)
+    monkeypatch.setattr(health, "_vpn_socks_note",
+                        lambda: system_proxy_control.vpn_socks_note(saved, runner=runner))
+    assert srouter_cli.cmd_doctor(SimpleNamespace()) == 0
+    out = capsys.readouterr().out
+    assert "srouter health: OK" in out
+    assert [line for line in out.splitlines() if "macOS SOCKS (VPN)" in line] == (
+        [f"  ⚠️ macOS SOCKS (VPN) ({note})"] if advisory else [])
