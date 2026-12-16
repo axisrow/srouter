@@ -74,11 +74,11 @@
         },
         {
           "name": "xray",
-          "argv": ["/bin/sh", "-c", "exec \"$HOME/.local/bin/xray\" version"]
+          "argv": ["/bin/sh", "-c", "test -x \"$HOME/.local/bin/xray\" || exit 77; exec \"$HOME/.local/bin/xray\" version"]
         },
         {
           "name": "node",
-          "argv": ["/Applications/ChatGPT.app/Contents/Resources/node", "-p", "process.version + ' ' + typeof WebSocket"],
+          "argv": ["/bin/sh", "-c", "test -x /Applications/ChatGPT.app/Contents/Resources/node || exit 77; exec /Applications/ChatGPT.app/Contents/Resources/node -p \"process.version + ' ' + typeof WebSocket\""],
           "timeout": 120
         },
         {
@@ -123,10 +123,7 @@
         },
         {
           "name": "xray",
-          "argv": [
-            "xray",
-            "version"
-          ]
+          "argv": ["/bin/sh", "-c", "command -v xray >/dev/null || exit 77; exec xray version"]
         },
         {
           "name": "dock-veepn",
