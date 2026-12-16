@@ -41,6 +41,18 @@ def guard():
         raise SystemExit("PolicyLab разрешён только в тестовой macOS VM.")
 
 
+def controller(command, *, data=None):
+    """Граница CLI: причины отказа приложения видны оператору, отсутствие приложения — blocked (77)."""
+    try:
+        return run([APP, command], 120, data=data).decode().strip()
+    except OSError as exc:  # нет файла или не исполняется — как `test -x` в standctl
+        print(f"Нет запускаемого {APP}: {exc.strerror}", file=sys.stderr)
+        raise SystemExit(77)
+    except subprocess.SubprocessError as exc:
+        reason = (getattr(exc, "stderr", None) or b"").decode("utf-8", "replace").strip()
+        raise SystemExit(reason or f"{APP} {command}: {exc}")
+
+
 class Snapshot(TypedDict):
     uid: int
     proxyPort: int
@@ -225,7 +237,7 @@ def main():
     args = parser.parse_args()
     guard()
     if args.action not in ("serve", "enable"):
-        print(run([APP, args.action], 120).decode().strip())
+        print(controller(args.action))
         return
     policy = proxy_policy.load(args.state)
     mapping = bindings(args.binary)
@@ -233,7 +245,7 @@ def main():
     if any(via == "direct" and port == 10990 for _, _, _, port, via in policy.rules):
         parser.error("Порт тестового Xray зарезервирован для шлюза")
     if args.action == "enable":
-        print(run([APP, "enable"], 120, data=json.dumps(config).encode()).decode().strip())
+        print(controller("enable", data=json.dumps(config).encode()))
         return
     if not args.upstream:
         parser.error("Укажите --upstream")
@@ -241,7 +253,7 @@ def main():
     if not any(address in ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
         parser.error("Нужен адрес серверной VM в частной сети")
     expected = f"configured=true generation={config['generation']}"
-    if run([APP, "status"]).decode().strip() != expected:
+    if controller("status") != expected:
         raise SystemExit("Нет активной конфигурации с таким набором правил")
     with socketserver.ThreadingTCPServer(("127.0.0.1", XRAY_PORT), Gate) as server:
         server.daemon_threads = True

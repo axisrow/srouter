@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import socketserver
+import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -72,6 +73,38 @@ def test_host_guard(monkeypatch):
     monkeypatch.setattr(stand, "run", lambda cmd: b"MacBookPro")
     with pytest.raises(SystemExit):
         stand.guard()
+
+
+@pytest.fixture
+def guest(monkeypatch):
+    """Гость без программ стенда: guard пропущен, APP подменяет тест."""
+    monkeypatch.setattr(stand, "guard", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["stand.py"])
+
+
+@pytest.mark.parametrize("broken", ["missing", "not executable"])
+def test_cli_without_usable_controller_is_blocked(tmp_path, monkeypatch, capsys, guest, broken):
+    app = tmp_path / "SrouterLab"
+    if broken == "not executable":
+        app.write_text("#!/bin/sh\nexit 0\n")
+    monkeypatch.setattr(stand, "APP", str(app))
+    monkeypatch.setattr(sys, "argv", ["stand.py", "install"])
+    with pytest.raises(SystemExit) as stop:
+        stand.main()
+    assert stop.value.code == 77
+    assert "SrouterLab" in capsys.readouterr().err
+
+
+def test_cli_shows_controller_reason(tmp_path, monkeypatch, guest):
+    stub = tmp_path / "SrouterLab"
+    stub.write_text("#!/bin/sh\necho 'Требуется перезагрузка гостевой macOS.' >&2\nexit 1\n")
+    stub.chmod(0o755)
+    monkeypatch.setattr(stand, "APP", str(stub))
+    monkeypatch.setattr(sys, "argv", ["stand.py", "install"])
+    with pytest.raises(SystemExit) as stop:
+        stand.main()
+    # SystemExit с текстом: интерпретатор напечатает причину и выйдет с кодом 1.
+    assert stop.value.code == "Требуется перезагрузка гостевой macOS."
 
 
 def packet_check_module(monkeypatch):
