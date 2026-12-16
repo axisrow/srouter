@@ -15,6 +15,7 @@ import git_proxy
 import go_proxy
 import health
 import hot_routes
+import proxy_policy
 import proxy_routes
 import sys_probe
 import system_proxy
@@ -375,9 +376,10 @@ def _workspace_result(observed):
     return max(events)[1] if events else "unknown"
 
 
-def audit_rows(observed, *, probe=False, checks=None):
+def audit_rows(observed, *, probe=False, checks=None, policy_path=None):
     """Один контракт для doctor, /health, watchdog и панели."""
     rows = [_row(spec, probe, checks or {}, observed) for spec in CONSUMERS]
+    proxy_policy.audit(rows, policy_path)
     if probe and observed.pids("desktop", "chromium", "codex", "codex-ide", "codex-server"):
         test = sys_probe.socks_probe("chatgpt.com", health._CODENV_SOCKS_URL, connect_timeout=3, max_time=5)
         for row in rows:
@@ -415,6 +417,16 @@ def route_summary(row):
     test = f" · curl → {channel['host']} {channel['kind']}" if channel else ""
     if "codex_proxy" in row:
         test += f" · AO codexProxyUrl={row['codex_proxy']}"
+    policy = row.get("policy")
+    if policy:
+        outcomes = set()
+        for process in row["processes"]:
+            for conn in process["sockets"]:
+                verdict = conn.get("policy")
+                if verdict:
+                    reason = f"#{verdict['rule']}" if verdict["rule"] else verdict["reason"]
+                    outcomes.add(f"{process['profile']} {verdict['decision']} {reason}")
+        test += " · audit " + (", ".join(sorted(outcomes)) or policy["status"])
     return (f"{row['title']} [{row['runtime'].upper()}] {row['expected']} ({configured}) → {actual}"
             f" · {row['outbound']} · {row['delivery']} {row['delivery_source']}{test}").rstrip()
 
@@ -441,6 +453,8 @@ def _warnings(rows, stack, effective):
     for row in rows:
         if row["mismatch"]:
             reason = row["delivery_source"] + " · down" if row["delivery"] == "down" else row["detail"]
+            if row.get("policy", {}).get("bypass"):
+                reason = "direct · " + ", ".join(row["policy"]["bypass"])
             out.append(f"{row['title']}: {_short(reason)}")
     if not stack.get("privoxy"):
         out.append("Privoxy не принимает подключения на локальном порту")
@@ -469,6 +483,7 @@ def overview(*, probe=False):
             effective = {"status": "unknown", "verdict": "unknown", "works": None}
     return {
         "consumers": rows,
+        "proxy_policy": proxy_policy.summary(rows),
         "stack": stack,
         "effective": effective,
         "warnings": _warnings(rows, stack, effective),

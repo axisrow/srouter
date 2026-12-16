@@ -1,0 +1,337 @@
+"""Контракт #466: одинаковые решения в диагностике и на изолированном стенде."""
+import json
+
+import pytest
+
+import gen_xray_config
+import health
+import proxy_policy
+import proxy_registry
+import proxy_routes
+import srouter_cli
+from test_health import _all_up_monkey
+from test_proxy_routes import ARGS, DIRECT, PROCESSES, SOCKS, _sample
+
+
+GRANT = {"client": "codex-ao", "host": "example.org", "port": 443, "protocol": "tcp", "via": "xray"}
+
+
+def _state(tmp_path, rules):
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps({"proxy_policy": {"mode": "audit", "rules": rules}}))
+    return path
+
+
+def test_exact_scope_host_port_and_path(tmp_path):
+    policy = proxy_policy.load(_state(tmp_path, [GRANT]))
+    assert policy.decide(**GRANT) == {"decision": "allow", "reason": "matched", "rule": 1}
+    assert policy.decide(**dict(GRANT, host="EXAMPLE.ORG."))["decision"] == "allow"
+    for field, value in (("client", "codex"), ("client", "unknown"), ("via", "direct"),
+                         ("client", "codex-ao-server"), ("client", "codex-ao-daemon"),
+                         ("client", "desktop-node"), ("client", "codex-ao-exec"),
+                         ("host", "sub.example.org"), ("host", "example.org.invalid"),
+                         ("host", "192.0.2.1"), ("port", 444), ("protocol", "udp")):
+        assert policy.decide(**{**GRANT, field: value})["decision"] == "deny"
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("client", "*"), ("client", "unknown"), ("port", True), ("port", "443"),
+    ("port", 0), ("port", 65536), ("protocol", "udp"), ("protocol", "any"),
+    ("via", "direct"), ("via", "local"), ("host", "*.example.org"),
+    ("host", "example.org/path"), ("host", "127.0.0.1"), ("host", "example.org\n"),
+    ("host", "domain:example.org"), ("host", "a..org"), ("host", "2130706433"),
+    ("host", "a.org.."), ("extra", True),
+])
+def test_one_invalid_grant_invalidates_all(tmp_path, field, value):
+    policy = proxy_policy.load(_state(tmp_path, [GRANT, {**GRANT, field: value}]))
+    assert policy.status == "invalid"
+    assert policy.decide(**GRANT)["decision"] == "deny"
+    assert not policy.rules
+
+
+def test_unreadable_empty_or_unsupported_policy_is_closed(tmp_path):
+    state = tmp_path / "policy.json"
+    for payload in (None, "{", "{}", "[]", '{"proxy_policy":null}',
+                    '{"proxy_policy":{"mode":"enforce","rules":[]}}',
+                    '{"proxy_policy":{"mode":"audit","rules":[]}}'):
+        if payload is not None:
+            state.write_text(payload)
+        policy = proxy_policy.load(state)
+        assert not policy.rules
+        assert policy.decide(**GRANT)["decision"] == "deny"
+
+
+def test_loopback_service_is_exact_and_never_grants_proxy_access(tmp_path):
+    local = dict(GRANT, via="local", host="::1", port=9876)
+    policy = proxy_policy.load(_state(tmp_path, [local]))
+    assert policy.decide(**local)["decision"] == "allow"
+    for host in ("127.0.0.1", "localhost", "10.1.1.1"):
+        assert policy.decide(**dict(local, host=host))["decision"] == "deny"
+    for port in (8118, 10808):
+        assert not proxy_policy.load(_state(tmp_path, [dict(local, port=port)])).rules
+
+
+def test_proxy_alone_does_not_authorize_an_endpoint(tmp_path):
+    policy = proxy_policy.load(_state(tmp_path, [GRANT]))
+    conn = {"peer": "127.0.0.1", "port": 10808, "path": "xray", "protocol": "tcp",
+            "state": "ESTABLISHED", "outbound": "tunnel", "destination": "example.org:443"}
+    assert policy.socket("codex-ao", conn)["decision"] == "allow"
+    for change in ({"outbound": "direct"}, {"outbound": "unknown"}, {"destination": None},
+                   {"destination": "evil.invalid:443"}, {"protocol": "udp"}, {"port": 8118}):
+        assert policy.socket("codex-ao", {**conn, **change})["decision"] == "deny"
+
+
+def test_parent_scope_and_udp_failures_are_visible(monkeypatch, tmp_path):
+    processes = ("10 1 /bin/ao\n100 10 /bin/codex\n200 100 /usr/bin/python3\n"
+                 "300 200 /usr/bin/git\n400 1 /usr/bin/git\n")
+    udp = "python3 200 user 6u IPv4 UDP 10.1.1.1:53200->192.0.2.1:53\n"
+    _sample(monkeypatch, DIRECT + udp, processes, "")
+    monkeypatch.setattr(proxy_policy.local_state, "_DEFAULT_PATH", _state(tmp_path, [GRANT]))
+    rows = {row["id"]: row for row in proxy_registry.overview()["consumers"]}
+    assert rows["codex"]["processes"][0]["profile"] == "codex-ao"
+    child = next(proc for proc in rows["tools"]["processes"] if proc["pid"] == "200")
+    assert child["profile"] == "unknown"
+    assert child["sockets"][0]["protocol"] == "udp"
+    assert child["sockets"][0]["policy"]["decision"] == "deny"
+    git = {proc["pid"]: proc for proc in rows["git"]["processes"]}
+    assert git["300"]["profile"] == "tool-git"
+    assert "profile" not in git["400"]
+    assert rows["tools"]["policy"]["enforced"] is False
+
+
+def test_partial_lsof_cannot_hide_a_direct_attempt(monkeypatch):
+    _sample(monkeypatch, DIRECT)
+    runner = proxy_routes.sys_probe.run
+
+    def partial(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[0] == "/usr/sbin/lsof":
+            result["rc"] = 1
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", partial)
+    with proxy_routes.audit_session():
+        observed = proxy_routes.snapshot()
+        assert observed.partial
+        assert health._codex_app_proxy_check()["status"] == "down"
+        assert health._codex_app_chromium_proxy_check()["status"] == "unknown"
+    assert proxy_registry.overview()["proxy_policy"]["partial"]
+
+
+def test_sandboxed_tool_direct_attempt_degrades_independently(monkeypatch):
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    _sample(monkeypatch, DIRECT.replace("100 user", "300 user") + SOCKS, PROCESSES + "300 100 /usr/bin/tool\n", ARGS)
+    result = health.check_all()
+    assert result["status"] == "degraded"
+    assert any("SYN_SENT" in check["detail"] and "300" in check["detail"]
+               for check in result["checks"] if not check.get("info") and not check["ok"])
+
+
+@pytest.mark.parametrize("peer", ["10.1.1.5", "[fc00::5]"])
+def test_private_syn_sent_is_a_violation_even_with_xray(monkeypatch, tmp_path, peer):
+    """Частный IPv4/IPv6 SYN_SENT — прямой обход (policy: direct_forbidden). Аудит
+    помечает bypass и mismatch; health деградирует даже при подтверждённом Xray."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    monkeypatch.setattr(proxy_policy.local_state, "_DEFAULT_PATH", _state(tmp_path, [GRANT]))
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user") + DIRECT.replace("[2001:db8::11]", peer))
+    rows = {row["id"]: row for row in proxy_registry.overview()["consumers"]}
+    desktop = rows["desktop"]
+    assert desktop["runtime"] == "ok"  # probe частную сеть не оценивает — решает аудит
+    assert desktop["mismatch"]
+    assert any("SYN_SENT" in entry for entry in desktop["policy"]["bypass"])
+    verdict = next(conn["policy"] for proc in desktop["processes"] for conn in proc["sockets"]
+                   if conn["path"] == "private")
+    assert verdict["decision"] == "deny" and verdict["reason"] == "direct_forbidden"
+    result = health.check_all()
+    assert result["status"] == "degraded"
+    assert any(not check.get("info") and not check["ok"] and "SYN_SENT" in check["detail"]
+               for check in result["checks"])
+
+
+def test_private_udp_attempt_degrades(monkeypatch, tmp_path):
+    """UDP в частную сеть — тот же прямой обход; политика даёт direct_forbidden."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    monkeypatch.setattr(proxy_policy.local_state, "_DEFAULT_PATH", _state(tmp_path, [GRANT]))
+    _sample(monkeypatch, "Helper 100 user 6u IPv4 UDP [::1]:50100->10.1.1.5:53\n")
+    rows = {row["id"]: row for row in proxy_registry.overview()["consumers"]}
+    desktop = rows["desktop"]
+    assert desktop["runtime"] == "unknown"  # probe UDP не оценивает — решает аудит
+    assert desktop["mismatch"]
+    assert any("UDP" in entry for entry in desktop["policy"]["bypass"])
+    verdict = desktop["processes"][0]["sockets"][0]["policy"]
+    assert verdict["decision"] == "deny" and verdict["reason"] == "direct_forbidden"
+    result = health.check_all()
+    assert result["status"] == "degraded"
+    assert any(not check.get("info") and not check["ok"] and "UDP" in check["detail"]
+               for check in result["checks"])
+
+
+@pytest.mark.parametrize("mode", [{"timeout": True}, {"rc": 1}])
+def test_observed_marks_partial_when_roles_ps_degrades(monkeypatch, mode):
+    """Таймаут или rc=1 второго ps — неполный снимок: partial, роли не подтверждены,
+    уже собранные сокеты сохраняются (не превращаются в тихий «пусто»)."""
+    _sample(monkeypatch, SOCKS)
+    runner = proxy_routes.sys_probe.run
+
+    def degraded(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[:2] == ["/bin/ps", "-wwE"]:
+            result.update(mode)
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", degraded)
+    monkeypatch.setattr(proxy_routes, "_xray_destinations", lambda: {})
+    snap = proxy_routes.snapshot()
+    assert snap.partial and snap.roles_confirmed is False and snap.error == ""
+    assert proxy_policy.observed(snap), "сокеты частичного снимка сохраняются"
+
+
+def test_roles_ps_failure_does_not_falsely_report_lsof_breakage(monkeypatch):
+    """Второй ps rc=1 при рабочем lsof без сокетов: partial без лже-«lsof недоступен»."""
+    _sample(monkeypatch, "")
+    runner = proxy_routes.sys_probe.run
+
+    def ps_partial(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[:2] == ["/bin/ps", "-wwE"]:
+            result["rc"] = 1
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", ps_partial)
+    snap = proxy_routes.snapshot()
+    assert snap.partial and snap.roles_confirmed is False
+    assert snap.error == "" and proxy_policy.observed(snap) == []
+
+
+def test_observed_preserves_sockets_on_lsof_timeout(monkeypatch):
+    _sample(monkeypatch, SOCKS)
+    runner = proxy_routes.sys_probe.run
+
+    def degraded(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[0] == "/usr/sbin/lsof":
+            result["timeout"] = True
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", degraded)
+    snap = proxy_routes.snapshot()
+    assert snap.error == "timeout lsof" and snap.partial
+    assert proxy_policy.observed(snap), "сокеты из частичного вывода lsof сохраняются"
+
+
+def test_lsof_partial_without_sockets_is_an_error(monkeypatch):
+    """lsof деградировал и сокетов нет: утверждать пустоту нельзя — error уводит пробы в unknown."""
+    _sample(monkeypatch, "")
+    runner = proxy_routes.sys_probe.run
+
+    def partial(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[0] == "/usr/sbin/lsof":
+            result["rc"] = 1
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", partial)
+    snap = proxy_routes.snapshot()
+    assert snap.partial and snap.error and proxy_policy.observed(snap) == []
+
+
+def test_observed_ps_failure_is_reported_not_empty(monkeypatch):
+    _sample(monkeypatch, "")
+    runner = proxy_routes.sys_probe.run
+
+    def dead(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[0] == "/bin/ps":
+            result["timeout"] = True
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", dead)
+    snap = proxy_routes.snapshot()
+    assert snap.error and proxy_policy.observed(snap) == []
+
+
+def test_observed_empty_snapshot_is_not_a_failure(monkeypatch):
+    _sample(monkeypatch, "")
+    snap = proxy_routes.snapshot()
+    assert snap.error == "" and not snap.partial and snap.roles_confirmed
+    assert proxy_policy.observed(snap) == []
+
+
+def test_cli_observed_failure_and_empty_exit_codes(monkeypatch, tmp_path, capsys):
+    state = _state(tmp_path, [])
+    _sample(monkeypatch, "")
+    runner = proxy_routes.sys_probe.run
+
+    def dead(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[0] == "/bin/ps":
+            result["timeout"] = True
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", dead)
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(state)]) == 1
+    assert json.loads(capsys.readouterr().out)["observation_error"]
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", runner)
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(state)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["observed"] == [] and not report["observation_error"]
+    assert not report["partial"] and report["roles_confirmed"]
+
+
+def test_cli_candidates_are_read_only(tmp_path, capsys):
+    state = _state(tmp_path, [])
+    before = state.read_bytes()
+    assert srouter_cli.main(["proxy-policy", "candidates", "--state", str(state)]) == 0
+    candidates = json.loads(capsys.readouterr().out)
+    assert candidates["enforced"] is False and candidates["candidates"]
+    assert {rule["client"] for rule in candidates["candidates"]} >= {"codex-ao", "desktop", "chromium"}
+    assert srouter_cli.main(["proxy-policy", "check", "--state", str(state)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["rule_count"] == 0 and summary["default"] == "deny"
+    assert state.read_bytes() == before
+
+
+def test_observed_targets_are_component_scoped_and_mask_direct_ips():
+    class Snapshot:
+        processes = {
+            "1": {"profile": "desktop-node", "component": "NodeService"},
+            "2": {"profile": "codex", "component": "CLI"},
+        }
+        connections = [
+            {"pid": "1", "path": "xray", "destination": "api.example.org:443",
+             "outbound": "tunnel", "protocol": "tcp", "port": 10808, "state": "ESTABLISHED"},
+            {"pid": "2", "path": "direct", "peer": "203.0.113.8", "protocol": "tcp",
+             "port": 443, "state": "SYN_SENT"},
+        ]
+
+    assert proxy_policy.observed(Snapshot()) == [
+        {"client": "codex", "component": "CLI", "host": "<ipv4>", "protocol": "tcp",
+         "port": 443, "via": "direct", "state": "SYN_SENT"},
+        {"client": "desktop-node", "component": "NodeService", "host": "api.example.org",
+         "protocol": "tcp", "port": 443, "via": "tunnel", "state": "ESTABLISHED"},
+    ]
+
+
+def test_isolated_config_separates_profiles_and_closes_every_fallback(tmp_path):
+    policy = proxy_policy.load(_state(tmp_path, [GRANT]))
+    ports = {"codex": 30201, "codex-ao": 30202}
+    config = gen_xray_config.policy_test_config(policy, ports, 30203)
+    assert config["outbounds"][0]["protocol"] == "blackhole"
+    assert all(item["listen"] == "127.0.0.1" and not item["settings"]["udp"] for item in config["inbounds"])
+    assert "freedom" not in json.dumps(config)
+    allowed, fallback = config["routing"]["rules"]
+    assert allowed["domain"] == ["full:example.org"]
+    assert allowed["network"] == "tcp" and allowed["port"] == 443
+    assert allowed["inboundTag"] == [config["inbounds"][1]["tag"]]
+    assert fallback["outboundTag"] == config["outbounds"][0]["tag"]
+    assert set(fallback["inboundTag"]) == {item["tag"] for item in config["inbounds"]}
+    with pytest.raises(ValueError):
+        gen_xray_config.policy_test_config(policy, dict.fromkeys(ports, 30201), 30203)
+    empty = proxy_policy.load(_state(tmp_path, []))
+    assert len(gen_xray_config.policy_test_config(empty, ports, 30203)["routing"]["rules"]) == 1
