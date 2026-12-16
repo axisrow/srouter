@@ -1,4 +1,5 @@
 """Проверки #466 без установки расширения или изменения настроек Mac."""
+import importlib
 import io
 import json
 import os
@@ -6,6 +7,7 @@ import socket
 import socketserver
 import threading
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 
@@ -42,7 +44,7 @@ def test_direct_is_exact_and_independent(tmp_path, peer, path, transport, role):
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "fe80::1%lo0", "::ffff:127.0.0.1", "::", "224.1.2.3",
-                                  "example.org", "192.0.2.1/32", "*", None])
+                                  "example.org", "192.0.2.1/32", "*", None, "::192.0.2.1"])
 def test_direct_invalid_grant_cancels_everything(tmp_path, host):
     invalid = dict(DEST, host=host, via="direct")
     assert proxy_policy.load(policy_file(tmp_path, [DEST, invalid])).status == "invalid"
@@ -70,6 +72,31 @@ def test_host_guard(monkeypatch):
     monkeypatch.setattr(stand, "run", lambda cmd: b"MacBookPro")
     with pytest.raises(SystemExit):
         stand.guard()
+
+
+def packet_check_module(monkeypatch):
+    """packet_check запускается скриптом из своего каталога — импортируем так же."""
+    monkeypatch.syspath_prepend(str(Path(stand.__file__).parent))
+    return importlib.import_module("packet_check")
+
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError(), BrokenPipeError(), OSError(50), TimeoutError()])
+def test_probe_counts_any_send_failure_as_no_reply(monkeypatch, capsys, error):
+    packet_check = packet_check_module(monkeypatch)
+
+    def refused(host, udp):
+        raise error
+
+    monkeypatch.setattr(packet_check, "send", refused)
+    packet_check.probe("192.0.2.9", False)
+    assert capsys.readouterr().out == "probe-started\n"
+
+
+def test_probe_reports_reply_from_forbidden_peer(monkeypatch):
+    packet_check = packet_check_module(monkeypatch)
+    monkeypatch.setattr(packet_check, "send", lambda host, udp: True)
+    with pytest.raises(SystemExit, match="Есть ответ"):
+        packet_check.probe("192.0.2.9", False)
 
 
 def test_peer_requires_exact_unambiguous_socket():

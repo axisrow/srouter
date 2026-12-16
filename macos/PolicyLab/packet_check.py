@@ -94,6 +94,16 @@ def check(host, udp, iface, uid):
     print(json.dumps({"protocol": proto, "family": 6 if ":" in host else 4, "blocked": True, "control": True}))
 
 
+def probe(host, udp):
+    """Ответ запрещённого получателя — провал; любая ошибка отправки означает, что ответа нет."""
+    print("probe-started", flush=True)
+    try:
+        if send(host, udp):
+            raise SystemExit("Есть ответ от запрещённого получателя")
+    except OSError:
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("receive", "check", "probe"))
@@ -112,12 +122,7 @@ def main():
     elif args.action == "check":
         check(str(ip), args.udp, args.iface, args.uid)
     else:
-        print("probe-started", flush=True)
-        try:
-            if send(str(ip), args.udp):
-                raise SystemExit("Есть ответ от запрещённого получателя")
-        except (PermissionError, TimeoutError, ConnectionResetError, ConnectionAbortedError):
-            pass
+        probe(str(ip), args.udp)
 
 
 if __name__ == "__main__":

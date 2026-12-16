@@ -87,7 +87,8 @@ def _key(client, host, protocol, port, via):
             return None
         if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
             return None
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        # Встроенный IPv4 (::ffff:a.b.c.d, устаревший ::a.b.c.d): фильтр печатает адрес иначе, чем ipaddress.
+        if isinstance(ip, ipaddress.IPv6Address) and (ip.ipv4_mapped is not None or int(ip) >> 32 == 0):
             return None
         host = str(ip)
     elif via == "local":
