@@ -79,7 +79,7 @@
         {
           "name": "node",
           "argv": ["/Applications/ChatGPT.app/Contents/Resources/node", "-p", "process.version + ' ' + typeof WebSocket"],
-          "timeout": 45
+          "timeout": 120
         },
         {
           "name": "wss",

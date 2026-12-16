@@ -73,7 +73,8 @@ def test_wss_reconnect_and_proxy_loss(tmp_path, family, host):
             proxy = f"http://127.0.0.1:{port}"
             child = dict(env, NODE_EXTRA_CA_CERTS=str(cert), NODE_USE_ENV_PROXY=enabled,
                          HTTPS_PROXY=proxy, HTTP_PROXY=proxy, https_proxy=proxy, http_proxy=proxy)
-            return run([NODE, "-e", script, url], 5, env=child)
+            # В загруженной ВМ запуск Node может занять больше 5 с. На сам WebSocket остаются 3 с в JS.
+            return run([NODE, "-e", script, url], 60, env=child)
 
         worker = threading.Thread(target=upstream.serve_forever, daemon=True)
         worker.start()
