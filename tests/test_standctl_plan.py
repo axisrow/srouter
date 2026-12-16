@@ -5,6 +5,7 @@ README `tests/macos/README.md` обещает: нет в госте програ
 """
 import json
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 # Есть в любой чистой macOS или кладутся в снимок самим standctl.
@@ -35,10 +36,9 @@ def missing_targets(plan):
     missing = []
     for spec in plan["profiles"].values():
         for step in spec["steps"]:
-            for target in step.get("argv", []):
+            # Цель — отдельный элемент argv или часть sh-скрипта шага (wss).
+            for target in re.findall(r"tests/[\w./:\[\]-]+", " ".join(step.get("argv", []))):
                 path, _, name = target.partition("::")
-                if not path.startswith("tests/"):
-                    continue
                 name = name.rpartition("::")[-1].partition("[")[0]
                 source = ROOT / path
                 if not source.is_file() or (name and f"def {name}(" not in source.read_text()):
