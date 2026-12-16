@@ -77,6 +77,11 @@
           "argv": ["/bin/sh", "-c", "exec \"$HOME/.local/bin/xray\" version"]
         },
         {
+          "name": "node",
+          "argv": ["/Applications/ChatGPT.app/Contents/Resources/node", "-p", "process.version + ' ' + typeof WebSocket"],
+          "timeout": 45
+        },
+        {
           "name": "wss",
           "argv": [
             "./.standctl/uv", "run", "--no-project", "--python", "3.13.12",
