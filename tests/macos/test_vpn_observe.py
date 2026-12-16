@@ -39,3 +39,27 @@ def test_monitor_refuses_physical_mac(monkeypatch):
     monkeypatch.setattr(watch.sys_probe, "run", lambda *_: {"rc": 0, "out": "MacBookPro"})
     with pytest.raises(SystemExit, match="виртуальную"):
         watch.main()
+
+
+def test_monitor_samples_vm_without_inventing_data(monkeypatch, capsys):
+    """Позитивная ветка main(): гость подтверждён → цикл печатает JSON-строки и завершается без
+    падения, даже если программ гостя нет — данные не выдумываются (effective=unknown, saved=null)."""
+    monkeypatch.setattr(watch.sys, "argv", ["vpn_observe.py", "--seconds", "1"])
+    monkeypatch.setattr(watch.sys, "platform", "darwin")
+    monkeypatch.setenv("SROUTER_VM_ACCEPTANCE", "1")
+    real_status = watch.control.status
+
+    def missing(cmd, timeout):
+        if cmd[0] == "/usr/sbin/sysctl":
+            return {"rc": 0, "out": "VirtualMac2,1"}
+        return {"rc": None, "out": "", "err": "FileNotFoundError", "timeout": False}
+
+    clock = iter((0.0, 0.0, 1.0))
+    monkeypatch.setattr(watch, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda seconds: None))
+    monkeypatch.setattr(watch.sys_probe, "run", missing)
+    monkeypatch.setattr(watch.control, "status", lambda: real_status(runner=missing))
+
+    watch.main()
+    row, = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert row["effective"] == "unknown" and row["saved"] is None and row["roles"] == []
+    assert row["vpn_interface"] is None and row["tcp"] == {} and row["seconds"] == 0.0
