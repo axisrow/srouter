@@ -220,6 +220,32 @@ def test_outbound_requires_recent_unique_access_record(monkeypatch, tmp_path, ex
     assert proxy_routes._xray_destinations()[source] is None
 
 
+@pytest.mark.parametrize(("fields", "expected"), [
+    ("", "ok"),
+    ("errorCode=null", "ok"),
+    ("hasError=false errorCode=null targetDestroyed=false", "ok"),
+    ("hasError=false", "ok"),
+    ("errorCode=null hasError=true", "down"),
+    ("errorCode=-32001 hasError=false", "down"),
+    ("hasError=true", "down"),
+    ("errorCode=401", "down"),
+    ("errorCode=nullified", "down"),
+    ("errorCode=null errorCode=500", "down"),
+    ("other=errorCode=500 otherhasError=true", "ok"),
+])
+def test_workspace_account_read_error_fields(monkeypatch, tmp_path, fields, expected):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    now = datetime.now(timezone.utc)
+    root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
+    root.mkdir(parents=True)
+    path = root / "codex-desktop-test-100-t0-i1.log"
+    path.write_text(f"{now.isoformat()} response_routed {fields} method=account/read\n")
+    with monkeypatch.context() as context:
+        _sample(context, SOCKS)
+        observed = proxy_routes.snapshot()
+    assert proxy_registry._workspace_result(observed) == expected
+
+
 def test_workspace_requires_current_process_and_recent_reply(monkeypatch, tmp_path):
     with monkeypatch.context() as context:
         _sample(context, SOCKS)
@@ -234,6 +260,8 @@ def test_workspace_requires_current_process_and_recent_reply(monkeypatch, tmp_pa
     assert proxy_registry._workspace_result(observed) == "unknown"
     path.write_text(f"{stamp} warning workspace routing discovery timed out\n")
     assert proxy_registry._workspace_result(observed) == "down"
+    path.write_text(f"{stamp} response_routed method=account/readOther errorCode=401\n")
+    assert proxy_registry._workspace_result(observed) == "unknown"
     path.write_text(f"{stamp} response_routed method=account/read\n")
     assert proxy_registry._workspace_result(observed) == "ok"
     path.rename(path.with_name("codex-desktop-test-555-t0-i1.log"))
