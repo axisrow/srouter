@@ -102,6 +102,27 @@ def test_hostile_title_is_escaped():
     assert "<script>bad()" not in html
 
 
+def test_process_details_show_hop_and_delivery_separately():
+    html = _render({"title": "ChatGPT.app", "expected": "xray", "runtime": "mixed",
+                    "mismatch": True, "delivery": "down", "delivery_source": "account/read",
+                    "processes": [{"pid": "123", "component": "app-server",
+                                   "settings": {"HTTP_PROXY": "socks5h://127.0.0.1:10808"},
+                                   "sockets": [{"peer": "2001:db8::1", "port": 443, "path": "direct",
+                                                "state": "SYN_SENT", "destination": "<host>"}]}]})
+    assert "table-danger" in html and "account/read" in html
+    assert "PID 123" in html and "SYN_SENT" in html and "[2001:db8::1]:443" in html
+    assert "<host>" not in html and "&lt;host&gt;" in html
+
+
+def test_ao_and_node_launch_settings_are_distinct():
+    html = _render({"id": "ao", "title": "AO", "setting_source": "scmProxyUrl",
+                    "codex_proxy": "unsupported", "runtime": "unknown", "processes": []})
+    assert "scmProxyUrl" in html and "codexProxyUrl · unsupported" in html
+    html = _render({"id": "desktop-helpers", "title": "Helpers", "runtime": "unknown",
+                    "processes": [{"pid": "42", "component": "NodeService", "node_env_proxy": True}]})
+    assert "NODE_USE_ENV_PROXY=1" in html and "NodeService" in html
+
+
 def test_long_detail_is_truncated_in_the_row():
     """detail от health-проб бывает многострочной инструкцией на сотни символов.
 

@@ -60,7 +60,8 @@ def _stub_cmd_uninstall_internals(monkeypatch, *, env_ok, leftover=None, tty=Tru
                                      "actions": actions or []})
     monkeypatch.setattr(srouter_cli, "_remove_active_split_route", lambda *a, **k: 0)
     monkeypatch.setattr(srouter_cli, "claude_proxy",
-                        SimpleNamespace(disable=lambda: {"ok": True}))
+                        # *a/**k: cmd_uninstall передаёт state_path=#465 (плечо из выбранного state).
+                        SimpleNamespace(disable=lambda *a, **k: {"ok": True}))
     # issue #130: git → SOCKS5 через gitconfig — disable симметричен enable в install.
     monkeypatch.setattr(srouter_cli, "git_proxy",
                         SimpleNamespace(disable=lambda: {"ok": True}))
@@ -69,6 +70,7 @@ def _stub_cmd_uninstall_internals(monkeypatch, *, env_ok, leftover=None, tty=Tru
                         SimpleNamespace(disable=lambda: {"ok": True}))
     monkeypatch.setattr(srouter_cli, "_remove_ppp_hook", lambda *a, **k: "")
     monkeypatch.setattr(srouter_cli, "_remove_codex_wrappers", lambda: "")
+    monkeypatch.setattr(srouter_cli, "chatgpt_env", lambda *a: ("", True))
     if hasattr(srouter_cli, "_remove_codex_zsh_function"):
         # issue #97: лезет в реальный ~/.zshrc (_zshrc_path = Path.home()/.zshrc, не замокан).
         monkeypatch.setattr(srouter_cli, "_remove_codex_zsh_function", lambda: "")

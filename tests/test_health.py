@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 import pytest as _pytest
 import pytest  # noqa: ICN003 — pytest.fail/raises в тестах ниже (#194)
 
+import claude_proxy
 import health
 import metrics_store
 import privoxy_system
@@ -546,22 +547,43 @@ def test_probe_socks_keeps_unverified_external_forensics(monkeypatch):
     assert "не читается" in res["detail"]
 
 
-def test_check_all_no_false_verdict_when_endpoint_override(monkeypatch):
-    """#329 интеграция: z.ai override + runtime external → вердикт ok, check не driver.
-
-    Сквозной регресс на инцидент: до фикса check_all падал в degraded из-за ложного
-    «нарушение fail-closed» (watchdog пушил ложные алерты #315-класса).
-    """
+@pytest.mark.parametrize("active_claude", [False, True])
+def test_check_all_no_false_verdict_when_endpoint_override(monkeypatch, active_claude):
+    """Прямой z.ai из settings.json допустим даже при другом NO_PROXY в окружении doctor."""
     _all_up_monkey(monkeypatch)
     monkeypatch.setattr(health, "_claude_proxy_probe", _REAL_CLAUDE_PROXY_PROBE)
+    base_url = _ZAI_OVERRIDE_CFG["base_url"]
+    monkeypatch.setattr(claude_proxy, "_load", lambda: {"env": {
+        "ANTHROPIC_BASE_URL": base_url, "NO_PROXY": "api.z.ai", "no_proxy": "api.z.ai",
+    }})
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    monkeypatch.setenv("no_proxy", "localhost")
+    proxy_socket = ("claude 12345 user 7u IPv4 ... TCP 127.0.0.1:51235"
+                    f"->127.0.0.1:{health.PRIVOXY_PORT} (ESTABLISHED)\n")
     monkeypatch.setattr(health.sys_probe, "run",
-                        _ps_lsof_fake(f"12345 {CLI_COMM}\n", _EXTERNAL_LEAK_LINE))
-    monkeypatch.setattr(health, "_read_endpoint_config", lambda: _ZAI_OVERRIDE_CFG)
-    result = health.check_all()
+                        _ps_lsof_fake(f"12345 {CLI_COMM}\n", _EXTERNAL_LEAK_LINE + proxy_socket,
+                                      eww_out=f"12345 {CLI_COMM} ANTHROPIC_BASE_URL={base_url}\n"))
+    result = health.check_all(active_claude=active_claude)
     assert result["status"] == "ok", "endpoint в NO_PROXY → claude-proxy не driver → вердикт ok"
-    cp = [c for c in result["checks"] if "claude" in c["name"].lower()][0]
-    assert cp.get("info") is True, "unknown-check помечен info (не driver)"
-    assert "неприменима" in cp["detail"]
+    proxy_check = next(check for check in result["checks"] if check["name"].startswith("claude-proxy"))
+    assert proxy_check.get("info") is True, "unknown-check помечен info (не driver)"
+    assert "неприменима" in proxy_check["detail"]
+
+
+@pytest.mark.usefixtures("offline_proxy_audit")
+def test_check_all_claude_app_known_limitation_is_info_only(monkeypatch):
+    """Ревью #471: warn+known_limitation Claude.app (задокументированный app-internal WS-микс)
+    — info-only: не driver, вердикт остаётся ok, 503-канал и пуш watchdog не задеты (#404)."""
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_claude_app_proxy_check",
+                        lambda: {"status": "warn", "known_limitation": True, "source": "runtime",
+                                 "detail": "частично проксирован — известная утечка WS"})
+    result = health.check_all()
+    cap_check = next(check for check in result["checks"]
+                     if check["name"].startswith("claude-app-proxy"))
+    assert cap_check.get("info") is True, "known_limitation warn — info-only, не driver"
+    assert result["status"] == "ok", "известная утечка не роняет вердикт"
 
 
 def test_check_all_unknown_when_files_override_runtime_diverges(monkeypatch):
@@ -3504,6 +3526,31 @@ def test_check_all_vendor_outage_status_is_down_not_ok(monkeypatch):
 # ============================ #129: endpoint-override detection (ANTHROPIC_BASE_URL) ============================
 # Doctor должен детектить нестандартный ANTHROPIC_BASE_URL + NO_PROXY masking.
 # Урок #127: doctor был слеп к endpoint-override → ложный SOCKS5-тест (CC к z.ai напрямую, не через прокси).
+
+@pytest.mark.parametrize(("file_env", "shell_env", "expected"), [
+    (
+        {"ANTHROPIC_BASE_URL": "", "NO_PROXY": "", "no_proxy": ""},
+        {"ANTHROPIC_BASE_URL": "https://shell.example", "NO_PROXY": "shell.example", "no_proxy": "lower.example"},
+        {"base_url": "", "no_proxy": ",", "source": "settings.json"},
+    ),
+    (
+        {"NO_PROXY": "settings.example"},
+        {"ANTHROPIC_BASE_URL": "https://shell.example", "NO_PROXY": "shell.example", "no_proxy": "lower.example"},
+        {"base_url": "https://shell.example", "no_proxy": "settings.example,lower.example", "source": "shell"},
+    ),
+    (
+        {"ANTHROPIC_BASE_URL": None, "NO_PROXY": False}, {},
+        {"base_url": "https://gui.example", "no_proxy": "gui.example,", "source": "launchctl"},
+    ),
+])
+def test_read_endpoint_config_precedence(monkeypatch, file_env, shell_env, expected):
+    monkeypatch.setattr(claude_proxy, "_load", lambda: {"env": file_env})
+    for key in ("ANTHROPIC_BASE_URL", "NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(key, shell_env.get(key, ""))
+    launchctl = {"ANTHROPIC_BASE_URL": "https://gui.example", "NO_PROXY": "gui.example"}
+    monkeypatch.setattr(health.sys_probe, "run", lambda cmd, timeout: {"out": launchctl[cmd[-1]]})
+    assert health._read_endpoint_config() == expected
+
 
 def test_endpoint_check_silent_when_standard(monkeypatch):
     """BASE_URL не задан (дефолт api.anthropic.com) → ok, silent."""

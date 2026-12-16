@@ -58,21 +58,21 @@ def test_warn_when_route_socks(monkeypatch):
     assert res["status"] == "warn", f"SOCKS5-плечо (#127 Claude ломается) → warn; got {res}"
 
 
-def test_warn_when_mixed_proxied_and_external(monkeypatch):
-    """Mixed: webview через privoxy + app-internal WS (remote-tools) напрямую → warn, НЕ down.
-
-    Живой профиль wrapper-машины: основной трафик проксирован, один net.WebSocket (игнорирует
-    и env, и --proxy-server) идёт напрямую. Вечный down на рабочей через wrapper машине =
-    анти-паттерн ревью #403 («вечный down на здоровой машине»); warn держит утечку видимой."""
+def test_mixed_proxied_and_external_is_known_limitation(monkeypatch):
+    """Ревью #471: mixed = задокументированная app-internal утечка (remote-tools WS игнорирует
+    и env, и --proxy-server, лечения до PF follow-up нет) → warn + known_limitation, чтобы
+    check_all вёл её info-only (#404/#403: вечный driver на рабочей wrapper-машине глушит
+    503-канал и пушит watchdog). Утечка остаётся видимой: плечо и PID в detail."""
     ps = f"83907 {APP_CLAUDE_COMM}\n83912 {HELPER_COMM}\n"
-    lsof = (_lsof_proxied("83912", "127.0.0.1:8118")
-            + "Claude 83907 axisrow 122u IPv4 0xABC 0t0 "
-              "TCP 10.1.0.73:56201->160.79.104.10:443 (ESTABLISHED)\n")
-    monkeypatch.setattr(health.sys_probe, "run", _fake(ps, lsof))
-    res = health._claude_app_proxy_check()
-    assert res["status"] == "warn", f"mixed прокси+external → warn; got {res}"
-    assert "PF" in res["detail"] or "enforcement" in res["detail"].lower(), \
-        f"detail называет системный путь лечения; got {res}"
+    for port in (8118, 10808):
+        lsof = (_lsof_proxied("83912", f"127.0.0.1:{port}")
+                + _lsof_proxied("83907", "192.0.2.10:443"))
+        monkeypatch.setattr(health.sys_probe, "run", _fake(ps, lsof))
+        result = health._claude_app_proxy_check()
+        assert result["status"] == "warn"
+        assert result.get("known_limitation") is True
+        assert str(port) in result["detail"]
+        assert "83907" in result["detail"]
 
 
 def test_down_when_route_direct(monkeypatch):
@@ -84,22 +84,6 @@ def test_down_when_route_direct(monkeypatch):
     res = health._claude_app_proxy_check()
     assert res["status"] == "down", f"external-сокет → down; got {res}"
     assert "claude-app" in res["detail"].lower(), f"рецепт — wrapper ~/bin/claude-app; got {res}"
-
-
-def test_mixed_marks_known_limitation_and_names_shoulder(monkeypatch):
-    """Ревью #404 (CONFIRMED): mixed — известная граница без операторского лечения до PF
-    follow-up → info-only (прецедент _codex_isolation_check), иначе вечный degraded на
-    рабочей wrapper-машине (503 /health, #315-осцилляция). Плюс: detail называет
-    ФАКТИЧЕСКОЕ плечо — при socks-only миксе «privoxy 8118» был ложным диагнозом."""
-    ps = f"83907 {APP_CLAUDE_COMM}\n"
-    lsof = (_lsof_proxied("83912", "127.0.0.1:10808")
-            + "Claude 83907 axisrow 122u IPv4 0xABC 0t0 "
-              "TCP 10.1.0.73:56201->160.79.104.10:443 (ESTABLISHED)\n")
-    monkeypatch.setattr(health.sys_probe, "run", _fake(ps, lsof))
-    res = health._claude_app_proxy_check()
-    assert res["status"] == "warn", f"mixed → warn; got {res}"
-    assert res.get("known_limitation") is True, f"mixed = known limitation (info-only); got {res}"
-    assert "10808" in res["detail"], f"detail называет фактическое плечо (SOCKS5); got {res}"
 
 
 def test_external_private_dst_is_not_down(monkeypatch):

@@ -12,7 +12,7 @@ import subprocess
 
 import privoxy_system
 import sys_probe
-from health_constants import PRIVOXY_PORT, XRAY_PORT
+import proxy_routes
 
 import health as _health_facade  # noqa: E402 — резолвит intra-module вызовы через health для monkeypatch (канон #158)
 
@@ -29,7 +29,6 @@ __all__ = [
 ]
 
 # Абсолютные пути: launchd/GUI PATH их не содержит (канон проекта).
-LSOF = "/usr/sbin/lsof"
 PS = "/bin/ps"
 WHICH = "/usr/bin/which"
 NPM = "/opt/homebrew/bin/npm"  # абсолютный путь: launchd/GUI PATH его не содержит (канон)
@@ -44,36 +43,16 @@ NPM = "/opt/homebrew/bin/npm"  # абсолютный путь: launchd/GUI PATH
 # cycle 2 cleanup: общий substring 'codex' over-matched helpers → matcher по basename (точно).
 _CODEX_BIN_RE = re.compile(r"(^|/)codex(?:-(?:aarch64|x86_64)-apple-darwin)?$")
 
-# Issue #189: ChatGPT.app (com.openai.codex) бандлит свой Rust-binary по пути
-# /Applications/ChatGPT.app/Contents/Resources/codex — basename 'codex' → МАТЧИТСЯ _CODEX_BIN_RE.
-# Этот Rust app-server — основной WS-трафик к chatgpt.com, берёт прокси ТОЛЬКО из launchd gui-env
-# (codenv), НЕ из CLI-shell-env → другой контекст, чем CLI codex (TUI/terminal). _codex_proxy_probe
-# (TUI-чек) его НЕ учитывает; App-PID уходит в отдельный _codex_app_proxy_check (driver для gui-env).
-# Разделение по path-сегменту .app/ (comm = полный путь): /ChatGPT.app/ или /Codex.app/ → App-context.
 _CODEX_APP_PATH_RE = re.compile(r"/(?:ChatGPT|Codex)\.app/", re.IGNORECASE)
 
 
 def _is_codex_app_comm(comm):
-    """Codex.app/ChatGPT.app-bundled codex (Rust app-server, launchd-env контекст)?
-
-    По path-сегменту .app/ в полном comm (ps -axo comm= отдаёт путь). App-PID — другой контекст
-    прокси, чем CLI-codex: наследует launchd gui-env (codenv), а не shell-env. Детект нужен, чтобы
-    _codex_proxy_probe (TUI/CLI-чек) исключил App-PID (иначе ложный mixed/down на нерелевантном PID —
-    баг «❌ на VSCode PID 56748» #189). path-сегмент стабильнее bundle-id: comm не отдаёт signing_id,
-    а /ChatGPT.app/ (com.openai.codex ребрендинг) и /Codex.app/ оба покрыты одним regex.
-    """
+    """Отличить компоненты из бандла приложения от отдельного Codex CLI."""
     return bool(comm and _CODEX_APP_PATH_RE.search(comm))
 
 
 def _codex_app_process_kind(comm):
-    """Classify a process inside ChatGPT/Codex.app without confusing its stacks.
-
-    ``ps comm`` is intentionally the only input: the Rust app-server has a stable
-    ``Contents/Resources/codex`` path, while Chromium network-service helpers are
-    nested below ``Frameworks/.../Helpers/*.app`` and have names such as
-    ``Codex (Service)``.  Other app helpers remain observable as ``helper`` but
-    must not be reported as the Rust app-server.
-    """
+    """Роль по пути бинарника. Снимок процессов уточняет её по аргументам запуска."""
     if not _is_codex_app_comm(comm):
         return None
     normalized = comm.replace("\\", "/").lower()
@@ -96,104 +75,8 @@ def _is_codex_binary_comm(comm):
 
 
 def _codex_proxy_probe():
-    """Какой маршрут используют ЖИВЫЕ codex-процессы? Поведенческий proof (lsof), не файл/which.
-
-    Решает #120: codex TUI рвёт long-lived WS через privoxy 8118, но стабилен через SOCKS5 10808.
-    `which codex` НЕ доказательство — wrapper использует exec, процесс выглядит как brew-codex в ps.
-    Единственный критерий — runtime-сокет конкретного PID к 10808 (ok) vs 8118 (warn, #120) vs напрямую
-    (down). ps eww env ЧУЖОГО/системного codex-процесса на macOS не читается (права) → классификация по
-    lsof-сокетам, как у claude-proxy. (Для same-UID CC env читается — см. #143 _read_runtime_endpoint_config;
-    здесь lsof остаётся источником, т.к. codex-binary часто запущен под другим контекстом/правами.)
-
-    Возвращает {status, source, detail}:
-      status="ok"      — codex-binary-PID держит коннект к 10808 (SOCKS5/xray, стабильно);
-      status="warn"    — codex на 8118 (privoxy) — long-lived WS порвётся (#120);
-      status="down"    — codex идёт напрямую (external IP, без localhost-прокси);
-      status="mixed"   — несколько codex-PID на разных маршрутах;
-      status="unknown" — codex не запущен ИЛИ lsof timeout (info-only, не роняет вердикт).
-    """
-    # 1. PID'ы codex-binary. ps -axo comm= отдаёт полный путь — матчим по vendor-binary-path.
-    # Issue #189: делим на CLI-PID (TUI/terminal-контекст) и App-PID (ChatGPT.app launchd-контекст).
-    # App-PID (Rust app-server, /ChatGPT.app/.../codex) — другой контекст прокси (codenv gui-env, не
-    # shell-env) → уходит в отдельный _codex_app_proxy_check. Иначе App-PID direct (без codenv) +
-    # CLI на SOCKS5 → ложный mixed; только-App direct → ложный down в TUI-чеке (баг «❌ на VSCode PID»).
-    r = sys_probe.run([PS, "-axo", "pid=,comm="], timeout=3)
-    if r.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout ps"}
-    cli_pids, app_pids = [], []
-    for line in (r.get("out") or "").splitlines():
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        pid_s, comm = parts[0].strip(), parts[1].strip()
-        if not (pid_s.isdigit() and _health_facade._is_codex_binary_comm(comm)):
-            continue
-        (app_pids if _health_facade._is_codex_app_comm(comm) else cli_pids).append(pid_s)
-    if not cli_pids:
-        # App-PID есть, но CLI/TUI-codex не запущен — это не TUI-сцена. App уходит в свой чек;
-        # TUI-чек = unknown (info-only), не роняет вердикт (как claude-proxy когда CC не запущен).
-        app_hint = (f" (App-codex PID {','.join(app_pids)} → см. codex-app-proxy check)"
-                    if app_pids else "")
-        return {"status": "unknown", "source": "n/a",
-                "detail": f"codex CLI/TUI не запущен{app_hint}"}
-    pids = cli_pids
-
-    # 2. Один lsof на ВСЕ PID'ы (батч). Классифицируем по ->127.0.0.1:PORT (как claude-proxy).
-    lr = sys_probe.run([LSOF, "-nP", "-p", ",".join(pids)], timeout=3)
-    if lr.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout lsof"}
-
-    # 3. Классификация per-PID по множествам маршрутов. external_pids (per-PID, не bool) — критично для
-    # C2: SOCKS-PID + direct-PID → mixed (не ok), иначе direct-сессия маскируется (#121 cycle 1 C2).
-    socks_pids, privoxy_pids, external_pids = set(), set(), set()
-    for line in (lr.get("out") or "").splitlines():
-        if "TCP" not in line or "ESTABLISHED" not in line:
-            continue
-        # localhost-прокси: ->127.0.0.1:PORT. PID — fields[1] (COMMAND=0, PID=1 в lsof-выводе).
-        fields = line.split()
-        pid = fields[1] if len(fields) > 1 else ""
-        if f"->127.0.0.1:{XRAY_PORT}" in line:
-            socks_pids.add(pid)
-        elif f"->127.0.0.1:{PRIVOXY_PORT}" in line:
-            privoxy_pids.add(pid)
-        elif "->127.0.0.1:" not in line:
-            # external ESTABLISHED (не localhost) — codex идёт напрямую. Track per-PID.
-            external_pids.add(pid)
-
-    # 4. Классификация по комбинации множеств. Любая direct-сессия при SOCKS-сессии → mixed
-    # (multi-session-утечка, которую probe должен ловить — #120/#121 C2).
-    def _fmt(status, **kw):
-        parts = []
-        if kw.get("socks"):
-            parts.append(f"10808 (PID {','.join(sorted(kw['socks']))})")
-        if kw.get("privoxy"):
-            parts.append(f"8118 (PID {','.join(sorted(kw['privoxy']))})")
-        if kw.get("external"):
-            parts.append(f"direct (PID {','.join(sorted(kw['external']))})")
-        return ", ".join(parts)
-
-    has_good = bool(socks_pids)
-    has_bad = bool(privoxy_pids or external_pids)
-    if has_good and has_bad:
-        return {"status": "mixed", "source": "runtime",
-                "detail": (f"runtime: смешанные сессии — {_fmt('mixed', socks=socks_pids, privoxy=privoxy_pids, external=external_pids)}; "
-                           f"перезапусти ломаную TUI (exec zsh -l)")}
-    if socks_pids:
-        return {"status": "ok", "source": "runtime",
-                "detail": f"runtime: codex через SOCKS5 10808 (PID {','.join(sorted(socks_pids))})"}
-    if privoxy_pids and not external_pids:
-        return {"status": "warn", "source": "runtime",
-                "detail": (f"runtime: codex через privoxy 8118 — long-lived WS порвётся (#120); "
-                           f"перезапусти TUI в новом терминале (exec zsh -l). PID {','.join(sorted(privoxy_pids))}")}
-    if external_pids and not privoxy_pids:
-        return {"status": "down", "source": "runtime",
-                "detail": f"runtime: codex идёт напрямую (external IP, без прокси) — PF/провайдер режет. PID {','.join(sorted(external_pids))}"}
-    if privoxy_pids and external_pids:
-        # оба плохих, но без SOCKS — классифицируем как down (хуже warn).
-        return {"status": "down", "source": "runtime",
-                "detail": f"runtime: codex через privoxy 8118 + direct — нет SOCKS-маршрута. PID {_fmt('down', privoxy=privoxy_pids, external=external_pids)}"}
-    return {"status": "unknown", "source": "runtime",
-            "detail": f"runtime: codex запущен (PID {','.join(sorted(pids))}), но нет активных сокетов (idle)"}
+    """Маршрут CLI отдельно от самостоятельного app-server и движка IDE."""
+    return proxy_routes.probe(("codex",), "Codex CLI")
 
 
 # ============================ #145: установленные codex/claude-code binary на диске ============================

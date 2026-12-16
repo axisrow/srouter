@@ -157,6 +157,42 @@ def test_install_renders_proxy_from_source(monkeypatch, tmp_path):
     assert "127.0.0.1:8118" not in text, "старое значение не осталось"
 
 
+def test_install_renders_configured_claude_app_proxy(monkeypatch, tmp_path):
+    """#465: clients.claude_app из srouter.local.json — независимая настройка Claude.app.
+    State — tmp-файл env.state_path; реальный HOME/state не затрагивается."""
+    import json
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    _fake_app_bin(monkeypatch, tmp_path)
+    Path(env.state_path).write_text(json.dumps(
+        {"clients": {"claude_app": {"proxy": "http://127.0.0.1:9118"}}}), encoding="utf-8")
+
+    note = claude_wrappers._install_claude_app_wrapper(env)
+
+    text = (home / "bin" / "claude-app").read_text(encoding="utf-8")
+    assert "http://127.0.0.1:9118" in text, "рендер из клиентов-настройки"
+    assert "8118" not in text, "дефолтный порт не остался"
+    assert "ВНИМАНИЕ" not in note, f"валидная настройка без предупреждений: {note}"
+
+
+def test_install_rejects_socks_for_claude_app_with_warning(monkeypatch, tmp_path):
+    """#127/#130: socks-настройка для Claude.app невалидна → канонический http-дефолт
+    в рендере + ВНИМАНИЕ с отсылкой на канон; fallback не молчит."""
+    import json
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    _fake_app_bin(monkeypatch, tmp_path)
+    Path(env.state_path).write_text(json.dumps(
+        {"clients": {"claude_app": {"proxy": "socks5h://127.0.0.1:10808"}}}), encoding="utf-8")
+
+    note = claude_wrappers._install_claude_app_wrapper(env)
+
+    text = (home / "bin" / "claude-app").read_text(encoding="utf-8")
+    assert "socks5h" not in text, "SOCKS-плечо не попало в wrapper (#127)"
+    assert "http://127.0.0.1:8118" in text, "канонический http-дефолт"
+    assert "ВНИМАНИЕ" in note and "#127" in note, f"честное предупреждение: {note}"
+
+
 def test_install_idempotent_overwrites_current_marker(monkeypatch, tmp_path):
     home = _mock_home(monkeypatch, tmp_path)
     env = _env(tmp_path)

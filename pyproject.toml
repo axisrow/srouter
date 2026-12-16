@@ -97,6 +97,7 @@ py-modules = [
     "system_proxy",
     "system_proxy_control",
     "proxy_registry",
+    "proxy_routes",
 ]
 
 [tool.setuptools.package-data]

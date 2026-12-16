@@ -445,12 +445,32 @@ def test_launchagent_codex_env_seeds_no_proxy_endpoints():
 
 
 def test_launchagent_codex_app_wrapper_follows_canonical_socks_port():
-    """srouter-codex-app-proxy-wrapper.sh: CHROMIUM_PROXY_URL=socks5://127.0.0.1:XRAY_SOCKS_PORT
-    (Chromium --proxy-server, не понимает socks5h). Parity против XRAY_SOCKS_PORT."""
-    _assert_shell_proxy_endpoints_follow_canonical(
-        "launchagents/srouter-codex-app-proxy-wrapper.sh",
-        {"CHROMIUM_PROXY_URL": dashboard_common.XRAY_SOCKS_PORT},
-    )
+    """srouter-codex-app-proxy-wrapper.sh (#465): плейсхолдеры не несут порт-литералов; РЕНДЕР
+    дефолта обязан дать CHROMIUM_PROXY_URL=socks5://127.0.0.1:XRAY_SOCKS_PORT (Chromium
+    --proxy-server не понимает socks5h). Parity через канонический рендер codex_wrappers."""
+    template = ROOT / "launchagents" / "srouter-codex-app-proxy-wrapper.sh"
+    assert template.exists(), "srouter-codex-app-proxy-wrapper.sh отсутствует"
+    text = template.read_text(encoding="utf-8")
+    # В шаблоне не осталось сырых loopback порт-литералов (всё — плейсхолдеры).
+    assert _loopback_ports(text) <= _canonical_proxy_ports()
+    import codex_wrappers
+    rendered = codex_wrappers._render_codex_wrapper(text, dashboard_common.SOCKS_PROXY_URL)
+    assert (f'CHROMIUM_PROXY_URL="socks5://127.0.0.1:{dashboard_common.XRAY_SOCKS_PORT}"'
+            in rendered), "дефолтный рендер: Chromium socks5-форма канонического порта"
+    assert (f'APP_HTTP_PROXY_URL="http://127.0.0.1:{dashboard_common.XRAY_SOCKS_PORT}"'
+            in rendered), "дефолтный рендер: HTTP-плечо Node на том же входе"
+
+
+def test_local_state_client_defaults_follow_canonical():
+    """#465: дефолты clients в local_state == канонические константы dashboard_common
+    (local_state stdlib-only и не может импортировать источник — паритет держит тест;
+    рассинхрон дал бы обёрткам/enable другой порт, чем остальная инфраструктура)."""
+    import local_state
+    clients = local_state._DEFAULT_STATE["clients"]
+    assert clients["codex_cli"]["proxy"] == dashboard_common.SOCKS_PROXY_URL
+    assert clients["chatgpt_app"]["proxy"] == dashboard_common.SOCKS_PROXY_URL
+    assert clients["claude_app"]["proxy"] == dashboard_common.HTTP_PROXY_URL
+    assert clients["claude_code"]["proxy"] == dashboard_common.HTTP_PROXY_URL
 
 
 def test_srouter_diag_follows_canonical_ports():

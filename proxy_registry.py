@@ -1,62 +1,21 @@
-"""Единый реестр потребителей прокси: кто куда настроен и работает ли это физически.
+"""Аудит маршрутов и явное управление поддерживаемыми клиентами.
 
-Проблема, которую решает модуль. Прокси настраивается независимо в пяти местах, и ни одно
-из них не знает про остальные:
-
-    системный macOS  -> Network settings (scutil/networksetup)
-    git -> github    -> ~/.gitconfig
-    Claude Code      -> ~/.claude/settings.json (env)
-    VSCode/codex     -> <editor>/User/settings.json (http.proxy)
-    Codex App        -> gui-домен launchd: агент чистит residual, ambient не сеется (контракт
-                        2026-10-07); Chromium --proxy-server задаёт ~/bin/codex-app-proxy
-
-Пользователь не мог ответить на вопрос «какой прокси включён и работает ли вообще»: нужно
-было руками обойти пять конфигов, и даже это не сказало бы, доходит ли трафик.
-
-ДВЕ НЕЗАВИСИМЫЕ ОСИ — суть модуля:
-  configured — что записано в родном конфиге потребителя (намерение);
-  runtime    — идёт ли трафик на самом деле (доказательство).
-Ни одна по отдельности на вопрос не отвечает. Эмпирически наблюдались оба расхождения:
-«настроен, но узел мёртв» (порт открыт, curl таймаутит) и «дашборд думает, что выключено»
-(мутация не доехала, а badge держался в JS-переменной).
-
-ТРЁХУРОВНЕВАЯ ОСЬ (issue #302, design-анализ подтверждён axisrow): поле runtime честно
-только там, где существует физический сигнал. Класс evidence задаётся декларативно:
-  physical     — runtime-замер есть (claude/codex: lsof ESTABLISHED по PID);
-  active-probe — физика только активной пробой, секунды, probe=True и только при
-                 configured=True (git: процесс живёт <2с, пассивный lsof промахивается —
-                 эмпирика design-анализа #302; замер = git ls-remote стеком самого git);
-  config-only  — физического сигнала нет (vscode/desktop: health_fn читает settings.json/
-                 launchctl — тот же класс артефакта, что configured). Их конфиг-проба НЕ
-                 попадает в runtime: там честное 'n/a', иначе панель показывает ложный ok
-                 именно там, ради которого её строили (noisy-log-better-than-no-log).
-Плюс отдельная ось running (process-alive): живой процесс потребителя по ps, гейтится
-наличием процесса по образцу #337; измеряется только при probe=True (~десятки ms).
-
-Почему отдельный модуль, а не расширение health.py: health уже 2895 строк и 13 issue-секций;
-это плоский список процедур с семантикой doctor-вердикта (driver/info), а не lifecycle
-потребителей. Реестр живёт ВЫШЕ health и переиспользует его пробы как есть. Бонус: health
-не может импортировать codex_wrappers (цикл) — у реестра этого ограничения нет.
-
-Что реестр даёт сверх health.check_all():
-  1) единый write-путь (apply) — его сейчас нет вообще, оркестрация размазана по srouter_cli;
-  2) машиночитаемую пару configured/runtime на потребителя вместо строк-detail;
-  3) декларативный список — новый потребитель добавляется одной записью, а не правкой процедур.
-
-Нормализация обязательна: формы status() у трёх модулей реально разные —
-  git_proxy    ключ "status" присутствует ТОЛЬКО в unknown-ветке;
-  vscode_proxy "paths" — dict в status() и list в enable();
-  claude_proxy ни present, ни status, ни paths.
-Общее ядро всех трёх — {enabled, proxy}.
-
-Fail-soft: ни один упавший потребитель не имеет права уронить всю панель.
+Настройка, локальный сокет, выход Xray и доставка — независимые сигналы.
+Пассивная проверка не запускает клиентов. Активные пробы включаются по запросу.
 """
+from datetime import datetime, timezone
 import logging
+import os
+from pathlib import Path
+import re
 
+import ao_proxy
 import claude_proxy
 import git_proxy
+import go_proxy
 import health
-import proxy_effective
+import hot_routes
+import proxy_routes
 import sys_probe
 import system_proxy
 import vscode_proxy
@@ -109,7 +68,7 @@ class ConsumerSpec:
 
 def _system_status():
     """Системный прокси -> общая форма {enabled, proxy}. any_enabled=None -> unknown."""
-    st = system_proxy.status()
+    st: dict = system_proxy.status()
     any_on = st.get("any_enabled")
     if any_on is None:
         return {"enabled": False, "proxy": "", "status": "unknown"}
@@ -120,8 +79,11 @@ def _system_status():
             parts.append(f"{name}://{ch['server']}:{ch.get('port') or '?'}")
     pac = st.get("pac") or {}
     if pac.get("enabled") and pac.get("url"):
-        parts.append(f"PAC {pac['url']}")
-    return {"enabled": bool(any_on), "proxy": ", ".join(parts)}
+        parts.append("PAC")
+    socks = st.get("socks") or {}
+    xray_socks = (socks.get("enabled") is True
+                  and (socks.get("server"), socks.get("port")) == XRAY_SOCKS_ADDR)
+    return {"enabled": bool(any_on), "proxy": ", ".join(parts), "xray_socks_enabled": xray_socks}
 
 
 CONSUMERS = (
@@ -148,31 +110,33 @@ CONSUMERS = (
     ConsumerSpec(
         id="vscode", title="VSCode / codex", kind="json-settings",
         status_fn=lambda: vscode_proxy.status(),
-        # #302: _vscode_proxy_check читает settings.json — класс configured; в runtime
-        # не попадает (был ложный ok «физически» из того же файла, что и ось «настроен»).
         health_fn=lambda: health._vscode_proxy_check(),
         evidence="config-only",
         enable_fn=lambda force=False: vscode_proxy.enable(force=force),
         disable_fn=lambda: vscode_proxy.disable(),
         note="settings.json · http.proxy",
     ),
-    # Ниже — наблюдаемые, но не управляемые отсюда потребители: их write-путь живёт в
-    # CLI (codex-wrappers/launchctl) либо намеренно отсутствует (системный прокси).
-    ConsumerSpec(
-        id="codex", title="Codex CLI", kind="wrapper",
-        status_fn=None,
-        health_fn=lambda: health._codex_proxy_probe(),
-        evidence="physical",
-        note="~/bin/codex-srouter · zsh-функция (управляется через srouter install)",
-    ),
-    ConsumerSpec(
-        id="desktop", title="Desktop / ChatGPT.app", kind="launchctl",
-        status_fn=None,
-        # #302: _desktop_proxy_check читает launchctl getenv — класс configured, не физика.
-        health_fn=lambda: health._desktop_proxy_check(),
-        evidence="config-only",
-        note="gui-домен launchd — агент чистит residual, ambient не сеется (контракт 2026-10-07)",
-    ),
+    ConsumerSpec("codex", "Codex CLI", "wrapper", None, lambda: health._codex_proxy_probe(),
+                 evidence="physical", note="~/bin/codex-srouter"),
+    ConsumerSpec("codex-server", "Codex app-server / daemon", "process", None,
+                 evidence="physical", note="app-server"),
+    ConsumerSpec("codex-ide", "Codex IDE", "process", None, evidence="physical", note="IDE"),
+    ConsumerSpec("desktop", "ChatGPT.app · Rust", "process", None,
+                 lambda: health._codex_app_proxy_check(), evidence="physical", note="app-server"),
+    ConsumerSpec("chromium", "ChatGPT.app · Chromium", "process", None,
+                 lambda: health._codex_app_chromium_proxy_check(), evidence="physical", note="NetworkService"),
+    ConsumerSpec("desktop-helpers", "ChatGPT.app · helpers", "process", None,
+                 evidence="physical", note="Electron"),
+    ConsumerSpec("claude-app", "Claude.app", "process", None, lambda: health._claude_app_proxy_check(),
+                 evidence="physical", note="~/bin/claude-app"),
+    ConsumerSpec("cursor", "Cursor", "json-settings", None, note="settings.json · http.proxy"),
+    ConsumerSpec("gh", "GitHub CLI", "env", None, note="gh · HTTPS_PROXY"),
+    ConsumerSpec("go", "Go", "wrapper", None, note="GOPROXY · ~/bin/go"),
+    ConsumerSpec("ssh", "SSH", "ssh-config", None, note="ProxyCommand · Xray"),
+    ConsumerSpec("ao", "Agent Orchestrator · SCM", "scm", None, note="scmProxyUrl"),
+    ConsumerSpec("tools", "Codex · tools", "process", None, note="node_repl / sandbox"),
+    ConsumerSpec("gui", "macOS · launchd", "launchctl", None, lambda: health._desktop_proxy_check(),
+                 note="launchctl gui"),
     ConsumerSpec(
         id="system", title="Система (macOS)", kind="system",
         status_fn=_system_status,
@@ -182,7 +146,7 @@ CONSUMERS = (
     ),
 )
 
-_BY_ID = {c.id: c for c in CONSUMERS}
+_BY_ID = {consumer.id: consumer for consumer in CONSUMERS}
 
 
 def _health_call(fn):
@@ -191,38 +155,11 @@ def _health_call(fn):
 
 
 def _effective():
-    """Физический замер. Отдельная функция — чтобы тесты могли его отключить/подменить."""
+    import proxy_effective
     return proxy_effective.proxy_effective_probe()
 
 
-# ==================== #302: process-alive ось + активный git-замер ====================
-
-PS = "/bin/ps"
-# Замер идёт СТЕКОМ САМОГО git (ls-remote через его scoped-прокси из git-config) — это и
-# есть per-потребительский физический сигнал, в отличие от proxy_effective_probe (curl).
 GITHUB_PROBE_URL = "https://github.com/axisrow/srouter.git"
-# Process-alive гейт (#302, по образцу #337): ps один раз, substring по comm. git не имеет
-# долгоживущего процесса (эмпирика: операция <2с, lsof-сэмплирование промахивается) — None.
-_PROCESS_PATTERNS = {
-    "claude": ("claude",),
-    "vscode": ("Code Helper", "Cursor Helper"),
-    "desktop": ("ChatGPT",),
-}
-
-
-def _process_running(consumer_id):
-    """Живой процесс потребителя: True/False, None = нет процесса либо ps не ответил.
-
-    Дешёво (один ps), но зовётся только при probe=True (см. _row) — открытие страницы
-    лёгкое, watchdog не получает лишнего машинно-зависимого скана (канон #251/#263).
-    """
-    patterns = _PROCESS_PATTERNS.get(consumer_id)
-    if not patterns:
-        return None
-    r = sys_probe.run([PS, "-axo", "pid=,comm="], timeout=3)
-    if r.get("timeout") or not r.get("out"):
-        return None
-    return any(p in line for line in r["out"].splitlines() for p in patterns)
 
 
 def _git_verified():
@@ -241,8 +178,7 @@ def _git_verified():
     if r.get("rc") == 0:
         return {"status": "ok",
                 "detail": "git ls-remote ok — стек git (со своим scoped-прокси) доставляет ответ github"}
-    return {"status": "down",
-            "detail": f"git ls-remote не удался (rc={r.get('rc')}): {(r.get('err') or '')[:200]}"}
+    return {"status": "down", "detail": f"git ls-remote не удался (rc={r.get('rc')})"}
 
 
 def _configured_from(raw):
@@ -264,95 +200,218 @@ def _configured_from(raw):
 _UNKNOWN_STATE = "unknown"
 
 
-def _row(spec, want_runtime):
-    """Одна строка панели. Никогда не бросает — упавший потребитель деградирует в unknown."""
+def _diagnose_config(spec, row, probe, checks):
+    """Дополнительные источники. Возвращаем только маршрут и источник."""
+    if spec.id == "git" and probe:
+        effective = git_proxy.effective_proxy()
+        row["setting_source"] = effective.get("layer", "unknown")
+        row["effective_proxy"] = proxy_routes.safe_proxy(effective.get("proxy"))
+    elif spec.id == "gh":
+        key = next((name for name in ("HTTPS_PROXY", "https_proxy") if os.environ.get(name)), None)
+        row["setting_source"] = "shell · " + (key or "direct")
+        row["proxy"] = proxy_routes.safe_proxy(os.environ.get(key)) if key else ""
+    elif spec.id == "go" and probe:
+        status = go_proxy.status()
+        row["setting_source"] = status["verdict"]
+        row["expected"] = "xray" if status["wrapper"]["managed"] else status["verdict"]
+        row["proxy"] = proxy_routes.safe_proxy(
+            go_proxy.TUNNEL_PROXY if status["wrapper"]["managed"] else status.get("env_proxy"))
+    elif spec.id == "go" and go_proxy.wrapper_layer()["managed"]:
+        row.update(expected="xray", proxy=go_proxy.TUNNEL_PROXY, configured=True)
+    elif spec.id == "ssh" and (probe or "ssh" in checks):
+        check = checks.get("ssh") or health._ssh_tunnel_check()
+        row["setting_source"] = f"SSH + Xray · {check['status']}"
+        if check["status"] == "ok":
+            row["expected"] = "xray"
+    elif spec.id == "ao" and probe:
+        row["expected"] = "xray" if ao_proxy.desired_url() else "direct"
+        base = ao_proxy._daemon_base_url()
+        if base and re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", base):
+            response = ao_proxy._request("GET", base + ao_proxy.SETTINGS_PATH, timeout=1)
+            settings = response["data"]
+            if response["status"] == 200 and isinstance(settings, dict):
+                value = settings.get("scmProxyUrl")
+                row["proxy"] = proxy_routes.safe_proxy(value)
+                row["configured"] = bool(value)
+                row["codex_proxy"] = ao_proxy.codex_proxy_status(settings)
+    elif spec.id == "cursor":
+        for path, entry in vscode_proxy.status().get("paths", {}).items():
+            if "/Cursor/" in path and entry.get("present"):
+                row["proxy"] = proxy_routes.safe_proxy(entry.get("proxy"))
+                row["configured"] = entry.get("proxy") == vscode_proxy.PROXY
+
+
+def _row(spec, probe, checks, observed):
     configured, proxy, state = None, "", None
-    if spec.status_fn is not None:
+    settings = None
+    if spec.status_fn:
         try:
-            configured, proxy, state = _configured_from(spec.status_fn())
-        except Exception as e:  # noqa: BLE001 — fail-soft boundary: один потребитель не роняет панель
-            _log.warning("proxy_registry: status %s failed: %s", spec.id, e)
-
-    runtime, detail = "n/a", spec.note
-    running = None
-    if want_runtime:
-        # running (process-alive) — дешёвая ось (~десятки ms ps), но только по явному
-        # запросу (#302, гейт по образцу #337): открытие страницы остаётся лёгким.
-        try:
-            running = _process_running(spec.id)
-        except Exception as e:  # noqa: BLE001 — fail-soft boundary: ось не роняет панель
-            _log.warning("proxy_registry: process %s failed: %s", spec.id, e)
-            running = None
-
-    if spec.evidence == "config-only":
-        # #302: физического сигнала нет — конфиг-проба (settings.json/launchctl) НЕ может
-        # стать runtime (ложный ok из того же класса артефакта, что ось configured).
-        # Честное n/a; результат конфиг-пробы живёт в detail, не в вердикте.
-        if spec.health_fn is not None and want_runtime:
-            try:
-                h = _health_call(spec.health_fn) or {}
-                if h.get("detail"):
-                    detail = f"config-only ({spec.note}); конфиг-проба: {h['detail']}"
-            except Exception as e:  # noqa: BLE001 — fail-soft boundary
-                _log.warning("proxy_registry: health %s failed: %s", spec.id, e)
-    elif spec.evidence == "active-probe":
-        # #302: активная проба (секунды через GFW) — только по probe=True и только при
-        # configured=True: не настроен/неизвестно — прокси-путь git не задействован
-        # (runtime остаётся исходным "n/a"; configured=None дозаглушается guard'ом ниже —
-        # канон cycle-review PR #299 claim C: не знаем, задействован ли путь, -> unknown).
-        if want_runtime and configured is True:
-            try:
-                h = _health_call(spec.health_fn) or {}
-                runtime = h.get("status") or "unknown"
-                detail = h.get("detail") or spec.note
-            except Exception as e:  # noqa: BLE001 — fail-soft boundary
-                _log.warning("proxy_registry: health %s failed: %s", spec.id, e)
-                runtime = "unknown"
-                # honest unknown: без объяснения «unknown из ниоткуда» нечитаем
-                detail = f"активная проба не удалась: {e.__class__.__name__}: {e}"
-    elif spec.health_fn is not None:
-        # physical: настоящий runtime-замер (lsof ESTABLISHED по PID).
-        if want_runtime:
-            try:
-                h = _health_call(spec.health_fn) or {}
-                runtime = h.get("status") or "unknown"
-                detail = h.get("detail") or spec.note
-            except Exception as e:  # noqa: BLE001 — fail-soft boundary (см. выше)
-                _log.warning("proxy_registry: health %s failed: %s", spec.id, e)
-                runtime = "unknown"
-        else:
-            runtime = "unknown"
-    if runtime not in _RUNTIME_ALLOWED:
-        runtime = "unknown"
-    # Потребитель не настроен на прокси -> прокси-путь не задействован, и "ok" от health-пробы
-    # означает не «прокси работает», а «потребитель здоров сам по себе». Наблюдалось вживую:
-    # health._github_direct_check() рапортует ok со смыслом «git корректно идёт НАПРЯМУЮ»; в
-    # панели «настроен=нет / физически=ok» читалось бы как работающий прокси. Честное n/a.
-    # Обратное НЕ маскируем: down/warn — доказанная утечка или поломка, её показываем всегда.
-    if configured is False and runtime in ("ok", "unknown"):
-        runtime = "n/a"
-    # Упавший status_fn -> configured=None; для таких строк runtime тоже честно unknown —
-    # НЕЗАВИСИМО от того, что вернул health_fn (cycle-review PR #299, claim C: раньше guard
-    # ловил только runtime=='n/a', пропуская случай «status_fn упал, health_fn всё равно
-    # отработал и вернул ok/down» — панель показала бы «не проверяли, настроен ли» +
-    # утверждение о физической работе, которого мы не проверяли).
-    if spec.status_fn is not None and configured is None:
-        runtime = "unknown"
-
-    return {
-        "id": spec.id,
-        "title": spec.title,
-        "kind": spec.kind,
-        "configured": configured,
-        "state": state,
-        "runtime": runtime,
-        "running": running,
-        "evidence": spec.evidence,
-        "proxy": proxy,
-        "detail": detail,
-        "manageable": spec.manageable,
-        "note": spec.note,
+            settings = spec.status_fn()
+            configured, proxy, state = _configured_from(settings)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("proxy_registry: status %s: %s", spec.id, type(exc).__name__)
+    row = {
+        "id": spec.id, "title": spec.title, "kind": spec.kind,
+        "configured": configured, "state": state, "expected": proxy_routes.EXPECTED[spec.id],
+        "setting_source": spec.note, "proxy": proxy_routes.safe_detail(proxy) if spec.id == "system"
+        else proxy_routes.safe_proxy(proxy),
+        "runtime": "n/a", "running": None, "evidence": spec.evidence,
+        "outbound": "unknown", "delivery": "unknown", "delivery_source": "",
+        "known_limitation": False,
+        "partial": observed.partial or bool(observed.error),
+        "processes": observed.rows(spec.id), "detail": spec.note,
+        "manageable": spec.manageable, "note": spec.note, "direct_exceptions": [],
     }
+    if spec.id == "system" and isinstance(settings, dict):
+        row["xray_socks_enabled"] = settings.get("xray_socks_enabled")
+    if spec.id not in ("system", "gui") and observed.ps_ok:
+        row["running"] = bool(row["processes"])
+    try:
+        _diagnose_config(spec, row, probe, checks)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("proxy_registry: config %s: %s", spec.id, type(exc).__name__)
+    if spec.evidence == "physical":
+        try:
+            if spec.id in checks:
+                check = checks[spec.id]
+            elif spec.health_fn:
+                check = _health_call(spec.health_fn)
+            else:
+                check = proxy_routes.probe((spec.id,), spec.title, observed=observed)
+            row["runtime"] = check["status"]
+            row["detail"] = proxy_routes.safe_detail(check.get("detail"))
+            row["known_limitation"] = bool(check.get("known_limitation"))
+            if check.get("direct_host") and re.fullmatch(r"[a-z0-9._:-]+", check["direct_host"]):
+                row["direct_exceptions"] = [check["direct_host"]]
+        except Exception as exc:  # noqa: BLE001
+            row.update(runtime="unknown", detail=f"Ошибка чтения · {type(exc).__name__}")
+    elif spec.evidence == "active-probe" and probe and configured is True:
+        try:
+            check = _health_call(spec.health_fn)
+            row.update(runtime="unknown", delivery=check["status"],
+                       delivery_source="git ls-remote · github.com",
+                       detail=proxy_routes.safe_detail(check.get("detail")))
+        except Exception as exc:  # noqa: BLE001
+            row.update(runtime="unknown", detail=f"Активная проба не удалась · {type(exc).__name__}")
+    elif spec.evidence == "config-only" and spec.health_fn and probe:
+        try:
+            row["detail"] = proxy_routes.safe_detail(_health_call(spec.health_fn).get("detail"))
+        except Exception as exc:  # noqa: BLE001
+            row["detail"] = f"Ошибка чтения · {type(exc).__name__}"
+    if spec.status_fn and configured is None and row["runtime"] == "n/a":
+        row["runtime"] = "unknown"
+    if row["runtime"] not in _RUNTIME_ALLOWED:
+        row["runtime"] = "unknown"
+    if spec.evidence != "physical":
+        # Ревью #471: апгрейд evidence честен только при ПОЛНОМ совпадении ESTABLISHED-путей
+        # с expected. Легитимный direct (whitelist-контракт: VSCode telemetry/marketplace,
+        # github-direct #199) не превращается пассивным снимком в вечный warn/mismatch —
+        # решение #302 (config-only без runtime-вердикта) остаётся в силе.
+        sockets = observed.sockets(spec.id)
+        paths = {conn["path"] for conn in sockets if conn["state"] == "ESTABLISHED"
+                 and conn["path"] not in ("private", "loopback")}
+        if paths and paths == {row["expected"]}:
+            row["evidence"] = "physical"
+            row["runtime"] = "ok"
+        elif sockets:
+            row["runtime"] = "unknown"
+    endpoints = {endpoint for process in row["processes"] for endpoint in process["settings"].values()}
+    if endpoints and spec.status_fn is None:
+        row["setting_source"] = "PID · env / argv"
+        row["proxy"] = ", ".join(sorted(endpoints))
+        target = XRAY_SOCKS_ADDR if row["expected"] == "xray" else PRIVOXY_ADDR
+        if row["expected"] in ("xray", "privoxy"):
+            row["configured"] = all(endpoint.endswith(f"://{target[0]}:{target[1]}") for endpoint in endpoints)
+    if spec.id == "claude" and "transport" in checks:
+        row.update(delivery=checks["transport"]["status"], delivery_source="Claude CLI · api.anthropic.com")
+    if spec.id == "desktop" and row["processes"]:
+        try:
+            row.update(delivery=_workspace_result(observed), delivery_source="ChatGPT.app · account/read")
+        except (OSError, ValueError, RuntimeError):
+            row["delivery"] = "unknown"
+    exits = {conn["outbound"] for conn in observed.sockets(spec.id) if conn["outbound"] != "unknown"}
+    if exits:
+        remaining = any(conn["path"] == "xray" and conn["outbound"] == "unknown"
+                        for conn in observed.sockets(spec.id))
+        if not remaining:
+            row["outbound"] = next(iter(exits)) if len(exits) == 1 else "mixed"
+    # known_limitation (задокументированный app-internal микс Claude.app) — виден в runtime,
+    # но не mismatch: лечения до PF follow-up нет (#404), вечный «настроен, но не идёт»
+    # на рабочей машине = анти-паттерн #403.
+    row["mismatch"] = ((row["runtime"] in ("down", "warn") and not row["known_limitation"])
+                       or (spec.evidence == "physical" and row["runtime"] == "mixed")
+                       or row["delivery"] == "down")
+    return row
+
+
+def _workspace_result(observed):
+    """Последний ответ account/read из текущего приложения, без текста и идентификаторов."""
+    now = datetime.now(timezone.utc)
+    directory = Path.home() / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
+    pids = observed.pids("desktop-helpers", "desktop")
+    events = []
+    for path in directory.glob("codex-desktop-*-t0-*.log"):
+        match = re.search(r"-(\d+)-t0-", path.name)
+        if not match or match.group(1) not in pids or path.is_symlink() or not path.is_file():
+            continue
+        for line in hot_routes._read_tail(path, 256, 65536):
+            if "workspace routing discovery timed out" in line or "Workspace routing is unavailable" in line:
+                status = "down"
+            elif "response_routed" in line and "method=account/read" in line:
+                status = "down" if "errorCode=" in line or "hasError=true" in line else "ok"
+            else:
+                continue
+            try:
+                stamp = datetime.fromisoformat(line.partition(" ")[0].replace("Z", "+00:00"))
+                if 0 <= (now - stamp).total_seconds() <= 120:
+                    events.append((stamp, status))
+            except (TypeError, ValueError, OverflowError):
+                continue
+    return max(events)[1] if events else "unknown"
+
+
+def audit_rows(observed, *, probe=False, checks=None):
+    """Один контракт для doctor, /health, watchdog и панели."""
+    rows = [_row(spec, probe, checks or {}, observed) for spec in CONSUMERS]
+    if probe and observed.pids("desktop", "chromium", "codex", "codex-ide", "codex-server"):
+        test = sys_probe.socks_probe("chatgpt.com", health._CODENV_SOCKS_URL, connect_timeout=3, max_time=5)
+        for row in rows:
+            if row["id"] in ("desktop", "chromium", "codex", "codex-ide", "codex-server"):
+                row["channel_probe"] = {"host": "chatgpt.com", "kind": test.get("kind", "unknown")}
+    return rows
+
+
+def route_summary(row):
+    states = {}
+    settings = set()
+    for process in row["processes"]:
+        settings.update(process["settings"].values())
+        if "node_env_proxy" in process:
+            settings.add(f"PID {process['pid']} NODE_USE_ENV_PROXY=" +
+                         ("1" if process["node_env_proxy"] else "?"))
+        for socket in process["sockets"]:
+            role = process["component"]
+            if process.get("origin") == "ao":
+                role = "AO · " + role
+            key = (role, socket["path"], socket["state"], socket["peer"],
+                   socket["port"], socket["destination"])
+            states.setdefault(key, set()).add(process["pid"])
+    paths = []
+    for (role, path, state, host, port, destination), pids in states.items():
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        if destination:
+            target += " → " + destination
+        paths.append(f"{role} PID {','.join(sorted(pids))} {path} {target} {state}")
+    configured = ", ".join(sorted(settings)) or row.get("effective_proxy") or row["proxy"] or row["setting_source"]
+    if row["direct_exceptions"]:
+        configured += " · direct " + ", ".join(row["direct_exceptions"])
+    actual = ", ".join(paths) if paths else "—"
+    channel = row.get("channel_probe")
+    test = f" · curl → {channel['host']} {channel['kind']}" if channel else ""
+    if "codex_proxy" in row:
+        test += f" · AO codexProxyUrl={row['codex_proxy']}"
+    return (f"{row['title']} [{row['runtime'].upper()}] {row['expected']} ({configured}) → {actual}"
+            f" · {row['outbound']} · {row['delivery']} {row['delivery_source']}{test}").rstrip()
 
 
 def _stack():
@@ -374,36 +433,34 @@ def _short(text, limit=200):
 def _warnings(rows, stack, effective):
     """Расхождения, ради которых панель и существует — человеческим языком, по-русски."""
     out = []
-    for r in rows:
-        # Главное расхождение, ради которого панель и существует: намерение есть,
-        # доказательства нет. Именно эта строка отвечает на «работает ли вообще».
-        if r["configured"] is True and r["runtime"] == "down":
-            out.append(f"{r['title']}: настроен, но трафик не идёт — {_short(r['detail'])}")
+    for row in rows:
+        if row["mismatch"]:
+            reason = row["delivery_source"] + " · down" if row["delivery"] == "down" else row["detail"]
+            out.append(f"{row['title']}: {_short(reason)}")
     if not stack.get("privoxy"):
-        out.append("privoxy не слушает 8118 — HTTP-потребители (Claude Code) пойдут напрямую")
+        out.append("Privoxy не принимает подключения на локальном порту")
     if not stack.get("xray"):
-        out.append("xray не слушает 10808 — SOCKS-потребители (git, codex) пойдут напрямую")
+        out.append("Xray не принимает подключения на локальном порту")
     if effective and effective.get("verdict") == "proxy-broken":
         out.append(f"физический замер: {_short(effective.get('detail', 'прокси не работает'))}")
     return out
 
 
+@proxy_routes.audit_session()
 def overview(*, probe=False):
-    """Полная картина прокси. Не бросает.
-
-    probe=False — только чтение конфигов (лёгкое, для открытия страницы);
-    probe=True  — плюс runtime-пробы и парный замер (секунды, по явному запросу).
-
-    {consumers: [...], stack: {privoxy, xray}, effective: {...}|None, warnings: [...]}
-    """
-    rows = [_row(spec, probe) for spec in CONSUMERS]
+    """Пассивные наблюдения всегда. Активные пробы доставки — только по запросу."""
+    rows = audit_rows(proxy_routes.snapshot(), probe=probe)
     stack = _stack()
     effective = None
     if probe:
         try:
             effective = _effective()
-        except Exception as e:  # noqa: BLE001 — probe-канон: замер не роняет панель
-            _log.warning("proxy_registry: effective probe failed: %s", e)
+            if effective.get("detail"):
+                effective["detail"] = proxy_routes.safe_detail(effective["detail"])
+            if effective.get("proxy_url"):
+                effective["proxy_url"] = proxy_routes.safe_proxy(effective["proxy_url"])
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("proxy_registry: effective probe failed: %s", type(exc).__name__)
             effective = {"status": "unknown", "verdict": "unknown", "works": None}
     return {
         "consumers": rows,

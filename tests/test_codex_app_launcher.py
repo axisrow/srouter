@@ -447,16 +447,16 @@ def test_status_unknown_when_sources_unavailable(monkeypatch, tmp_path):
 # ============================== CLI wiring ==============================
 
 def test_cli_wired_into_wrappers_and_uninstall():
-    """`srouter wrappers codex-app install|uninstall|status` — расширение существующего
-    подкомандного дерева wrappers (без новой топ-левел команды); полный uninstall зовёт
+    """Legacy-команда install больше не создаёт дублирующий App; uninstall зовёт
     uninstall_launcher БЕЗУСЛОВНО (ревью #457: гейт по _load_swap пропускал удаление
     launcher при install'е с незакреплённым тайлом — state-секции нет → осиротевший
     ~/Applications/*.app с exec на удалённый codex-app-proxy)."""
     import srouter_cli
     src = inspect.getsource(srouter_cli)
     assert "codex-app" in src, "subparser codex-app под wrappers"
-    assert "install_launcher(" in src, "CLI вызывает install_launcher"
     assert "uninstall_launcher(" in src, "CLI uninstall вызывает uninstall_launcher"
+    assert "codex_app_launcher.install_launcher(" not in inspect.getsource(srouter_cli.cmd_wrappers_codex_app)
+    assert "Создание ChatGPT (srouter).app отключено" in inspect.getsource(srouter_cli.cmd_wrappers_codex_app)
     uninstall_src = inspect.getsource(srouter_cli._remove_optional_features)
     assert "uninstall_launcher(" in uninstall_src, "полный uninstall откатывает Dock-тайл"
     assert "_load_swap" not in uninstall_src, \
@@ -466,9 +466,9 @@ def test_cli_wired_into_wrappers_and_uninstall():
 def test_app_flag_detector_single_source():
     """Канон detector-must-be-function (ревью #457): ps-argv детектор --proxy-server один —
     в codex_app_launcher; health_codenv переиспользует, своего regex не держит."""
-    import health_codenv
-    hc_src = inspect.getsource(health_codenv)
-    assert "app_argv_has_proxy_flag" in hc_src, "health_codenv зовёт общий детектор"
+    import proxy_routes
+    hc_src = inspect.getsource(proxy_routes)
+    assert "app_argv_has_proxy_flag" in hc_src, "снимок использует общий детектор"
     assert "_CODEX_APP_MAIN_RE" not in hc_src, "дубль regex в health_codenv удалён"
     assert "app_argv_has_proxy_flag" in inspect.getsource(cal.status), "status() зовёт его же"
     # поведение детектора (контракт ps-argv канона) — по обеим сторонам один:

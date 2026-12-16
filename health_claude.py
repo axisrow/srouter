@@ -15,8 +15,9 @@ import tempfile
 from urllib.parse import urlparse
 
 import sys_probe
+import proxy_routes
 import proxy_config_contract as _contract
-from health_constants import _PROXY, PRIVOXY_PORT, XRAY_PORT
+from health_constants import _PROXY
 
 try:
     from isolate_firewall import ANTHROPIC_SUBNETS  # канон подсетей Anthropic (PF strict-фаза)
@@ -40,7 +41,6 @@ __all__ = [
 ]
 
 # Абсолютные пути: launchd/GUI PATH их не содержит (канон проекта).
-LSOF = "/usr/sbin/lsof"
 PS = "/bin/ps"
 
 # Real Claude Code transport probe is doctor-only: failed proxy negotiation may spend several
@@ -123,6 +123,9 @@ def _claude_code_pids():
     НЕ трогает _claude_proxy_probe — там своя проверка timeout для двух разных detail-сообщений
     («timeout ps» vs «CC не запущен»), которые здесь схлопываются в один пустой результат.
     """
+    observed = proxy_routes.sampled()
+    if observed is not None:
+        return sorted(observed.pids("claude"))
     r = sys_probe.run([PS, "-axo", "pid=,comm="], timeout=3)
     if r.get("timeout"):
         return []
@@ -153,42 +156,22 @@ def _claude_proxy_probe():
     не-anthropic override-хосте = доказанная утечка → down (пир нельзя объяснить прямым ходом
     к endpoint другого провайдера). Остальные override-пиры — unknown как раньше.
     """
-    r = sys_probe.run([PS, "-axo", "pid=,comm="], timeout=3)
-    if r.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout ps"}
-    pids = []
-    for line in (r.get("out") or "").splitlines():
-        parts = line.split(None, 1)
-        if len(parts) < 2:
-            continue
-        pid_s, comm = parts[0].strip(), parts[1].strip()
-        if pid_s.isdigit() and _is_claude_code_comm(comm):
-            pids.append(pid_s)
-    if not pids:
+    observed = proxy_routes.snapshot()
+    if observed.error:
+        return {"status": "unknown", "source": "n/a", "detail": observed.error}
+    if not observed.pids("claude"):
         return {"status": "unknown", "source": "n/a", "detail": "Claude Code не запущен"}
-
-    # Один lsof на все PID'ы. Любой local proxy + external = mixed/direct leak.
-    lr = sys_probe.run([LSOF, "-nP", "-p", ",".join(pids)], timeout=3)
-    if lr.get("timeout"):
-        return {"status": "unknown", "source": "n/a", "detail": "timeout lsof"}
-    proxy_pids, socks_pids, external_pids = set(), set(), set()
-    external_peers = {}  # pid -> {peer-IP}: назначение соединения (атрибуция 2026-10-09)
-    for line in (lr.get("out") or "").splitlines():
-        if "TCP" not in line or "ESTABLISHED" not in line:
-            continue
-        fields = line.split()
-        pid = fields[1] if len(fields) > 1 else ""
-        if f"->127.0.0.1:{PRIVOXY_PORT}" in line:
-            proxy_pids.add(pid)
-        elif f"->127.0.0.1:{XRAY_PORT}" in line:
-            socks_pids.add(pid)
-        elif "->127.0.0.1:" not in line:
-            # external ESTABLISHED (не localhost) — похоже на «CC идёт напрямую, мимо прокси»;
-            # финальное решение — после #329-гейта и env-атрибуции ниже.
-            external_pids.add(pid)
-            peer = _peer_ip_of(line)
-            if peer:
-                external_peers.setdefault(pid, set()).add(peer)
+    sockets = observed.sockets("claude")
+    proxy_pids = {conn["pid"] for conn in sockets
+                  if conn["path"] == "privoxy" and conn["state"] == "ESTABLISHED"}
+    socks_pids = {conn["pid"] for conn in sockets
+                  if conn["path"] == "xray" and conn["state"] == "ESTABLISHED"}
+    external_peers = {}
+    for conn in sockets:
+        if conn["path"] == "direct":
+            external_peers.setdefault(conn["pid"], set()).add(conn["peer"])
+    external_pids = set(external_peers)
+    external_states = ", ".join(sorted({conn["state"] for conn in sockets if conn["path"] == "direct"}))
 
     # #329: endpoint-override в NO_PROXY — CC ходит к endpoint напрямую BY DESIGN
     # (канон zai-direct-no-proxy). lsof отдаёт numeric IP без hostname: прямое соединение к
@@ -216,7 +199,7 @@ def _claude_proxy_probe():
                     for p in sorted(anth_pids))
                 return {"status": "down", "source": "runtime",
                         "detail": (f"runtime: Claude Code идёт НАПРЯМУЮ к Anthropic "
-                                   f"(peer в ANTHROPIC_SUBNETS) — нарушение fail-closed. "
+                                   f"(peer в ANTHROPIC_SUBNETS, {external_states}) — нарушение fail-closed. "
                                    f"{peers_note}; endpoint-override "
                                    f"{ov['base_url']} в NO_PROXY не объясняет этот пир "
                                    f"(провайдер не anthropic-хост): процесс не применил "
@@ -262,9 +245,10 @@ def _claude_proxy_probe():
                                       if external_pids - divergent_pids else "")),
                         # #362 п.1: флаг гейта на результате — check_all применяет
                         # override-гейт в статусном/нотификационном пути структурно.
-                        "overridden": True}
-            detail += f". Наблюдение: external ESTABLISHED PID {','.join(sorted(external_pids))}"
-        return {"status": "unknown", "source": "runtime", "detail": detail, "overridden": True}
+                        "overridden": True, "direct_host": ov["host"]}
+            detail += f". Наблюдение: external {external_states} PID {','.join(sorted(external_pids))}"
+        return {"status": "unknown", "source": "runtime", "detail": detail,
+                "overridden": True, "direct_host": ov["host"]}
 
     # #329 «Дополнительно»: атрибуция external по читаемости env. `ps eww` читает env только
     # same-UID (см. _read_runtime_endpoint_config): нечитаемый PID (sandbox/чужой UID) — процесс,
@@ -283,7 +267,7 @@ def _claude_proxy_probe():
     if local_pids and leak_pids:
         return {"status": "down", "source": "runtime",
                 "detail": (f"runtime: Claude Code MIXED — local proxy (PID {','.join(sorted(local_pids))}) "
-                           f"+ direct-leak (PID {','.join(sorted(leak_pids))}). "
+                           f"+ direct-leak {external_states} (PID {','.join(sorted(leak_pids))}). "
                            f"Один из PID идёт напрямую — нарушение fail-closed. "
                            f"Проверь HTTPS_PROXY в ~/.claude/settings.json env."
                            f"{unverified_note}")}
@@ -298,7 +282,7 @@ def _claude_proxy_probe():
                            f"{unverified_note}")}
     if leak_pids:
         return {"status": "down", "source": "runtime",
-                "detail": (f"runtime: Claude Code идёт НАПРЯМУЮ (мимо прокси) — нарушение fail-closed. "
+                "detail": (f"runtime: Claude Code идёт НАПРЯМУЮ ({external_states}, мимо прокси) — нарушение fail-closed. "
                            f"PID {','.join(sorted(leak_pids))}. "
                            f"Проверь HTTPS_PROXY в ~/.claude/settings.json env "
                            f"(ожидается http://127.0.0.1:8118)"
@@ -308,7 +292,7 @@ def _claude_proxy_probe():
         local_note = (f"; local proxy подтверждён PID {','.join(sorted(local_pids))}"
                       if local_pids else "")
         return {"status": "unknown", "source": "runtime",
-                "detail": (f"runtime: external ESTABLISHED (PID {','.join(sorted(external_pids))}), "
+                "detail": (f"runtime: external {external_states} (PID {','.join(sorted(external_pids))}), "
                            f"но env не читается (sandbox/чужой UID) — атрибуция невозможна, "
                            f"HTTPS_PROXY к этим процессам неприменим/непроверяем{local_note}")}
     return {"status": "unknown", "source": "runtime",
