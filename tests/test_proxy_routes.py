@@ -317,7 +317,7 @@ def test_workspace_error_fields_reach_the_chatgpt_verdict(monkeypatch, tmp_path,
     """Симптом #480: успешный errorCode=null не даёт ложный degraded, сбой — обязан.
 
     Строка — живой захват журнала ChatGPT.app (2026-12-16), идентификаторы заменены: поля идут
-    по алфавиту, errorCode стоит раньше method, между ними — идентификаторы запроса.
+    по алфавиту, errorCode стоит раньше method, идентификаторы запроса — до и после этого промежутка.
     """
     probe = health._codex_app_proxy_check
     _all_up_monkey(monkeypatch)
