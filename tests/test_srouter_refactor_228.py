@@ -59,6 +59,7 @@ COMMAND_FUNCS = [
     "cmd_routing",
     "cmd_node",
     "cmd_github_direct",
+    "cmd_ao_codex_proxy",
     "cmd_go_proxy",
 ]
 
@@ -126,6 +127,7 @@ class TestParserSurface:
             "github-direct",  # 2026-10-11: путь github (on/off/status; три списка)
             "speedtest",  # 2026-10-12: ручной замер скорости (журнал сеть+VPN, --list)
             "ssh",  # 2026-11-02 #438: SSH через туннель (route on|off|status, setup, status)
+            "ao-codex-proxy",
             "wrappers",  # 2026-11-03 #410: точечный repair gui-wrapper'ов (repair) — исполняемый совет doctor
         }
 

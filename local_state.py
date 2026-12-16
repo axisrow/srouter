@@ -74,6 +74,95 @@ def normalize_http_targets(raw, fallback):
     return [x for x in (fallback if isinstance(fallback, list) else []) if _valid(x)]
 
 
+# === Единые настройки прокси клиентов (#465) ===
+# Один источник настроек ChatGPT.app, Codex CLI, Claude.app и Claude Code: секция
+# "clients" в srouter.local.json. Дефолты — канонические значения dashboard_common
+# (SOCKS_PROXY_URL / HTTP_PROXY_URL); parity-гвард — tests/test_local_state_clients.py
+# (local_state stdlib-only: импорт dashboard_common запрещён — он raise SystemExit без
+# srouter_config.py). chatgpt_app хранит socks-вход Xray; Chromium/HTTP-формы для
+# отдельных потребителей внутри приложения выводит codex_wrappers (_chromium_proxy_url/
+# _http_proxy_form). claude_* — только http(s): Claude ломается на SOCKS5 (#127),
+# Claude Code SOCKS5 не умеет (#130).
+_CLIENT_PROXY_DEFAULTS = {
+    "codex_cli": "socks5h://127.0.0.1:10808",
+    "chatgpt_app": "socks5h://127.0.0.1:10808",
+    "claude_app": "http://127.0.0.1:8118",
+    "claude_code": "http://127.0.0.1:8118",
+}
+# Claude-клиенты: socks-схема невалидна (#127/#130), остальные — http/https/socks5/socks5h.
+_CLIENT_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+_CLIENT_LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+def _client_proxy_error(value, allow_socks):
+    """None если value — валидный URL локального прокси-входа, иначе человекочитаемая причина.
+
+    Граница доверия: значение рендерится в shell-обёртки/флаги/JSON verbatim, поэтому
+    принимается ТОЛЬКО канонический endpoint: схема из белого списка, loopback-хост,
+    явный порт 1-65535, БЕЗ userinfo/пути/query/fragment и БЕЗ пробельных/управляющих
+    символов (urlsplit тихо вырезает \\t\\n\\r — явная проверка не даёт такой ввод пройти).
+    Причина ошибки НЕ воспроизводит исходную строку (control-символы и длина ввода
+    неизвестны — канон privacy-no-content-on-disk). Чистая функция (detector-must-be-function)."""
+    if not isinstance(value, str) or not value:
+        return "значение отсутствует или не строка"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return "пробельные/управляющие символы запрещены"
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "URL не разбирается (незакрытая скобка IPv6 или другой мусор)"
+    if parts.scheme not in _CLIENT_PROXY_SCHEMES:
+        return (f"схема {parts.scheme!r} не поддерживается "
+                f"(разрешены {', '.join(_CLIENT_PROXY_SCHEMES)})")
+    if not allow_socks and parts.scheme.startswith("socks"):
+        return ("SOCKS-плечо для Claude запрещено (#127: Claude-приложения ломаются на SOCKS5, "
+                "#130: Claude Code SOCKS5 не умеет) — укажи http(s)://loopback:порт")
+    if parts.username is not None or parts.password is not None:
+        return "userinfo (user:pass@) запрещён — вход локальный, без креденшелов"
+    if parts.path or parts.query or parts.fragment:
+        return "URL обязан быть чистым endpoint'ом — без пути, query и fragment"
+    host = parts.hostname
+    if host is None or host.lower() not in _CLIENT_LOOPBACK_HOSTS:
+        return f"прокси обязан быть локальным входом на loopback ({', '.join(_CLIENT_LOOPBACK_HOSTS)})"
+    try:
+        port = parts.port
+    except ValueError:
+        return "порт не число или вне диапазона 1-65535"
+    if port is None or not 1 <= port <= 65535:
+        return "нужен явный порт 1-65535"
+    return None
+
+
+def client_proxy_settings(state):
+    """Эффективные настройки прокси четырёх клиентов (#465) из state["clients"].
+
+    Возвращает {client: {"url", "source", "err"}}: source="config" — значение из
+    local.json принято (url — каноническая форма схема://netloc, пересобранная из
+    разобранных частей: в обёртки попадает только валидированный endpoint, не сырой
+    ввод); source="default" — секция/ключ не заданы ИЛИ значение битое (тогда err
+    объясняет причину, БЕЗ воспроизведения исходной строки — fallback никогда не молчит).
+    Значение, равное дефолту, читается как source=default: merge из _DEFAULT_STATE
+    заполняет секцию дефолтами и не должен маскироваться под пользовательскую настройку.
+    state=None — как пустой (все дефолты). Не бросает."""
+    raw = state.get("clients") if isinstance(state, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for client, default in _CLIENT_PROXY_DEFAULTS.items():
+        section = raw.get(client)
+        configured = section.get("proxy") if isinstance(section, dict) else None
+        if configured is None:
+            out[client] = {"url": default, "source": "default", "err": ""}
+            continue
+        err = _client_proxy_error(configured, allow_socks=client not in ("claude_app", "claude_code"))
+        if err is None and configured != default:
+            parts = urlsplit(configured)
+            out[client] = {"url": f"{parts.scheme}://{parts.netloc}", "source": "config", "err": ""}
+            continue
+        out[client] = {"url": default, "source": "default", "err": "" if err is None else
+                       f"clients.{client}.proxy невалиден: {err} — использован дефолт {default}"}
+    return out
+
+
 # Safe-default state: секции v1 (#2). probes — эталонные defaults (G3);
 # реальную запись делает #5 setup/check на реальной машине.
 _DEFAULT_STATE = {
@@ -160,6 +249,10 @@ _DEFAULT_STATE = {
     # BUILTIN z.ai добавляется в direct_first независимо от этого списка (канон zai-direct-no-proxy).
     # Пустой список по умолчанию — opt-in (реальный IP виден домену, privacy-решение пользователя).
     "direct_domains": [],
+    # Единые настройки прокси клиентов (#465): ChatGPT.app, Codex CLI, Claude.app, Claude Code.
+    # Схема секции — {"<client>": {"proxy": "<url>"}}; значения — канонические дефолты
+    # (_CLIENT_PROXY_DEFAULTS выше, parity с dashboard_common). Пользователь правит ТОЛЬКО proxy.
+    "clients": {name: {"proxy": url} for name, url in _CLIENT_PROXY_DEFAULTS.items()},
 }
 
 

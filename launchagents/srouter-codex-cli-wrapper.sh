@@ -165,7 +165,7 @@ fi
 exec /usr/bin/env \
   -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
   -u http_proxy -u https_proxy -u all_proxy \
-  -u NO_PROXY -u no_proxy \
+  -u NO_PROXY -u no_proxy -u NODE_USE_ENV_PROXY \
   HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" ALL_PROXY="$PROXY" \
   http_proxy="$PROXY" https_proxy="$PROXY" all_proxy="$PROXY" \
   NO_PROXY="$LOOPBACK" no_proxy="$LOOPBACK" \

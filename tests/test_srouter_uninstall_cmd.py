@@ -60,7 +60,8 @@ def _stub_cmd_uninstall_internals(monkeypatch, *, env_ok, leftover=None, tty=Tru
                                      "actions": actions or []})
     monkeypatch.setattr(srouter_cli, "_remove_active_split_route", lambda *a, **k: 0)
     monkeypatch.setattr(srouter_cli, "claude_proxy",
-                        SimpleNamespace(disable=lambda: {"ok": True}))
+                        # *a/**k: cmd_uninstall передаёт state_path=#465 (плечо из выбранного state).
+                        SimpleNamespace(disable=lambda *a, **k: {"ok": True}))
     # issue #130: git → SOCKS5 через gitconfig — disable симметричен enable в install.
     monkeypatch.setattr(srouter_cli, "git_proxy",
                         SimpleNamespace(disable=lambda: {"ok": True}))

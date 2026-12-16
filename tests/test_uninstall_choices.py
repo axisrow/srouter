@@ -43,7 +43,9 @@ def test_every_cleanup_failure_blocks_purge_and_success(monkeypatch, capsys, fai
     if failed == "route":
         monkeypatch.setattr(srouter_cli, "_remove_active_split_route", lambda *a: 2)
     elif failed in ("claude", "vscode"):
-        monkeypatch.setattr(getattr(srouter_cli, failed + "_proxy"), "disable", lambda: {"ok": False, "err": "failed"})
+        # *a/**k: claude disable получает state_path=#465 (плечо из выбранного state).
+        monkeypatch.setattr(getattr(srouter_cli, failed + "_proxy"), "disable",
+                            lambda *a, **k: {"ok": False, "err": "failed"})
     elif failed == "optional":
         monkeypatch.setattr(srouter_cli, "_remove_optional_features", lambda *a: {"ok": False, "errors": ["PF failed"]})
     else:

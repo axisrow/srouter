@@ -295,7 +295,10 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
     # Issue #307 round 2 (Codex cycle-review finding 1): -y НЕ разрешает перезапись ЧУЖИХ
     # значений; force — только явный --force-proxy-overwrite (прецедент force_endpoint_overwrite).
     _proxy_force = bool(proxy_force)
-    cp = tracked("claude", lambda: claude_proxy.enable(force=_proxy_force))
+    # #465: плечо Claude Code — clients.claude_code из ТОГО ЖЕ state-файла, что выбрал
+    # --state/SROUTER_STATE_PATH (согласованный выбор файлов настроек всех клиентов).
+    cp = tracked("claude", lambda: claude_proxy.enable(
+        force=_proxy_force, state_path=getattr(env, "state_path", None)))
     cp_note = ("Claude Code: HTTPS_PROXY прописан в ~/.claude/settings.json."
                if cp.get("ok") else
                f"Claude Code: не удалось прописать HTTPS_PROXY ({cp.get('err', 'unknown')}).")
@@ -511,16 +514,12 @@ def cmd_wrappers_chatgpt_env(args) -> int:
 
 
 def cmd_wrappers_codex_app(args) -> int:
-    """Dock-launcher ChatGPT.app (контракт владельца 2026-11-05: ChatGPT.app = группа
-    Claude.app — только 10808, никогда direct). install: launcher .app-bundle в
-    ~/Applications (→ ~/bin/codex-app-proxy) + подмена Dock-тайла (defaults
-    persistent-others + killall Dock, исходный тайл — в state). uninstall: обратимо
-    возвращает тайл. status: read-only (тайл/argv-флаг живого процесса/scutil-снапшот).
-    См. codex_app_launcher.py и health_codenv._codex_app_chromium_proxy_check."""
+    """Управление legacy Dock-launcher и проверка прокси ChatGPT/Codex.app."""
     env = _env_from_args(args)
     action = getattr(args, "codex_app_action", None)
     if action == "install":
-        print(codex_app_launcher.install_launcher(env))
+        print("Создание ChatGPT (srouter).app отключено. Запусти оригинальное приложение "
+              "через ~/bin/codex-app-proxy после штатного выхода.")
         return 0
     if action == "uninstall":
         note, ok = codex_app_launcher.uninstall_launcher(env)
@@ -627,7 +626,9 @@ def cmd_uninstall(args, *, runner=None) -> int:
         paths = {str(Path(path).absolute()) for path in files[group]}
         return bool(paths) and (paths <= handled or bool(paths & blocked))
 
-    cp = {"ok": True} if skip("claude") else claude_proxy.disable()
+    # #465: value-match против плеча из ВЫБРАННОГО state (тот же файл, что читали wrappers
+    # при install) — иначе disable сравнил бы с дефолтом из другого файла и не снял наш ключ.
+    cp = {"ok": True} if skip("claude") else claude_proxy.disable(state_path=state_path)
     gp = {"ok": True} if skip("git") else git_proxy.disable()
     vp = (vscode_proxy.disable(skip_paths=handled | blocked)
           if (handled | blocked) and not skip("vscode") else
@@ -1191,6 +1192,12 @@ def cmd_git_proxy(args) -> int:
                       f"(полное отключение: srouter git-proxy disable --full)")
         return 0 if ok else 1
     return 2
+
+
+def cmd_ao_codex_proxy(args) -> int:
+    report = ao_proxy.codex_proxy(args.action)
+    print(json.dumps(report, ensure_ascii=False))
+    return 0 if report["ok"] else 1
 
 
 def cmd_go_proxy(args) -> int:
@@ -2014,7 +2021,7 @@ def build_parser() -> argparse.ArgumentParser:
     # wrappers repair (#410): точечная переустановка gui-wrapper'ов (codex-* + claude-app) тем же
     # продакшн-кодом, что install, без полного стека — исполняемый совет doctor'а gui-wrappers
     # на конфликтной машине (инцидент 2026-10-08: install заблокирован, wrapper отсутствовал).
-    p_wr = sub.add_parser("wrappers", help="Repair gui-wrapper'ов (codex-*, claude-app) + Dock-launcher ChatGPT.app.")
+    p_wr = sub.add_parser("wrappers", help="Repair gui-wrapper'ов (codex-*, claude-app).")
     p_wr_sub = p_wr.add_subparsers(dest="wrappers_action", required=True)
     p_wr_repair = p_wr_sub.add_parser(
         "repair", help="Переустановить wrapper'ы (marker-gate: чужое не трогаем).")
@@ -2026,12 +2033,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_chatgpt.set_defaults(func=cmd_wrappers_chatgpt_env)
     # codex-app (контракт владельца 2026-11-05): Dock-launcher ChatGPT.app — install ставит
     # launcher + подменяет Dock-тайл, uninstall обратимо возвращает, status read-only.
-    # Рецепт doctor'а при пустом снапшоте + запуске без --proxy-server.
+    # С #465 это только история команды. Создание launcher отключено, откат сохранён.
     p_ca = p_wr_sub.add_parser(
-        "codex-app", help="Dock-launcher ChatGPT.app: install/uninstall/status.")
+        "codex-app", help="Проверка прокси и удаление legacy Dock-launcher ChatGPT.app.")
     p_ca_sub = p_ca.add_subparsers(dest="codex_app_action", required=True)
     for ca_name, ca_help in (
-        ("install", "Launcher .app в ~/Applications + подмена Dock-тайла (исходный — в state)."),
+        ("install", "Устарело: запускать оригинальное приложение через codex-app-proxy."),
         ("uninstall", "Вернуть исходный Dock-тайл и удалить launcher."),
         ("status", "Read-only: тайл/argv-флаг живого процесса/scutil-снапшот."),
     ):
@@ -2092,6 +2099,10 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--force", action="store_true",
                             help="Снять и ЧУЖИЕ значения бесхозных ключей (снятое печатается).")
         sp.set_defaults(func=cmd_git_proxy)
+
+    ao_codex = sub.add_parser("ao-codex-proxy", help="Прокси новых процессов Codex в AO, отдельно от SCM.")
+    ao_codex.add_argument("action", choices=("status", "sync", "clear"))
+    ao_codex.set_defaults(func=cmd_ao_codex_proxy)
 
     # go-proxy (2026-09-30): тумблер Go-модулей в обход GFW. proxy.golang.org — чёрная дыра
     # напрямую; транспортного конфига у Go нет → режимы mirror (GOPROXY=goproxy.cn) и

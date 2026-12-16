@@ -81,7 +81,10 @@ def _system_status():
     pac = st.get("pac") or {}
     if pac.get("enabled") and pac.get("url"):
         parts.append("PAC")
-    return {"enabled": bool(any_on), "proxy": ", ".join(parts)}
+    socks = st.get("socks") or {}
+    xray_socks = (socks.get("enabled") is True
+                  and (socks.get("server"), socks.get("port")) == XRAY_SOCKS_ADDR)
+    return {"enabled": bool(any_on), "proxy": ", ".join(parts), "xray_socks_enabled": xray_socks}
 
 
 CONSUMERS = (
@@ -241,9 +244,11 @@ def _diagnose_config(spec, row, probe, checks):
 
 def _row(spec, probe, checks, observed):
     configured, proxy, state = None, "", None
+    settings = None
     if spec.status_fn:
         try:
-            configured, proxy, state = _configured_from(spec.status_fn())
+            settings = spec.status_fn()
+            configured, proxy, state = _configured_from(settings)
         except Exception as exc:  # noqa: BLE001
             _log.warning("proxy_registry: status %s: %s", spec.id, type(exc).__name__)
     row = {
@@ -258,6 +263,8 @@ def _row(spec, probe, checks, observed):
         "processes": observed.rows(spec.id), "detail": spec.note,
         "manageable": spec.manageable, "note": spec.note, "direct_exceptions": [],
     }
+    if spec.id == "system" and isinstance(settings, dict):
+        row["xray_socks_enabled"] = settings.get("xray_socks_enabled")
     if spec.id not in ("system", "gui") and observed.ps_ok:
         row["running"] = bool(row["processes"])
     try:

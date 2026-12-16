@@ -70,6 +70,12 @@
   "traffic_guard": { "mode": "off", "domains": { "example.com": "allow" } },
   "proxy_policy": { "mode": "audit", "rules": [] },
   "direct_domains": ["api.example.com"],
+  "clients": {
+    "chatgpt_app": { "proxy": "socks5h://127.0.0.1:10808" },
+    "codex_cli": { "proxy": "socks5h://127.0.0.1:10808" },
+    "claude_app": { "proxy": "http://127.0.0.1:8118" },
+    "claude_code": { "proxy": "http://127.0.0.1:8118" }
+  },
   "detected_environment": {
     "last_checked_at": null,
     "brew": null,

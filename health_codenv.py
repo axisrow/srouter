@@ -801,12 +801,8 @@ def _claude_app_proxy_check():
     result = proxy_routes.probe(("claude-app",), "Claude.app")
     if result["status"] in ("down", "mixed"):
         result["detail"] += ". Проверь запуск через ~/bin/claude-app"
-    if result["status"] == "mixed":
-        # Mixed = задокументированная app-internal утечка (remote-tools WS игнорирует и env,
-        # и --proxy-server): лечения до PF follow-up нет → warn + known_limitation, чтобы
-        # check_all вёл её info-only (ревью #404; анти-паттерн #403 — вечный driver на
-        # рабочей wrapper-машине глушит 503-канал и пушит watchdog). Полный обход без
-        # прокси-плеча (down) остаётся driver'ом.
+    # Исключение #404 касается только прямого выхода при работающем прокси. Два прокси — сбой (#476).
+    if result["status"] == "mixed" and result["has_direct"]:
         result = {**result, "status": "warn", "known_limitation": True}
     return result
 
@@ -820,6 +816,17 @@ def _codex_app_chromium_proxy_check():
     if not observed.app_proxy_flag:
         system = system_proxy.status()
         if system.get("status") == "ok" and system.get("any_enabled") is False:
+            # При VPN снимок scutil бывает пустым и при включённом SOCKS на Wi-Fi.
+            service = system_proxy_control.status()
+            socks = service.get("socks") or {}
+            if (service.get("status") == "ok" and service.get("service") == "Wi-Fi"
+                    and (service.get("interface") or "").startswith("en")
+                    and socks.get("enabled") is False
+                    and socks.get("server") == system_proxy_control.TARGET_SERVER
+                    and socks.get("port") == XRAY_PORT):
+                result["source"] = "wifi-socks-off"
+                result["detail"] += ". SOCKS для Wi-Fi выключен. Включи его через srouter system-proxy repair"
+                return result
             result["detail"] += (". Эффективный системный прокси пуст. Проверь запуск "
                                  "через ~/bin/codex-app-proxy после штатного перезапуска приложения")
             return result
