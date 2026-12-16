@@ -1,7 +1,8 @@
 """Регрессии #464. Все процессы и журналы в тестах искусственные."""
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -252,6 +253,14 @@ def test_outbound_requires_recent_unique_access_record(monkeypatch, tmp_path, ex
     assert proxy_routes._xray_destinations()[source] is None
 
 
+def _still_log_clock(monkeypatch):
+    """Часы _workspace_result стоят: каталог дня и штамп не разъезжаются на границе суток UTC."""
+    instant = datetime(2026, 12, 16, 14, 5, 45, tzinfo=timezone.utc)
+    monkeypatch.setattr(proxy_registry, "datetime", SimpleNamespace(
+        now=lambda tz=None: instant, fromisoformat=datetime.fromisoformat))
+    return instant
+
+
 @pytest.mark.parametrize(("fields", "expected"), [
     ("", "ok"),
     ("errorCode=null", "ok"),
@@ -267,7 +276,7 @@ def test_outbound_requires_recent_unique_access_record(monkeypatch, tmp_path, ex
 ])
 def test_workspace_account_read_error_fields(monkeypatch, tmp_path, fields, expected):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    now = datetime.now(timezone.utc)
+    now = _still_log_clock(monkeypatch)
     root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
     root.mkdir(parents=True)
     path = root / "codex-desktop-test-100-t0-i1.log"
@@ -276,6 +285,28 @@ def test_workspace_account_read_error_fields(monkeypatch, tmp_path, fields, expe
         _sample(context, SOCKS)
         observed = proxy_routes.snapshot()
     assert proxy_registry._workspace_result(observed) == expected
+
+
+def test_workspace_same_instant_failure_wins_over_success(monkeypatch, tmp_path):
+    """Cycle-review #480: два ответа с одним таймстампом не должны скрывать сбой (fail-closed);
+    действительно поздний успех по-прежнему побеждает."""
+    with monkeypatch.context() as context:
+        _sample(context, SOCKS)
+        observed = proxy_routes.snapshot()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    now = _still_log_clock(monkeypatch)
+    root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
+    root.mkdir(parents=True)
+    path = root / "codex-desktop-test-100-t0-i1.log"
+    stamp = (now - timedelta(seconds=1)).isoformat()
+    path.write_text(f"{stamp} response_routed errorCode=null method=account/read\n"
+                    f"{stamp} response_routed errorCode=-32603 method=account/read\n")
+    assert proxy_registry._workspace_result(observed) == "down"
+    later = now.isoformat()
+    path.write_text(f"{stamp} response_routed errorCode=null method=account/read\n"
+                    f"{stamp} response_routed errorCode=-32603 method=account/read\n"
+                    f"{later} response_routed errorCode=null method=account/read\n")
+    assert proxy_registry._workspace_result(observed) == "ok"
 
 
 @pytest.mark.parametrize(("code", "expected"), [
@@ -295,7 +326,7 @@ def test_workspace_error_fields_reach_the_chatgpt_verdict(monkeypatch, tmp_path,
     _sample(monkeypatch, SOCKS)
     monkeypatch.setattr(proxy_registry, "_workspace_result", workspace_result)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    now = datetime.now(timezone.utc)
+    now = _still_log_clock(monkeypatch)
     root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
     root.mkdir(parents=True)
     path = root / "codex-desktop-test-100-t0-i1.log"
@@ -314,7 +345,7 @@ def test_workspace_requires_current_process_and_recent_reply(monkeypatch, tmp_pa
         _sample(context, SOCKS)
         observed = proxy_routes.snapshot()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    now = datetime.now(timezone.utc)
+    now = _still_log_clock(monkeypatch)
     root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
     root.mkdir(parents=True)
     path = root / "codex-desktop-test-100-t0-i1.log"

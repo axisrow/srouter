@@ -373,7 +373,8 @@ def _workspace_result(observed):
                     events.append((stamp, status))
             except (TypeError, ValueError, OverflowError):
                 continue
-    return max(events)[1] if events else "unknown"
+    # Одинаковый таймстамп: сбой побеждает (fail-closed) — иначе «ok» лексикографически выше «down».
+    return max(events, key=lambda event: (event[0], event[1] == "down"))[1] if events else "unknown"
 
 
 def audit_rows(observed, *, probe=False, checks=None, policy_path=None):
