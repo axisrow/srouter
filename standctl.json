@@ -43,6 +43,50 @@
         }
       ]
     },
+    "desktop-auto": {
+      "persistent": true,
+      "gui": true,
+      "steps": [
+        {
+          "name": "aqua",
+          "gui": true,
+          "argv": ["/usr/bin/sw_vers", "-productVersion"]
+        },
+        {
+          "name": "boot",
+          "argv": ["/usr/sbin/sysctl", "-n", "kern.boottime"]
+        },
+        {
+          "name": "chatgpt",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -d /Applications/ChatGPT.app || exit 77; exec /usr/bin/codesign --verify --strict /Applications/ChatGPT.app"
+          ]
+        },
+        {
+          "name": "veepn",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -d /Applications/VeePN.app || exit 77; exec /usr/bin/codesign --verify --strict /Applications/VeePN.app"
+          ]
+        },
+        {
+          "name": "xray",
+          "argv": ["/bin/sh", "-c", "exec \"$HOME/.local/bin/xray\" version"]
+        },
+        {
+          "name": "wss",
+          "argv": [
+            "./.standctl/uv", "run", "--no-project", "--python", "3.13.12",
+            "--with", "pytest", "--with", "flask",
+            "/bin/sh", "-ec",
+            "test -x /Applications/ChatGPT.app/Contents/Resources/node && test -x \"$HOME/.local/bin/xray\" || exit 77; /bin/cp srouter_config.example.py srouter_config.py; export PATH=\"$HOME/.local/bin:$PATH\" SROUTER_CHATGPT_LAB=1; exec python -m pytest -o addopts= -q tests/macos/test_chatgpt_wss.py"
+          ]
+        }
+      ]
+    },
     "desktop": {
       "persistent": true,
       "account": "srouterlab",
