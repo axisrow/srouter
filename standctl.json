@@ -140,7 +140,7 @@
           "argv": [
             "/bin/sh",
             "-c",
-            "/sbin/ping6 -c 1 \"$STAND_PEER_IPV6\""
+            "test -n \"$STAND_PEER_IPV6\" || exit 77; exec /sbin/ping6 -c 1 \"$STAND_PEER_IPV6\""
           ],
           "timeout": 20
         },
@@ -150,7 +150,7 @@
           "argv": [
             "/bin/sh",
             "-c",
-            "/sbin/ping6 -c 1 \"$STAND_PEER_IPV6\""
+            "test -n \"$STAND_PEER_IPV6\" || exit 77; exec /sbin/ping6 -c 1 \"$STAND_PEER_IPV6\""
           ],
           "timeout": 20
         },
