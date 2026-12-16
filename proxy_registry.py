@@ -358,8 +358,13 @@ def _workspace_result(observed):
         for line in hot_routes._read_tail(path, 256, 65536):
             if "workspace routing discovery timed out" in line or "Workspace routing is unavailable" in line:
                 status = "down"
-            elif "response_routed" in line and "method=account/read" in line:
-                status = "down" if "errorCode=" in line or "hasError=true" in line else "ok"
+            elif "response_routed" in line and "method=account/read" in line.split():
+                # ChatGPT пишет errorCode=null и при успешном ответе.
+                failed = any(
+                    field == "hasError=true" or (field.startswith("errorCode=") and field != "errorCode=null")
+                    for field in line.split()
+                )
+                status = "down" if failed else "ok"
             else:
                 continue
             try:
@@ -368,7 +373,8 @@ def _workspace_result(observed):
                     events.append((stamp, status))
             except (TypeError, ValueError, OverflowError):
                 continue
-    return max(events)[1] if events else "unknown"
+    # Одинаковый таймстамп: сбой побеждает (fail-closed) — иначе «ok» лексикографически выше «down».
+    return max(events, key=lambda event: (event[0], event[1] == "down"))[1] if events else "unknown"
 
 
 def audit_rows(observed, *, probe=False, checks=None, policy_path=None):
