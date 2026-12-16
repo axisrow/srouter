@@ -91,6 +91,7 @@ import time
 import local_state
 import privileged_ops
 import sys_probe
+import system_proxy
 from install_lib import NETWORKSETUP, ROUTE
 
 try:
@@ -325,6 +326,26 @@ def status(*, runner=sys_probe.run):
                             f"резолвится по Device, SOCKS применяется ко всем network service "
                             f"({result['service']})")
     return result
+
+
+def vpn_socks_note(configured, *, runner=None):
+    """Сохранённые настройки networksetup и действующий снимок scutil могут расходиться (#470)."""
+    iface = configured.get("interface") or ""
+    if configured.get("status") != "ok" or not _is_vpn_iface(iface):
+        return ""
+    enabled = [item["service"] for item in configured.get("services", ())
+               if item["socks"]["enabled"] and _is_target_endpoint(item["socks"])]
+    if not enabled:
+        return ""
+    effective = system_proxy.status(runner=runner)
+    if effective["status"] != "ok":
+        return f"VPN {iface}. Не удалось проверить эффективный SOCKS через scutil."
+    socks = effective["socks"]
+    if socks["enabled"] and _is_target_endpoint(socks):
+        return ""
+    observed = "указывает на другой SOCKS" if socks["enabled"] else "не показывает активного SOCKS"
+    return (f"VPN {iface}. Xray настроен для {', '.join(enabled)}, но scutil --proxy {observed}. "
+            "Проверь соединения Chromium отдельно. Перезаписывать эти службы не нужно.")
 
 
 # ============================== lease-хранилище (issue #316) ==============================

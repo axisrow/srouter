@@ -83,7 +83,7 @@ def _unknown(detail):
     }
 
 
-def status():
+def status(*, runner=None):
     """Состояние системного прокси macOS. Не бросает.
 
     {status: ok|unknown, any_enabled: bool|None, detail: str,
@@ -92,9 +92,11 @@ def status():
     any_enabled — «система вообще куда-то проксирует?» (учитывает и PAC). None при
     unknown: неизвестность не равна выключенности (канон verify-dont-guess).
     """
-    r = sys_probe.run([SCUTIL, "--proxy"], timeout=3)
+    r = (runner or sys_probe.run)([SCUTIL, "--proxy"], 3)
     if r.get("timeout"):
         return _unknown("scutil --proxy: таймаут")
+    if r.get("rc") not in (0, None):
+        return _unknown("scutil --proxy недоступен")
     out = r.get("out") or ""
     if _DICT_MARKER not in out:
         return _unknown("scutil --proxy: неожиданный формат вывода")

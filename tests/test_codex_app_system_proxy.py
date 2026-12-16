@@ -235,6 +235,8 @@ def test_check_all_wires_chromium_system_proxy_as_doctor_driver(monkeypatch):
                         lambda: {"status": "ok", "detail": "mock: 401"})
     monkeypatch.setattr(health, "_xray_config_freshness_check",
                         lambda: {"status": "ok", "detail": "mock: конфиг свежий"})
+    # #470 (PR #475): doctor-only подсказка VPN SOCKS дёргает route/networksetup — та же изоляция.
+    monkeypatch.setattr(health, "_vpn_socks_note", lambda: "")
     result = health.check_all(active_claude=True)
     check = next(c for c in result["checks"] if "Chromium" in c["name"])
     assert check["ok"] is False

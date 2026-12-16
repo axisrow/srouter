@@ -93,6 +93,15 @@ def test_garbage_output_degrades_to_unknown(monkeypatch):
     assert st["status"] == "unknown"
 
 
+def test_nonzero_rc_is_unknown_even_with_dictionary_output(monkeypatch):
+    """#470 (PR #475): scutil упал (rc≠0), но успел напечатать словарь — это НЕ «всё выключено»:
+    иначе словарь без SOCKS при сбое читался бы как «SOCKS выключен» (ложный вердикт)."""
+    monkeypatch.setattr(sys_probe, "run", _fake_run(SCUTIL_ALL_OFF, rc=1))
+    st = system_proxy.status()
+    assert st["status"] == "unknown" and st["any_enabled"] is None
+    assert "недоступен" in st["detail"]
+
+
 def test_uses_absolute_binary_path_and_list_args(monkeypatch):
     """Канон: абсолютный путь (launchd PATH пуст), список аргументов, никогда shell=True."""
     seen = {}
