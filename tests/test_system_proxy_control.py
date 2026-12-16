@@ -1020,3 +1020,56 @@ def test_restore_batch_runner_single_admin_dialog(tmp_path):
     assert res["ok"] is True
     assert _sp_section(state_file)["leases"] == {}
 
+
+
+def test_vpn_effective_socks_transition_keeps_saved_settings():
+    vpn = VpnServiceRunner(default_iface="utun7")
+    vpn.socks["Wi-Fi"].update(enabled=True, server="127.0.0.1", port=10808)
+    saved = system_proxy_control.status(runner=vpn)
+    original = json.dumps(saved, sort_keys=True)
+    enabled = "  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 10808"
+    for snapshot, expected in (
+        ({"out": f"<dictionary> {{\n{enabled}\n}}"}, ""),
+        ({"out": "<dictionary> {\n}"}, "не показывает активного SOCKS"),
+        ({"out": "unavailable"}, "Не удалось"),
+        ({"timeout": True, "out": ""}, "Не удалось"),
+        ({"out": f"<dictionary> {{\n{enabled}\n}}"}, ""),
+    ):
+        def read(cmd, timeout):
+            assert cmd == ["/usr/sbin/scutil", "--proxy"]
+            return snapshot
+
+        note = system_proxy_control.vpn_socks_note(saved, runner=read)
+        if expected:
+            assert "utun7" in note and expected in note
+        else:
+            assert note == ""
+        assert json.dumps(saved, sort_keys=True) == original
+
+
+def test_vpn_effective_socks_note_only_in_doctor(monkeypatch, offline_proxy_audit):
+    import health
+    from test_health import _all_up_monkey
+
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codenv_job_check", lambda: {"status": "ok", "detail": "mock"})
+    vpn = VpnServiceRunner()
+    vpn.socks["Wi-Fi"].update(enabled=True, server="127.0.0.1", port=10808)
+    saved = system_proxy_control.status(runner=vpn)
+    calls = []
+
+    def configured(**kwargs):
+        calls.append("networksetup")
+        return saved
+
+    monkeypatch.setattr(system_proxy_control, "status", configured)
+    monkeypatch.setattr(system_proxy_control.system_proxy, "status",
+                        lambda **kw: {"status": "ok", "socks": {"enabled": False}})
+    light = health.check_all(active_claude=False)
+    assert not calls
+    assert not any(c["name"] == "macOS SOCKS (VPN)" for c in light["checks"])
+    full = health.check_all(active_claude=True)
+    assert calls == ["networksetup"]
+    note, = [c for c in full["checks"] if c["name"] == "macOS SOCKS (VPN)"]
+    assert note["info"] and "Chromium" in note["detail"]
+    assert full["status"] == light["status"] == "ok"
