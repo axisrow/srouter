@@ -278,6 +278,37 @@ def test_workspace_account_read_error_fields(monkeypatch, tmp_path, fields, expe
     assert proxy_registry._workspace_result(observed) == expected
 
 
+@pytest.mark.parametrize(("code", "expected"), [
+    ("errorCode=null", "ok"),
+    ("errorCode=-32603", "degraded"),
+])
+def test_workspace_error_fields_reach_the_chatgpt_verdict(monkeypatch, tmp_path, code, expected):
+    """Симптом #480: успешный errorCode=null не даёт ложный degraded, сбой — обязан.
+
+    Строка — живой захват журнала ChatGPT.app (2026-12-16), идентификаторы заменены: поля идут
+    по алфавиту, errorCode стоит раньше method, между ними — идентификаторы запроса.
+    """
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    workspace_result = proxy_registry._workspace_result
+    _sample(monkeypatch, SOCKS)
+    monkeypatch.setattr(proxy_registry, "_workspace_result", workspace_result)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    now = datetime.now(timezone.utc)
+    root = tmp_path / "Library/Logs/com.openai.codex" / now.strftime("%Y/%m/%d")
+    root.mkdir(parents=True)
+    path = root / "codex-desktop-test-100-t0-i1.log"
+    path.write_text(f"{now.strftime('%Y-%m-%dT%H:%M:%S.000Z')} info [AppServerConnection] response_routed "
+                    f"broadcastFallback=false conversationId=conv-test durationMs=4 {code} "
+                    f"hadInternalHandler=false hadPending=true method=account/read originWebcontentsId=1 "
+                    f"queueWaitMs=0 requestId=req-test targetDestroyed=null\n")
+    verdict = health.check_all()
+    workspace = next(check for check in verdict["checks"] if check["name"] == health._CHATGPT_WORKSPACE_CHECK)
+    assert workspace["ok"] is (expected == "ok")
+    assert verdict["status"] == expected
+
+
 def test_workspace_requires_current_process_and_recent_reply(monkeypatch, tmp_path):
     with monkeypatch.context() as context:
         _sample(context, SOCKS)
