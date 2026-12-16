@@ -114,6 +114,19 @@ def test_process_details_show_hop_and_delivery_separately():
     assert "<host>" not in html and "&lt;host&gt;" in html
 
 
+def test_policy_preview_labels_parent_and_rule():
+    html = _render({"title": "Codex", "processes": [
+        {"pid": "111", "component": "CLI", "profile": "codex-ao", "sockets": [
+            {"path": "xray", "peer": "127.0.0.1", "port": 10808, "state": "ESTABLISHED",
+             "policy": {"decision": "allow", "reason": "matched", "rule": 3}},
+            {"path": "direct", "peer": "192.0.2.1", "port": 443, "state": "SYN_SENT",
+             "policy": {"decision": "deny", "reason": "direct_forbidden", "rule": None}}
+        ]}
+    ]})
+    assert "codex-ao" in html and "#3" in html
+    assert "policy_deny" in html and "policy_direct_forbidden" in html
+
+
 def test_ao_and_node_launch_settings_are_distinct():
     html = _render({"id": "ao", "title": "AO", "setting_source": "scmProxyUrl",
                     "codex_proxy": "unsupported", "runtime": "unknown", "processes": []})

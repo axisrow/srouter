@@ -38,6 +38,7 @@ import diag_netprobe  # атрибуция деградации (leg_snapshots/d
 import metrics_store
 import privoxy_system
 import proxy_routes
+import proxy_policy
 import sys_probe
 import hot_routes  # bounded tail err-лога для диагноза crash-loop'а (_dashboard_check)
 
@@ -388,7 +389,7 @@ def _watchdog_keeper_liveness_check():
 
 
 @proxy_routes.audit_session()
-def check_all(*, active_claude=False):
+def check_all(*, active_claude=False, policy_path=None):
     """Все проверки стека. {status: ok|degraded|down, checks: [{name, ok, detail?, info?}]}.
 
     status: ok (всё живо) / degraded (часть жива) / down (всё мертво). Не бросает.
@@ -809,14 +810,26 @@ def check_all(*, active_claude=False):
         measured = {"claude": cp, "codex": cx, "desktop": ap, "chromium": acp, "claude-app": cap, "ssh": ssh_t}
         if active is not None:
             measured["transport"] = active
-        routes = proxy_registry.audit_rows(observed, probe=active_claude, checks=measured)
+        routes = proxy_registry.audit_rows(observed, probe=active_claude, checks=measured, policy_path=policy_path)
         for row in routes:
+            bypass = row.get("policy", {}).get("bypass")
+            if bypass and not (row["id"] in proxy_policy.CLIENTS and row["runtime"] in ("down", "mixed")):
+                checks.append({"name": f"proxy-policy ({row['title']})", "ok": False,
+                               "detail": "Прямой выход · " + ", ".join(bypass)})
             if row["id"] in ("codex-server", "codex-ide", "desktop-helpers") and row["processes"]:
                 checks.append({"name": row["title"], "ok": row["runtime"] == "ok",
                                "info": row["runtime"] == "unknown", "detail": row["detail"]})
             if row["id"] == "desktop" and row["delivery"] != "unknown":
                 checks.append({"name": _CHATGPT_WORKSPACE_CHECK, "ok": row["delivery"] == "ok",
                                "detail": f"Последний результат запроса workspace · {row['delivery']}"})
+    policy = proxy_policy.summary(routes)
+    if policy:
+        checks.append({"name": "proxy-policy (аудит, блокировка выключена)",
+                       "ok": policy["status"] == "ready" and not policy["partial"], "info": True,
+                       "detail": f"default deny · {policy['status']} · правил {policy['rule_count']} "
+                                 f"· под запрет попало бы {policy['denied']}"
+                                 + (f" · {policy['error']}" if policy["error"] else "")
+                                 + (" · неполный снимок" if policy["partial"] else "")})
     for check in checks:
         if check.get("detail"):
             check["detail"] = proxy_routes.safe_detail(check["detail"])
@@ -833,7 +846,7 @@ def check_all(*, active_claude=False):
     # следствие «нет сети», не «VPS мёртв»). «Нет сети» уже driver через net_check выше.
     if net["up"] and dns["up"] and not tun_ok and vps["status"] == "down":
         status = "down"
-    return {"status": status, "checks": checks, "routes": routes}
+    return {"status": status, "checks": checks, "routes": routes, "proxy_policy": policy}
 
 
 def _notify(msg, sound="Glass"):

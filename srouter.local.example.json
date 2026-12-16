@@ -68,6 +68,7 @@
     "channels": { "wifi_service": "Wi-Fi", "usb_tether_service": "" }
   },
   "traffic_guard": { "mode": "off", "domains": { "example.com": "allow" } },
+  "proxy_policy": { "mode": "audit", "rules": [] },
   "direct_domains": ["api.example.com"],
   "clients": {
     "chatgpt_app": { "proxy": "socks5h://127.0.0.1:10808" },
