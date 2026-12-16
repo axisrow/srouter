@@ -238,6 +238,11 @@ def _all_up_monkey(monkeypatch, *, probe_status="ok", probe_detail="runtime: к�
     monkeypatch.setattr(health, "_watchdog_keeper_liveness_check",
                         lambda: {"id": "watchdog-keeper", "name": "watchdog-keeper (heartbeat)",
                                  "ok": True, "info": True, "detail": "mock: keeper тикает"})
+    # #470 (PR #475): doctor-only подсказка «сохранённый SOCKS служб ≠ снимок scutil под VPN» —
+    # route + networksetup + scutil (реальные subprocess) на каждый check_all(active_claude=True);
+    # на VPN-primary машине добавляла бы info-чек в checks. Мокаем «расхождения нет»; wiring-тест
+    # переопределяет мок ПОСЛЕ этого вызова (tests/test_system_proxy_control.py, late-binding).
+    monkeypatch.setattr(health, "_vpn_socks_note", lambda: "")
 
 
 # ============================ _claude_proxy_probe (детект lsof) ============================
