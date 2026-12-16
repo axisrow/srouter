@@ -8,6 +8,8 @@ webview идёт напрямую → GFW рвёт TLS → ERR_CONNECTION_CLOSED
   down — external-сокеты (прямой egress; GFW порвёт claude.ai);
   unknown — App не запущен / lsof недоказуем / idle (fail-closed; «не запущен» не деградация #362).
 """
+import pytest
+
 import health
 
 APP_CLAUDE_COMM = "/Applications/Claude.app/Contents/MacOS/Claude"
@@ -86,13 +88,15 @@ def test_down_when_route_direct(monkeypatch):
     assert "claude-app" in res["detail"].lower(), f"рецепт — wrapper ~/bin/claude-app; got {res}"
 
 
-def test_external_private_dst_is_not_down(monkeypatch):
-    """Ревью #404 (CONFIRMED): [::1]/LAN назначения — не GFW-путь; down должен считать
-    только ПУБЛИЧНЫЕ external-сокеты, иначе ложный down на здоровой машине (idle-окно
-    webview + локальный [::1]-сокет = «Claude.app НАПРЯМУЮ» на ровном месте)."""
+@pytest.mark.parametrize("dst", ["[::1]:5001", "10.1.1.3:443", "[fd00::1]:443"])
+def test_external_private_dst_is_not_down(monkeypatch, dst):
+    """Ревью #404 (CONFIRMED) + защита #474: [::1]/LAN/fd00-назначения — не GFW-путь;
+    down считает только ПУБЛИЧНЫЕ external-сокеты. Сужение аудита (bypass по
+    direct_forbidden для частных сетей) не должно задевать независимый Claude.app:
+    idle-окно webview + локальный сокет ≠ «Claude.app НАПРЯМУЮ»."""
     ps = f"83907 {APP_CLAUDE_COMM}\n"
-    lsof = ("Claude 83907 axisrow 130u IPv6 0xABC 0t0 "
-            "TCP [::1]:5000->[::1]:5001 (ESTABLISHED)\n")
+    lsof = (f"Claude 83907 axisrow 130u IPv6 0xABC 0t0 "
+            f"TCP [::1]:5000->{dst} (ESTABLISHED)\n")
     monkeypatch.setattr(health.sys_probe, "run", _fake(ps, lsof))
     res = health._claude_app_proxy_check()
     assert res["status"] == "unknown", \

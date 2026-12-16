@@ -52,6 +52,7 @@ COMMAND_FUNCS = [
     "cmd_restart",
     "cmd_status",
     "cmd_doctor",
+    "cmd_proxy_policy",
     "cmd_system_proxy",
     "cmd_sync",
     "cmd_privoxy",
@@ -119,7 +120,7 @@ class TestParserSurface:
         assert top == {
             "install", "uninstall", "start", "stop", "restart",
             "status", "doctor", "sync", "system-proxy", "routing", "privoxy",
-            "netprobe", "git-proxy", "go-proxy",
+            "netprobe", "git-proxy", "go-proxy", "proxy-policy",
             "mark",  # 2026-10-04: ручная отметка качества интернета → MARKS_LOG
             "protect",  # 2026-10-09: вкл/выкл PF-изоляции Anthropic (on/off/status + алиасы)
             "node",  # 2026-10-11: смена активного узла (use; canonical/adopt-surgical)

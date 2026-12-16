@@ -289,6 +289,38 @@ def _traffic_guard_blackhole_outbound():
     return {"tag": TRAFFIC_GUARD_BLACKHOLE_TAG, "protocol": "blackhole", "settings": {}}
 
 
+def policy_test_config(policy, ports, upstream_port):
+    """Стенд #466. Только loopback, отдельный SOCKS-вход на профиль и тестовый приёмник."""
+    import proxy_policy
+    from health_constants import PRIVOXY_PORT
+
+    if not ports or not set(ports) <= proxy_policy.PROFILES:
+        raise ValueError("unknown or empty test profiles")
+    listeners = [*ports.values(), upstream_port]
+    if (any(type(port) is not int or not 1024 <= port <= 65535
+            or port in (XRAY_SOCKS_PORT, PRIVOXY_PORT) for port in listeners)
+            or len(set(listeners)) != len(listeners)):
+        raise ValueError("expected distinct test ports")
+    blocked = _traffic_guard_blackhole_outbound()
+    upstream = {"tag": "test-upstream", "protocol": "socks",
+                "settings": {"servers": [{"address": LISTEN_HOST, "port": upstream_port}]}}
+    inbounds = []
+    rules = []
+    for profile, port in ports.items():
+        tag = "policy-" + profile
+        inbounds.append({"tag": tag, "listen": LISTEN_HOST, "port": port, "protocol": "socks",
+                         "settings": {"auth": "noauth", "udp": False}, "sniffing": {"enabled": False}})
+        for client, host, protocol, destination_port, via in policy.rules:
+            if client == profile and via == "xray" and policy.status == "ready":
+                rules.append({"type": "field", "inboundTag": [tag], "network": protocol,
+                              "domain": ["full:" + host], "port": destination_port,
+                              "outboundTag": upstream["tag"]})
+    rules.append({"type": "field", "inboundTag": [item["tag"] for item in inbounds],
+                  "outboundTag": blocked["tag"]})
+    return {"log": {"loglevel": "warning"}, "inbounds": inbounds, "outbounds": [blocked, upstream],
+            "routing": {"domainStrategy": "AsIs", "rules": rules}}
+
+
 def generate_config(
     state_path=None,
     *,

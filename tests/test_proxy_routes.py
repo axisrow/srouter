@@ -154,6 +154,38 @@ def test_ao_origin_survives_shell_and_server_role(monkeypatch):
     assert not proxy_routes._ao_origin("1", {"1": "2", "2": "1"}, {"2": "/bin/sh"})
 
 
+def test_ao_origin_passes_through_codex_wrappers_without_granting_plain_rights(monkeypatch, tmp_path):
+    """ao → codex exec → codex app-server: обёртка codex/оболочка между ao и app-server
+    не возвращает потомку профиль обычного сервера — чужие разрешения не наследуются."""
+    cli = "/usr/local/bin/codex"
+    ps = ("10 1 /bin/ao\n20 10 /bin/zsh\n"
+          + "".join(f"{pid} 20 {cli}\n" for pid in (30, 31))
+          + f"32 30 /bin/zsh\n33 32 {cli}\n"
+          + f"40 1 /bin/zsh\n41 40 {cli}\n42 41 {cli}\n")
+    args = (f"30 {cli} exec\n31 {cli} app-server\n33 {cli} app-server --listen unix://\n"
+            f"41 {cli} exec\n42 {cli} app-server\n")
+    _sample(monkeypatch,
+            "codex 31 user 5u IPv4 TCP 127.0.0.1:50310->127.0.0.1:10808 (ESTABLISHED)\n"
+            "codex 42 user 6u IPv4 TCP 127.0.0.1:50311->127.0.0.1:10808 (ESTABLISHED)\n",
+            ps, args)
+    destinations = {proxy_routes._endpoint("127.0.0.1:50310"): ("chatgpt.com:443", "tunnel"),
+                    proxy_routes._endpoint("127.0.0.1:50311"): ("chatgpt.com:443", "tunnel")}
+    monkeypatch.setattr(proxy_routes, "_xray_destinations", lambda: destinations)
+    observed = proxy_routes.snapshot()
+    assert [observed.processes[str(i)]["profile"] for i in (30, 31, 33)] == [
+        "codex-ao", "codex-ao-server", "codex-ao-daemon"]
+    assert [observed.processes[str(i)]["profile"] for i in (41, 42)] == ["codex", "codex-server"]
+    state = tmp_path / "policy.json"
+    state.write_text(json.dumps({"proxy_policy": {"mode": "audit", "rules": [
+        {"client": "codex-server", "host": "chatgpt.com", "port": 443, "protocol": "tcp",
+         "via": "xray"}]}}))
+    rows = {r["id"]: r for r in proxy_registry.audit_rows(observed, policy_path=str(state))}
+    verdicts = {p["pid"]: s["policy"] for p in rows["codex-server"]["processes"]
+                for s in p["sockets"]}
+    assert verdicts["42"]["decision"] == "allow"
+    assert verdicts["31"]["decision"] == "deny" and verdicts["31"]["reason"] == "no_match"
+
+
 def test_same_helper_binary_distinguishes_node_network_and_unknown(monkeypatch):
     helper = CHROMIUM.replace("ChatGPT Helper", "Codex (Aperitif)")
     ps = "".join(f"{pid} 1 {helper}\n" for pid in range(100, 105))
