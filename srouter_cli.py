@@ -1434,6 +1434,9 @@ def cmd_system_proxy(args) -> int:
             return 1
         marker = "✅ (target)" if st["target"] else "⚠️"
         print(f"system-proxy: сервис={st['service']} (interface={st['interface']}) {marker}")
+        note = system_proxy_control.vpn_socks_note(st, runner=runner)
+        if note:
+            print(f"  ⚠️ {note}")
         if st.get("detail"):
             # #439: VPN-fallback обязан быть назван явно, не молча (issue).
             print(f"  {st['detail']}")

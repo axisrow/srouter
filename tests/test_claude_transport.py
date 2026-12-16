@@ -247,6 +247,8 @@ def _passive_health(monkeypatch):
                         lambda: {"status": "ok", "detail": "mock: direct-first reachable"})
     import local_state
     monkeypatch.setattr(local_state, "active_node", lambda path=None: {})
+    # #470 (PR #475): doctor-only подсказка VPN SOCKS дёргает route/networksetup/scutil — та же изоляция.
+    monkeypatch.setattr(health, "_vpn_socks_note", lambda: "")
 
 
 def test_check_all_runs_real_cli_only_when_explicit(monkeypatch):

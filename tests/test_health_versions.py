@@ -330,6 +330,8 @@ def _machine_state_monkey(monkeypatch):
     monkeypatch.setattr(health, "_watchdog_keeper_liveness_check",
                         lambda: {"id": "watchdog-keeper", "name": "watchdog-keeper (heartbeat)",
                                  "ok": True, "info": True, "detail": "mock: keeper тикает"})
+    # #470 (PR #475): подсказка VPN SOCKS — route + networksetup + scutil; тот же мок, что в каноне.
+    monkeypatch.setattr(health, "_vpn_socks_note", lambda: "")
 
 
 def test_check_all_status_ok_when_nothing_installed(monkeypatch, tmp_path):

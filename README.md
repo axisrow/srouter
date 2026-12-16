@@ -266,6 +266,11 @@ System Settings → Privacy & Security → Full Disk Access; `audit status` яв
 
 ## VPN и split-route
 
+При активном VPN команды `srouter system-proxy status` и `srouter doctor`
+сопоставляют сохранённые настройки служб с `scutil --proxy`. Если локальный
+SOCKS настроен в службе, но отсутствует в действующем снимке, проверьте отдельно
+соединения Chromium. Предупреждение не меняет службы и не доказывает прямой выход.
+
 Трафик к Reality-узлу VPS всегда идёт через физический интерфейс (en0), **не через VPN** — даже когда
 VPN (ppp0) перехватил default-маршрут. Мгновенно: `/etc/ppp/ip-up` hook срабатывает в момент поднятия
 VPN и добавляет split-route (от root, без osascript). Дашборд показывает статус маршрута (карточка
@@ -1033,6 +1038,11 @@ JSON schema is not stable, parse failures are surfaced as degraded status. Unins
 `/Library/Logs/srouter/privoxy-audit/command-audit.jsonl` unless `audit uninstall --purge-log` is explicit.
 
 ## VPN and split-route
+
+On a VPN, `srouter system-proxy status` and `srouter doctor` compare saved
+network service settings with `scutil --proxy`. If a configured SOCKS endpoint
+is missing from the effective snapshot, check Chromium sockets separately.
+This advisory leaves settings unchanged. It cannot establish the route on its own.
 
 Traffic to the Reality VPS node always goes via the physical interface (en0), **not via VPN** — even
 when VPN (ppp0) captures the default route. Instantly: the `/etc/ppp/ip-up` hook fires the moment VPN

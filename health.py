@@ -36,6 +36,7 @@ import urllib.parse  # _bulk_target_or: строгий отбор URL bulk-це�
 import local_state  # noqa: F401 — re-export для monkeypatch health.local_state.* (health_probes/health_endpoint)
 import diag_netprobe  # атрибуция деградации (leg_snapshots/diagnose_degradation) — top-level безопасен
 import metrics_store
+import system_proxy_control
 import privoxy_system
 import proxy_routes
 import proxy_policy
@@ -388,6 +389,15 @@ def _watchdog_keeper_liveness_check():
             "ok": True, "info": True, "detail": f"keeper heartbeat свежий ({int(kage)}с)"}
 
 
+def _vpn_socks_note():
+    """#470: сохранённый SOCKS именных служб (networksetup) vs эффективный снимок scutil при
+    default route через VPN. Пусто — расхождения нет либо проверка неприменима (не VPN, службы
+    не посеяны, networksetup не ответил); иначе текст подсказки. Doctor-only: route +
+    networksetup + scutil — реальные subprocess, мокается в check_all-тестах (гвард #271)."""
+    configured = system_proxy_control.status(runner=sys_probe.run)
+    return system_proxy_control.vpn_socks_note(configured, runner=sys_probe.run)
+
+
 @proxy_routes.audit_session()
 def check_all(*, active_claude=False, policy_path=None):
     """Все проверки стека. {status: ok|degraded|down, checks: [{name, ok, detail?, info?}]}.
@@ -716,6 +726,9 @@ def check_all(*, active_claude=False, policy_path=None):
     # /health (dashboard.py:990 «Мгновенный, лёгкий») и watchdog (раз в ~20с). Инвентаризация —
     # ТОЛЬКО doctor-путь, иначе лёгкий healthcheck получит DoS-поверхность + overhead.
     if active_claude:
+        note = _vpn_socks_note()
+        if note:
+            checks.append({"name": "macOS SOCKS (VPN)", "ok": False, "info": True, "detail": note})
         # #143 runtime env живого CC: детект ANTHROPIC_BASE_URL/DEFAULT_*_MODEL override + stale-process
         # (живой CC держит override после сброса настроек — файлы doctor слепы). info-only (как
         # endpoint-override) — картина для диагностики (#143 п.1+4), НЕ driver. Под active_claude gate:
