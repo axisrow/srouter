@@ -30,6 +30,22 @@ struct RulesTests {
         precondition(allowed("tool-git", "::1", 9850))
         precondition(!allowed("tool-gh", "::1", 9850))
 
+        let clients = ["chromium", "desktop-node", "desktop", "codex-ao", "codex"]
+        for client in clients {
+            for host in ["192.0.2.2", "2001:db8::1"] {
+                for proto in ["tcp", "udp"] {
+                    let rule = LabPolicy.Rule(client: client, host: host, via: "direct", port: 9443, transport: proto)
+                    let policy = LabPolicy(uid: plan.uid, binaries: [:], rules: [rule],
+                                           proxyPort: plan.proxyPort, generation: plan.generation)
+                    let reloaded = try JSONDecoder().decode(LabPolicy.self, from: JSONEncoder().encode(policy))
+                    for role in clients {
+                        precondition(reloaded.permits(profile: role, address: host, port: 9443,
+                                                      transport: proto) == (role == client))
+                    }
+                }
+            }
+        }
+
         func role(_ binary: String, _ flags: Set<String> = [], _ parents: [String] = []) -> String? {
             ProcessRole.profile([ProcessRole(binary: binary, flags: flags)]
                 + parents.map { ProcessRole(binary: $0, flags: []) })

@@ -45,7 +45,15 @@
 python3 macos/PolicyLab/build.py --out /private/tmp/srouter-lab-build
 xcrun swiftc -parse-as-library macos/PolicyLab/{Rules,RulesTests}.swift -o /private/tmp/srouter-rules
 /private/tmp/srouter-rules
+python3 -m pytest -n0 -q tests/test_policy_lab.py tests/test_proxy_policy.py
 ```
+
+Проверки правил Swift и Python охватывают Chromium, NodeService, Rust,
+Codex из AO и обычный CLI. Для каждой роли проверяются прямые разрешения
+IPv4/IPv6, TCP/UDP и запрет для других ролей. Тесты шлюза на loopback
+используют имитацию системной идентификации и SOCKS-сервера. Отдельно
+проверяются отказ прокси, повреждение правил и возврат исходного файла.
+Повторная загрузка снимка правил не заменяет перезагрузку гостя.
 
 Первая команда проверяет сборку приложения и расширения без профилей
 распространения. Для подписанной версии задайте `TEAM_ID`, `SIGN_IDENTITY`,

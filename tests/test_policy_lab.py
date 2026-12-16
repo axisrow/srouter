@@ -14,6 +14,7 @@ from macos.PolicyLab import stand
 
 
 ROLE = "codex-ao"
+CLIENTS = ("chromium", "desktop-node", "desktop", "codex-ao", "codex")
 DEST = {"client": ROLE, "host": "example.org", "port": 443, "protocol": "tcp", "via": "xray"}
 UID = 59001
 
@@ -26,16 +27,18 @@ def policy_file(tmp_path, rules):
 
 @pytest.mark.parametrize("peer,path", [("192.0.2.5", "direct"), ("2001:db8::5", "direct"), ("10.0.1.1", "private")])
 @pytest.mark.parametrize("transport", ["tcp", "udp"])
-def test_direct_is_exact_and_independent(tmp_path, peer, path, transport):
-    grant = dict(DEST, host=peer, via="direct", protocol=transport)
+@pytest.mark.parametrize("role", CLIENTS)
+def test_direct_is_exact_and_independent(tmp_path, peer, path, transport, role):
+    grant = dict(DEST, client=role, host=peer, via="direct", protocol=transport)
     policy = proxy_policy.load(policy_file(tmp_path, [grant]))
     event = dict(path=path, peer=peer, protocol=transport, port=443,
                  state="SYN_SENT" if transport == "tcp" else "UDP")
-    assert policy.socket(ROLE, event)["decision"] == "allow"
-    assert policy.socket("codex", event)["reason"] == "direct_forbidden"
-    assert policy.socket(ROLE, dict(event, port=444))["reason"] == "direct_forbidden"
-    assert policy.socket(ROLE, dict(event, path="xray", outbound="direct"))["reason"] == "direct_forbidden"
-    assert policy.decide(**DEST)["decision"] == "deny"
+    assert policy.socket(role, event)["decision"] == "allow"
+    for other in set(CLIENTS) - {role}:
+        assert policy.socket(other, event)["reason"] == "direct_forbidden"
+    assert policy.socket(role, dict(event, port=444))["reason"] == "direct_forbidden"
+    assert policy.socket(role, dict(event, path="xray", outbound="direct"))["reason"] == "direct_forbidden"
+    assert policy.decide(**dict(DEST, client=role))["decision"] == "deny"
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "fe80::1%lo0", "::ffff:127.0.0.1", "::", "224.1.2.3",
@@ -140,7 +143,8 @@ def serving(handler):
 
 
 @pytest.mark.parametrize("http", [True, False])
-def test_gateway_blocks_before_upstream_and_relays_allowed(tmp_path, monkeypatch, http):
+@pytest.mark.parametrize("role", CLIENTS)
+def test_gateway_blocks_before_upstream_and_relays_allowed(tmp_path, monkeypatch, http, role):
     """Реальные сокеты loopback. Вместо внешнего туннеля локальный имитатор SOCKS."""
     seen = []
 
@@ -155,11 +159,11 @@ def test_gateway_blocks_before_upstream_and_relays_allowed(tmp_path, monkeypatch
             self.request.sendall(b"\x05\x00\x00\x01" + bytes(6))
             self.request.sendall(stand.read_exact(self.request, 4))
 
-    path = policy_file(tmp_path, [DEST])
+    path = policy_file(tmp_path, [dict(DEST, client=role)])
     pins = {"/test/codex": "codex"}
     version = stand.snapshot(proxy_policy.load(path), UID, pins)["generation"]
     monkeypatch.setattr(stand, "owner", lambda *args: "21")
-    monkeypatch.setattr(stand, "run", lambda cmd: ROLE.encode())
+    monkeypatch.setattr(stand, "run", lambda cmd: role.encode())
     with serving(Target) as target, serving(stand.Gate) as gate:
         setattr(gate, "session", stand.Session(path, UID, pins, target.server_address, version))
         for name, allowed in ((b"denied.invalid", False), (b"example.org", True)):
@@ -179,6 +183,35 @@ def test_gateway_blocks_before_upstream_and_relays_allowed(tmp_path, monkeypatch
                 else:
                     assert not seen
         assert seen == [(b"example.org", 443)]
+
+
+def test_gateway_outage_and_policy_restore(tmp_path, monkeypatch):
+    path = policy_file(tmp_path, [DEST])
+    pins = {"/test/codex": "codex"}
+    version = stand.snapshot(proxy_policy.load(path), UID, pins)["generation"]
+    session = stand.Session(path, UID, pins, ("127.0.0.1", 10990), version)
+    monkeypatch.setattr(stand, "owner", lambda *args: "21")
+    monkeypatch.setattr(stand, "run", lambda cmd: ROLE.encode())
+    attempts = []
+
+    def offline(address, timeout):
+        attempts.append(address)
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "create_connection", offline)
+    conn = Stream(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
+    monkeypatch.setattr(conn, "settimeout", lambda _: None, raising=False)
+    monkeypatch.setattr(conn, "getpeername", lambda: ("127.0.0.1", 51111), raising=False)
+    with pytest.raises(ConnectionRefusedError):
+        stand.handle(conn, session)
+    assert attempts == [session.upstream]
+    assert not conn.writes
+
+    original = path.read_bytes()
+    path.write_text("{")
+    assert session.authorize(51111, "example.org", 443) is None
+    path.write_bytes(original)
+    assert session.authorize(51111, "example.org", 443) == "example.org"
 
 
 def test_permitted_direct_does_not_hide_unpermitted_sibling(monkeypatch, tmp_path):
