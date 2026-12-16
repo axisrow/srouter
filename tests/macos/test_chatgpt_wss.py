@@ -20,6 +20,8 @@ from sys_probe import port_open, run
 
 NODE = "/Applications/ChatGPT.app/Contents/Resources/node"
 XRAY = shutil.which("xray") or "/opt/homebrew/bin/xray"
+# В загруженной ВМ запуск утилит занимает больше 5 с. На сам WebSocket остаются 3 с в JS.
+PROCESS_TIMEOUT = 60
 pytestmark = pytest.mark.skipif(
     os.getenv("SROUTER_CHATGPT_LAB") != "1" or not Path(NODE).is_file() or not Path(XRAY).is_file(),
     reason="Отдельный прогон на macOS с ChatGPT.app и xray",
@@ -46,7 +48,7 @@ def test_wss_reconnect_and_proxy_loss(tmp_path, family, host):
     cnf.write_text("[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ext\n[dn]\nCN=localhost\n"
                    "[ext]\nsubjectAltName=IP:127.0.0.1,IP:::1\nbasicConstraints=CA:TRUE\n")
     result = run(["/usr/bin/openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
-                  "-config", str(cnf), "-keyout", str(key), "-out", str(cert)], 10, env=env)
+                  "-config", str(cnf), "-keyout", str(key), "-out", str(cert)], PROCESS_TIMEOUT, env=env)
     assert result["rc"] == 0, result
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -73,7 +75,7 @@ def test_wss_reconnect_and_proxy_loss(tmp_path, family, host):
             proxy = f"http://127.0.0.1:{port}"
             child = dict(env, NODE_EXTRA_CA_CERTS=str(cert), NODE_USE_ENV_PROXY=enabled,
                          HTTPS_PROXY=proxy, HTTP_PROXY=proxy, https_proxy=proxy, http_proxy=proxy)
-            return run([NODE, "-e", script, url], 5, env=child)
+            return run([NODE, "-e", script, url], PROCESS_TIMEOUT, env=child)
 
         worker = threading.Thread(target=upstream.serve_forever, daemon=True)
         worker.start()
@@ -81,7 +83,7 @@ def test_wss_reconnect_and_proxy_loss(tmp_path, family, host):
             with subprocess.Popen([XRAY, "run", "-config", str(config)], env=env,
                                   stdout=subprocess.DEVNULL) as proxy:
                 try:
-                    deadline = time.monotonic() + 5
+                    deadline = time.monotonic() + PROCESS_TIMEOUT
                     while not port_open("127.0.0.1", port, 0.1):
                         assert proxy.poll() is None and time.monotonic() < deadline
                         time.sleep(0.05)

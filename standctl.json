@@ -1,0 +1,184 @@
+{
+  "project": "srouter",
+  "profiles": {
+    "default": {
+      "steps": [
+        {
+          "name": "fixture",
+          "argv": [
+            "/bin/cp",
+            "srouter_config.example.py",
+            "srouter_config.py"
+          ]
+        },
+        {
+          "name": "proxy-tests",
+          "argv": [
+            "./.standctl/uv",
+            "run",
+            "--no-project",
+            "--python",
+            "3.13.12",
+            "--with",
+            "pytest",
+            "--with",
+            "pytest-xdist",
+            "--with",
+            "pytest-randomly",
+            "--with",
+            "flask",
+            "python",
+            "-m",
+            "pytest",
+            "-q",
+            "-n",
+            "0",
+            "tests/test_system_proxy.py",
+            "tests/test_system_proxy_control.py",
+            "tests/test_proxy_registry.py",
+            "tests/test_proxy_routes.py",
+            "tests/test_proxy_policy.py",
+            "tests/test_health.py::test_health_py_runs_standalone_via_watchdog_invocation"
+          ]
+        }
+      ]
+    },
+    "desktop-auto": {
+      "persistent": true,
+      "gui": true,
+      "steps": [
+        {
+          "name": "aqua",
+          "gui": true,
+          "argv": ["/usr/bin/sw_vers", "-productVersion"]
+        },
+        {
+          "name": "boot",
+          "argv": ["/usr/sbin/sysctl", "-n", "kern.boottime"]
+        },
+        {
+          "name": "chatgpt",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -d /Applications/ChatGPT.app || exit 77; exec /usr/bin/codesign --verify --strict /Applications/ChatGPT.app"
+          ]
+        },
+        {
+          "name": "veepn",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -d /Applications/VeePN.app || exit 77; exec /usr/bin/codesign --verify --strict /Applications/VeePN.app"
+          ]
+        },
+        {
+          "name": "xray",
+          "argv": ["/bin/sh", "-c", "test -x \"$HOME/.local/bin/xray\" || exit 77; exec \"$HOME/.local/bin/xray\" version"]
+        },
+        {
+          "name": "node",
+          "argv": ["/bin/sh", "-c", "test -x /Applications/ChatGPT.app/Contents/Resources/node || exit 77; exec /Applications/ChatGPT.app/Contents/Resources/node -p \"process.version + ' ' + typeof WebSocket\""],
+          "timeout": 120
+        },
+        {
+          "name": "wss",
+          "argv": [
+            "./.standctl/uv", "run", "--no-project", "--python", "3.13.12",
+            "--with", "pytest", "--with", "flask",
+            "/bin/sh", "-ec",
+            "test -x /Applications/ChatGPT.app/Contents/Resources/node && test -x \"$HOME/.local/bin/xray\" || exit 77; /bin/cp srouter_config.example.py srouter_config.py; export PATH=\"$HOME/.local/bin:$PATH\" SROUTER_CHATGPT_LAB=1; exec python -m pytest -o addopts= -q tests/macos/test_chatgpt_wss.py"
+          ]
+        }
+      ]
+    },
+    "desktop": {
+      "persistent": true,
+      "account": "srouterlab",
+      "gui": true,
+      "steps": [
+        {
+          "name": "desktop",
+          "gui": true,
+          "argv": [
+            "/usr/bin/sw_vers",
+            "-productVersion"
+          ]
+        },
+        {
+          "name": "chatgpt",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -d /Applications/ChatGPT.app || exit 77"
+          ]
+        },
+        {
+          "name": "veepn",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -d /Applications/VeePN.app || exit 77"
+          ]
+        },
+        {
+          "name": "xray",
+          "argv": ["/bin/sh", "-c", "command -v xray >/dev/null || exit 77; exec xray version"]
+        },
+        {
+          "name": "dock-veepn",
+          "manual": "Для #475 нужны тестовые входы, штатный запуск из Dock и отдельное подтверждение смены VPN в госте."
+        }
+      ]
+    },
+    "pair": {
+      "pair": true,
+      "steps": [
+        {
+          "name": "client-ipv6",
+          "role": "client",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -n \"$STAND_PEER_IPV6\" || exit 77; exec /sbin/ping6 -c 1 \"$STAND_PEER_IPV6\""
+          ],
+          "timeout": 20
+        },
+        {
+          "name": "server-ipv6",
+          "role": "server",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -n \"$STAND_PEER_IPV6\" || exit 77; exec /sbin/ping6 -c 1 \"$STAND_PEER_IPV6\""
+          ],
+          "timeout": 20
+        },
+        {
+          "name": "client-ipv4",
+          "role": "client",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -n \"$STAND_IPV4\" && test -n \"$STAND_PEER_IPV4\" || exit 77; exec /sbin/ping -n -S \"$STAND_IPV4\" -c 1 \"$STAND_PEER_IPV4\""
+          ],
+          "timeout": 20
+        },
+        {
+          "name": "server-ipv4",
+          "role": "server",
+          "argv": [
+            "/bin/sh",
+            "-c",
+            "test -n \"$STAND_IPV4\" && test -n \"$STAND_PEER_IPV4\" || exit 77; exec /sbin/ping -n -S \"$STAND_IPV4\" -c 1 \"$STAND_PEER_IPV4\""
+          ],
+          "timeout": 20
+        },
+        {
+          "name": "policy-lab",
+          "manual": "Для #481 нужны профили подписи Apple, установленное расширение и проверка обоих направлений в изолированной сети."
+        }
+      ]
+    }
+  }
+}
