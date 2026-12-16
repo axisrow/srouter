@@ -9,7 +9,8 @@ from health_constants import PRIVOXY_PORT, XRAY_PORT
 from proxy_routes import CLIENTS, TOOLS
 
 
-PROFILES = CLIENTS | {"tool-" + tool for tool in TOOLS}
+# ao — профиль самого AO на стенде PolicyLab (аудит процессы AO не наблюдает).
+PROFILES = CLIENTS | {"ao"} | {"tool-" + tool for tool in TOOLS}
 _FIELDS = {"client", "host", "protocol", "port", "via"}
 
 

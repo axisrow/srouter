@@ -28,21 +28,14 @@ private func roleFlags(_ pid: pid_t) -> Set<String>? {
     guard argc > 0, argc <= 4096, let end = bytes[4..<length].firstIndex(of: 0) else { return nil }
     var cursor = end + 1
     while cursor < length && bytes[cursor] == 0 { cursor += 1 }
-    var flags = Set<String>()
+    var arguments = [String]()
     // KERN_PROCARGS2 содержит также env. Останавливаемся после argc.
     for index in 0..<argc {
         guard cursor < length, let next = bytes[cursor..<length].firstIndex(of: 0) else { return nil }
-        let arg = String(decoding: bytes[cursor..<next], as: UTF8.self)
+        if index > 0 { arguments.append(String(decoding: bytes[cursor..<next], as: UTF8.self)) }
         cursor = next + 1
-        if index == 0 { continue }
-        if arg == "--" { break }
-        // Текст пользовательской команды не определяет роль процесса.
-        if arg == "exec" || arg == "resume" { break }
-        if arg.hasPrefix("--listen=unix:") { flags.insert("--listen=unix:") }
-        if arg.hasPrefix("--utility-sub-type=") || arg.hasPrefix("--type=")
-            || ["app-server", "exec-server", "sandbox", "daemon"].contains(arg) { flags.insert(arg) }
     }
-    return flags
+    return ProcessRole.flags(arguments)
 }
 
 func classify(_ pid: pid_t, policy: LabPolicy, expectedPath: String? = nil) -> String? {
@@ -63,7 +56,7 @@ func classify(_ pid: pid_t, policy: LabPolicy, expectedPath: String? = nil) -> S
         let kind = policy.binaries[binary] ?? "unknown"
         if current != pid && binary.hasSuffix("/ao") && kind != "ao" { return nil }
         var flags = Set<String>()
-        if current == pid && ["codex", "desktop", "desktop-helpers"].contains(kind) {
+        if current == pid && ["codex", "codex-ide", "desktop", "desktop-helpers"].contains(kind) {
             guard let arguments = roleFlags(current) else { return nil }
             flags = arguments
         }

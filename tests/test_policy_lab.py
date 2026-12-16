@@ -107,6 +107,116 @@ def test_cli_shows_controller_reason(tmp_path, monkeypatch, guest):
     assert stop.value.code == "Требуется перезагрузка гостевой macOS."
 
 
+class Node:
+    """Компонент пути с заданными владельцем и правами."""
+    def __init__(self, uid=0, mode=0o100755, parents=()):
+        self.parents = parents
+        self.stat = lambda: os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+
+@pytest.mark.parametrize("node, trusted", [
+    (Node(), True),
+    (Node(parents=[Node(mode=0o40755)]), True),
+    (Node(mode=0o100775), False),
+    (Node(mode=0o100757), False),
+    (Node(parents=[Node(mode=0o1777)]), False),
+    (Node(parents=[Node(uid=501)]), False),
+    (Node(parents=[Node(mode=0o40755), Node(uid=501)]), False),
+])
+def test_pinned_path_needs_root_owned_unwritable_chain(node, trusted):
+    assert stand.trusted(node) is trusted
+
+
+def test_bindings_follow_symlinks_and_reject_unusable_entries(tmp_path):
+    real = str(Path("/bin/sh").resolve())
+    link = tmp_path / "link"
+    link.symlink_to("/bin/sh")
+    assert stand.bindings([f"ao={link}"]) == {real: "ao"}
+    local = tmp_path / "codex"
+    local.write_text("#!/bin/sh\nexit 0\n")
+    for values in (["codex"], [f"codex={tmp_path / 'missing'}"], ["unknown=/bin/sh"],
+                   ["codex=/bin/sh", "ao=/bin/sh"], [f"ao={link}", "ao=/no/such/file"]):
+        with pytest.raises(ValueError, match="Некорректная привязка роли"):
+            stand.bindings(values)
+    local.chmod(0o644)
+    with pytest.raises(ValueError, match="Некорректная привязка роли"):
+        stand.bindings([f"codex={local}"])
+    local.chmod(0o755)
+    with pytest.raises(ValueError, match="защищённые от записи"):
+        stand.bindings([f"codex={local}"])  # исполняется, но предки не root
+
+
+def controller_stub(tmp_path, monkeypatch, generation=""):
+    """Приложение-заглушка: status отвечает заданной генерацией, остальное пишет stdin в $0.stdin."""
+    stub = tmp_path / "SrouterLab"
+    stub.write_text('#!/bin/sh\n[ "$1" = status ] && echo "configured=true generation=$LAB_GENERATION"'
+                    ' && exit 0\ncat > "$0.stdin"\necho saved\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("LAB_GENERATION", generation)
+    monkeypatch.setattr(stand, "APP", str(stub))
+    return stub
+
+
+def lab_argv(monkeypatch, state, action, *extra):
+    monkeypatch.setattr(os, "getuid", lambda: UID + 1)  # snapshot требует uid ≠ свой
+    monkeypatch.setattr(sys, "argv", ["stand.py", action, "--state", str(state),
+                                      "--uid", str(UID), "--binary", "codex=/bin/sh", *extra])
+
+
+def test_enable_hands_validated_snapshot_to_controller(tmp_path, monkeypatch, guest, capsys):
+    state = policy_file(tmp_path, [DEST])
+    stub = controller_stub(tmp_path, monkeypatch)
+    lab_argv(monkeypatch, state, "enable")
+    stand.main()
+    pins = {str(Path("/bin/sh").resolve()): "codex"}
+    assert json.loads(Path(f"{stub}.stdin").read_bytes()) == stand.snapshot(proxy_policy.load(state), UID, pins)
+    assert capsys.readouterr().out == "saved\n"
+
+
+def test_enable_refuses_direct_rule_on_upstream_port(tmp_path, monkeypatch, guest, capsys):
+    reserved = dict(DEST, client="codex", host="192.0.2.9", port=10990, protocol="udp", via="direct")
+    controller_stub(tmp_path, monkeypatch)
+    lab_argv(monkeypatch, policy_file(tmp_path, [reserved]), "enable")
+    with pytest.raises(SystemExit) as stop:
+        stand.main()
+    assert stop.value.code == 2 and "зарезервирован" in capsys.readouterr().err
+
+
+def test_enable_reports_missing_uid_as_usage_error(tmp_path, monkeypatch, guest, capsys):
+    controller_stub(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["stand.py", "enable", "--state", str(policy_file(tmp_path, [DEST])),
+                                      "--binary", "codex=/bin/sh"])
+    with pytest.raises(SystemExit) as stop:
+        stand.main()
+    assert stop.value.code == 2 and "отдельный пользователь" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("upstream", ["", "8.8.8.8", "10.0.0.1%en0", "server.invalid", "fd00::1"])
+def test_serve_refuses_unusable_upstream_as_usage_error(tmp_path, monkeypatch, guest, capsys, upstream):
+    controller_stub(tmp_path, monkeypatch)
+    lab_argv(monkeypatch, policy_file(tmp_path, [DEST]), "serve",
+             *(["--upstream", upstream] if upstream else []))
+    with pytest.raises(SystemExit) as stop:
+        stand.main()
+    assert stop.value.code == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_serve_requires_active_configuration_with_same_rules(tmp_path, monkeypatch, guest):
+    monkeypatch.setattr(stand, "XRAY_PORT", 0)  # никогда не занимаем настоящий 10808
+    state = policy_file(tmp_path, [DEST])
+    controller_stub(tmp_path, monkeypatch, "stale")
+    lab_argv(monkeypatch, state, "serve", "--upstream", "10.0.0.1")
+    with pytest.raises(SystemExit, match="Нет активной конфигурации"):
+        stand.main()
+    seen = []
+    monkeypatch.setattr(stand.Gateway, "serve_forever", lambda self: seen.append(self.session))
+    pins = {str(Path("/bin/sh").resolve()): "codex"}
+    monkeypatch.setenv("LAB_GENERATION", stand.snapshot(proxy_policy.load(state), UID, pins)["generation"])
+    stand.main()
+    assert seen[0].upstream == ("10.0.0.1", 10990) and seen[0].generation == os.environ["LAB_GENERATION"]
+
+
 def packet_check_module(monkeypatch):
     """packet_check запускается скриптом из своего каталога — импортируем так же."""
     monkeypatch.syspath_prepend(str(Path(stand.__file__).parent))
@@ -132,6 +242,52 @@ def test_probe_reports_reply_from_forbidden_peer(monkeypatch):
         packet_check.probe("192.0.2.9", False)
 
 
+class Wire:
+    """Клиентский сокет: ответ приходит указанными кусками."""
+    def __init__(self, chunks):
+        self.chunks = chunks
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def settimeout(self, timeout):
+        pass
+
+    def connect(self, address):
+        pass
+
+    def sendall(self, data):
+        pass
+
+    def recv(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+@pytest.mark.parametrize("chunks, answered", [
+    ([b"srouter-lab-", b"control\n"], True), ([b"srouter-lab-control\n"], True),
+    ([b"srouter-lab-control\nextra"], True), ([b"other reply"], False), ([], False),
+])
+def test_control_reply_is_read_whole(monkeypatch, chunks, answered):
+    """Короткий recv не должен выдать часть ответа за его отсутствие."""
+    packet_check = packet_check_module(monkeypatch)
+    monkeypatch.setattr(packet_check.socket, "socket", lambda *args: Wire(chunks))
+    assert packet_check.send("192.0.2.9", False) is answered
+
+
+@pytest.mark.parametrize("address", ["10.0.0.1%en0", "server.invalid", "8.8.8.8"])
+def test_packet_check_refuses_unusable_address_as_usage_error(monkeypatch, capsys, address):
+    packet_check = packet_check_module(monkeypatch)
+    monkeypatch.setattr(packet_check, "guard", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["packet_check.py", "check", address])
+    with pytest.raises(SystemExit) as stop:
+        packet_check.main()
+    assert stop.value.code == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
 def test_peer_requires_exact_unambiguous_socket():
     row = "p123\nn127.0.0.1:51111->127.0.0.1:10808\n"
     assert stand.peer_pid(row, 51111) == "123"
@@ -144,6 +300,12 @@ class Stream:
     def __init__(self, data):
         self.src = io.BytesIO(data)
         self.writes = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
     def recv(self, size):
         return self.src.read(min(size, 2))
@@ -191,8 +353,8 @@ def test_gateway_rechecks_uid_pid_role_and_generation(tmp_path, monkeypatch):
 
 
 @contextmanager
-def serving(handler):
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler) as server:
+def serving(handler, server_class=socketserver.ThreadingTCPServer, port=0):
+    with server_class(("127.0.0.1", port), handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:
@@ -272,6 +434,74 @@ def test_gateway_outage_and_policy_restore(tmp_path, monkeypatch):
     assert session.authorize(51111, "example.org", 443) is None
     path.write_bytes(original)
     assert session.authorize(51111, "example.org", 443) == "example.org"
+
+
+def test_exchange_does_not_cut_authorized_flow_by_handshake_timeout(monkeypatch):
+    seen = []
+
+    class End:
+        def settimeout(self, value):
+            seen.append(value)
+
+        def recv(self, size):
+            return b""
+
+        def shutdown(self, how):
+            pass
+
+    monkeypatch.setattr(stand.select, "select", lambda sources, *args: (list(sources), [], []))
+    stand.exchange(End(), End())
+    assert seen == [300, 300]
+
+
+def test_gateway_rebinds_while_old_connection_is_in_time_wait():
+    class Close(socketserver.BaseRequestHandler):
+        def handle(self):
+            pass  # сервер закрывает первым: его сокет уходит в TIME_WAIT
+
+    with serving(Close, stand.Gateway) as first:
+        with socket.create_connection(("127.0.0.1", first.server_address[1]), timeout=4) as client:
+            assert client.recv(1) == b""
+        port = first.server_address[1]
+    with serving(Close, stand.Gateway, port) as second:
+        assert second.server_address[1] == port
+
+
+def test_relay_error_is_not_counted_as_deny(tmp_path, monkeypatch, capsys):
+    session = stand.Session(policy_file(tmp_path, []), UID, {}, ("127.0.0.1", 1), "v")
+    session.authorize = lambda port, host, remote_port: "example.org"
+    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: Stream(b""))
+    monkeypatch.setattr(stand, "connect_tunnel", lambda *args: None)
+
+    def broken(*args):
+        raise ConnectionResetError
+
+    monkeypatch.setattr(stand, "exchange", broken)
+    conn = Stream(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n")
+    monkeypatch.setattr(conn, "settimeout", lambda _: None, raising=False)
+    monkeypatch.setattr(conn, "getpeername", lambda: ("127.0.0.1", 51111), raising=False)
+    stand.handle(conn, session)  # авторизованный поток: обрыв реле не роняет обработчик
+    assert "relay" in capsys.readouterr().out
+
+
+def test_gateway_reports_slot_exhaustion(monkeypatch, capsys):
+    monkeypatch.setattr(stand.Gate, "slots", threading.BoundedSemaphore(1))
+    assert stand.Gate.slots.acquire(False)
+    left, right = socket.socketpair()
+    try:
+        with socketserver.TCPServer(("127.0.0.1", 0), stand.Gate) as server:
+            stand.Gate(right, ("127.0.0.1", 1), server)  # 65-е соединение: ответа нет, причина — в журнале
+    finally:
+        left.close()
+        right.close()
+    assert "busy" in capsys.readouterr().out
+
+
+def test_ao_process_gets_its_own_profile(tmp_path):
+    grant = dict(DEST, client="ao")
+    policy = proxy_policy.load(policy_file(tmp_path, [grant]))
+    assert policy.decide(**grant) == {"decision": "allow", "reason": "matched", "rule": 1}
+    assert policy.decide(**dict(grant, client="agent-orchestrator"))["decision"] == "deny"
 
 
 def test_permitted_direct_does_not_hide_unpermitted_sibling(monkeypatch, tmp_path):

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 @main
 struct RulesTests {
@@ -30,7 +31,7 @@ struct RulesTests {
         precondition(allowed("tool-git", "::1", 9850))
         precondition(!allowed("tool-gh", "::1", 9850))
 
-        let clients = ["chromium", "desktop-node", "desktop", "codex-ao", "codex"]
+        let clients = ["chromium", "desktop-node", "desktop", "codex-ao", "codex", "codex-ide", "tool-sandbox", "ao"]
         for client in clients {
             for host in ["192.0.2.2", "2001:db8::1"] {
                 for proto in ["tcp", "udp"] {
@@ -60,7 +61,37 @@ struct RulesTests {
         precondition(role("desktop-helpers", ["--type=renderer", "--type=gpu-process"]) == nil)
         precondition(role("unknown", [], ["codex", "ao"]) == nil)
         precondition(role("tool-git", [], ["codex"]) == "tool-git")
-        precondition(role("ao") == nil)
+        // Аудит: `sandbox` у Rust-бинарника и у codex-ide — отдельная роль, не разрешения desktop.
+        precondition(role("desktop", ["sandbox"]) == "tool-sandbox")
+        precondition(role("codex-ide", ["sandbox"]) == "tool-sandbox")
+        precondition(role("codex-ide") == "codex-ide")
+        // Сам AO без профиля терял все исходящие потоки: сценарий AO на стенде был невоспроизводим.
+        precondition(role("ao") == "ao")
+        let own = LabPolicy.Rule(client: "ao", host: "example.org", via: "xray", port: 443, transport: "tcp")
+        let orchestrator = LabPolicy(uid: plan.uid, binaries: [:], rules: [own], proxyPort: 10808, generation: "test")
+        precondition(orchestrator.permits(profile: "ao", address: "127.0.0.1", port: 10808, transport: "tcp"))
+        precondition(!orchestrator.permits(profile: "codex", address: "127.0.0.1", port: 10808, transport: "tcp"))
+
+        // Парсер argv: двухтокенная форма --listen unix:// — тот же daemon, что и --listen=unix://.
+        precondition(ProcessRole.flags(["app-server", "--listen=unix:/x"]) == ["app-server", "--listen=unix:"])
+        precondition(ProcessRole.flags(["app-server", "--listen", "unix:///x"]) == ["app-server", "--listen=unix:"])
+        precondition(ProcessRole.flags(["app-server", "--listen", "tcp://127.0.0.1:1"]) == ["app-server"])
+        precondition(role("codex", ProcessRole.flags(["app-server", "--listen", "unix:///x"])) == "codex-daemon")
+        precondition(ProcessRole.flags(["app-server", "exec", "sandbox", "daemon"]) == ["app-server"])
+        precondition(ProcessRole.flags(["resume", "app-server"]).isEmpty)
+        precondition(ProcessRole.flags(["--", "app-server"]).isEmpty)
+
+        // Dual-stack: ::ffff:a.b.c.d сопоставляется с IPv4-правилом, остальной IPv6 — как пишется.
+        precondition(LabPolicy.text(.ipv6(IPv6Address("::ffff:192.0.2.2")!)) == "192.0.2.2")
+        precondition(LabPolicy.text(.ipv6(IPv6Address("::ffff:127.0.0.1")!)) == "127.0.0.1")
+        precondition(LabPolicy.text(.ipv6(IPv6Address("2001:DB8::1")!)) == "2001:db8::1")
+        precondition(LabPolicy.text(.ipv4(IPv4Address("192.0.2.2")!)) == "192.0.2.2")
+        let ipv4 = LabPolicy.Rule(client: "desktop-node", host: "192.0.2.2", via: "direct", port: 9443, transport: "tcp")
+        let dual = LabPolicy(uid: plan.uid, binaries: [:], rules: [ipv4], proxyPort: 10808, generation: "test")
+        precondition(dual.permits(profile: "desktop-node", address: "192.0.2.2", port: 9443, transport: "tcp"))
+        precondition(!dual.permits(profile: "desktop-node", address: "::ffff:192.0.2.2", port: 9443, transport: "tcp"))
+        let proxy = LabPolicy.text(.ipv6(IPv6Address("::ffff:127.0.0.1")!))!
+        precondition(plan.permits(profile: "codex-ao", address: proxy, port: 10808, transport: "tcp"))
         print("PolicyLab rules, role boundaries and serialization OK")
     }
 }

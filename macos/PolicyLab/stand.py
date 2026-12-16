@@ -74,15 +74,23 @@ def snapshot(policy, uid, binaries) -> Snapshot:
     return Snapshot(uid=uid, proxyPort=XRAY_PORT, binaries=binaries, rules=rules, generation=generation)
 
 
+def trusted(path):
+    """Доверяем только путям, которыми владеет root без записи для группы и остальных."""
+    return all(p.stat().st_uid == 0 and not p.stat().st_mode & 0o022 for p in (path, *path.parents))
+
+
 def bindings(values):
     result = {}
     for pair in values:
         role, sep, name = pair.partition("=")
-        path = Path(name).resolve(strict=True)
-        if (not sep or not path.is_file() or not os.access(path, os.X_OK)
+        try:
+            path = Path(name).resolve(strict=True)
+        except OSError:
+            path = None
+        if (not sep or path is None or not path.is_file() or not os.access(path, os.X_OK)
                 or str(path) in result or role not in BINARY_KINDS):
             raise ValueError("Некорректная привязка роли")
-        if any(p.stat().st_uid != 0 or p.stat().st_mode & 0o022 for p in (path, *path.parents)):
+        if not trusted(path):
             raise ValueError("Требуются защищённые от записи пути root")
         result[str(path)] = role
     return result
@@ -155,10 +163,16 @@ def connect_tunnel(upstream, host, port):
     read_exact(upstream, n + 2)
 
 
+IDLE = 300  # сек: предел простоя и зависшей записи авторизованного потока
+
+
 def exchange(a, b):
+    # Таймаут рукопожатия не должен резать разрешённый поток на медленном приёмнике.
+    for sock in (a, b):
+        sock.settimeout(IDLE)
     sources = [a, b]
     while sources:
-        available = select.select(sources, [], [], 300)[0]
+        available = select.select(sources, [], [], IDLE)[0]
         if not available:
             return
         for src in available:
@@ -210,7 +224,16 @@ def handle(conn, session):
         connect_tunnel(upstream, approved, port)
         conn.sendall(b"\x05\x00\x00\x01" + bytes(6) if first == b"\x05"
                      else b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        exchange(conn, upstream)
+        try:
+            exchange(conn, upstream)
+        except OSError:
+            # Поток был разрешён: обрыв реле не считается отказом политики в счётчиках отчёта.
+            print("relay: соединение оборвано после разрешения", flush=True)
+
+
+class Gateway(socketserver.ThreadingTCPServer):
+    # Перезапуск шлюза сразу после остановки, пока старые соединения в TIME_WAIT.
+    allow_reuse_address = True
 
 
 class Gate(socketserver.BaseRequestHandler):
@@ -218,6 +241,7 @@ class Gate(socketserver.BaseRequestHandler):
 
     def handle(self):
         if not self.slots.acquire(False):
+            print("busy: лимит одновременных соединений", flush=True)
             return
         try:
             handle(self.request, getattr(self.server, "session"))
@@ -239,9 +263,12 @@ def main():
     if args.action not in ("serve", "enable"):
         print(controller(args.action))
         return
-    policy = proxy_policy.load(args.state)
-    mapping = bindings(args.binary)
-    config = snapshot(policy, args.uid, mapping)
+    try:
+        policy = proxy_policy.load(args.state)
+        mapping = bindings(args.binary)
+        config = snapshot(policy, args.uid, mapping)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
     if any(via == "direct" and port == 10990 for _, _, _, port, via in policy.rules):
         parser.error("Порт тестового Xray зарезервирован для шлюза")
     if args.action == "enable":
@@ -249,13 +276,17 @@ def main():
         return
     if not args.upstream:
         parser.error("Укажите --upstream")
-    address = ipaddress.IPv4Address(args.upstream)
-    if not any(address in ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+    try:
+        address = ipaddress.IPv4Address(args.upstream)
+    except ValueError:
+        address = None
+    if address is None or not any(address in ipaddress.ip_network(net)
+                                  for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
         parser.error("Нужен адрес серверной VM в частной сети")
     expected = f"configured=true generation={config['generation']}"
     if controller("status") != expected:
         raise SystemExit("Нет активной конфигурации с таким набором правил")
-    with socketserver.ThreadingTCPServer(("127.0.0.1", XRAY_PORT), Gate) as server:
+    with Gateway(("127.0.0.1", XRAY_PORT), Gate) as server:
         server.daemon_threads = True
         setattr(server, "session", Session(args.state, args.uid, mapping, (str(address), 10990), config["generation"]))
         server.serve_forever()

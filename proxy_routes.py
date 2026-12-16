@@ -71,10 +71,23 @@ def snapshot():
 
 
 def select_policy(path):
-    """Единый источник исключений для вложенных probe и отчёта doctor --state."""
+    """Единый источник исключений для вложенных probe; загружается один раз за снимок."""
     cache = _current.get()
     if cache is not None:
         cache["policy_path"] = path
+        cache.pop("policy", None)
+
+
+def current_policy():
+    """Все probe одного отчёта видят один список правил, как один снимок сокетов."""
+    cache = _current.get()
+    if cache is None:
+        import proxy_policy
+        return proxy_policy.load(None)
+    if "policy" not in cache:
+        import proxy_policy
+        cache["policy"] = proxy_policy.load(cache.get("policy_path"))
+    return cache["policy"]
 
 
 def sampled():
@@ -404,8 +417,7 @@ def probe(clients, title, *, observed=None):
     has_direct = bool(direct)
     granted = False
     if direct and observed.roles_confirmed:
-        import proxy_policy
-        policy = proxy_policy.load((_current.get() or {}).get("policy_path"))
+        policy = current_policy()
         granted = all(
             policy.socket(observed.processes[conn["pid"]].get("profile"), conn)["decision"] == "allow"
             for conn in direct
@@ -417,7 +429,8 @@ def probe(clients, title, *, observed=None):
         status = "mixed"
     elif found:
         status = "ok" if expected in found else "warn"
-    elif granted and any(c["state"] in ("ESTABLISHED", "UDP") for c in direct):
+    elif granted and not observed.partial and any(c["state"] in ("ESTABLISHED", "UDP") for c in direct):
+        # Обрезанный снимок не доказывает отсутствие обхода: ok — только по полному.
         status = "ok"
     else:
         status = "unknown"

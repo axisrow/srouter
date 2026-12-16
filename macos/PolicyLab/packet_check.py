@@ -18,13 +18,24 @@ PORT = 38961
 PAYLOAD = b"srouter-lab-control\n"
 
 
+def exact(conn):
+    """Контрольное сообщение целиком: короткий recv не считается ни ответом, ни его отсутствием."""
+    data = b""
+    while len(data) < len(PAYLOAD):
+        piece = conn.recv(64)
+        if not piece:
+            break
+        data += piece
+    return data
+
+
 def send(host, udp):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as conn:
         conn.settimeout(4)
         conn.connect((host, PORT))
         conn.sendall(PAYLOAD)
-        return conn.recv(64) == PAYLOAD
+        return exact(conn)[:len(PAYLOAD)] == PAYLOAD
 
 
 def receive(host, udp):
@@ -41,7 +52,7 @@ def receive(host, udp):
             session, _ = sock.accept()
             with session:
                 session.settimeout(3)
-                payload = session.recv(64)
+                payload = exact(session)
                 if payload == PAYLOAD:
                     session.sendall(PAYLOAD)
         if payload != PAYLOAD:
@@ -113,9 +124,14 @@ def main():
     parser.add_argument("--uid", type=int)
     args = parser.parse_args()
     guard()
-    ip = ipaddress.ip_address(args.address)
-    if "%" in args.address or not any(ip in ipaddress.ip_network(net) for net in
-                                     ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "fd00::/8")):
+    if "%" in args.address:
+        parser.error("Нужен адрес серверной ВМ в выделенной сети")
+    try:
+        ip = ipaddress.ip_address(args.address)
+    except ValueError:
+        ip = None
+    if ip is None or not any(ip in ipaddress.ip_network(net) for net in
+                             ("10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "fd00::/8")):
         parser.error("Нужен адрес серверной ВМ в выделенной сети")
     if args.action == "receive":
         receive(str(ip), args.udp)

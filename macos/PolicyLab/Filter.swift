@@ -39,12 +39,8 @@ final class SrouterLabFilter: NEFilterDataProvider {
             log.notice("deny: unverified origin or destination")
             return .drop()
         }
-        let ip: String
-        switch host {
-        case .ipv4(let address): ip = address.debugDescription
-        case .ipv6(let address): ip = address.debugDescription
-        default: return .drop()
-        }
+        // Адрес сокета тем же текстом, что и правило: dual-stack ::ffff:a.b.c.d приводится к IPv4.
+        guard let ip = LabPolicy.text(host) else { return .drop() }
         let transport: String
         switch socket.socketProtocol {
         case IPPROTO_TCP: transport = "tcp"
