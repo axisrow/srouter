@@ -70,6 +70,13 @@ def snapshot():
     return cache["snapshot"]
 
 
+def select_policy(path):
+    """Единый источник исключений для вложенных probe и отчёта doctor --state."""
+    cache = _current.get()
+    if cache is not None:
+        cache["policy_path"] = path
+
+
 def sampled():
     return (_current.get() or {}).get("snapshot")
 
@@ -393,17 +400,29 @@ def probe(clients, title, *, observed=None):
     sockets = observed.sockets(*clients)
     found = {route for route in ("xray", "privoxy")
              if any(conn["state"] == "ESTABLISHED" and conn["path"] == route for conn in sockets)}
-    has_direct = any(conn["path"] == "direct" for conn in sockets)
+    direct = [conn for conn in sockets if conn["path"] == "direct"]
+    has_direct = bool(direct)
+    granted = False
+    if direct and observed.roles_confirmed:
+        import proxy_policy
+        policy = proxy_policy.load((_current.get() or {}).get("policy_path"))
+        granted = all(
+            policy.socket(observed.processes[conn["pid"]].get("profile"), conn)["decision"] == "allow"
+            for conn in direct
+        )
+        has_direct = not granted
     if has_direct:
         status = "mixed" if found else "down"
     elif len(found) > 1:
         status = "mixed"
     elif found:
         status = "ok" if expected in found else "warn"
+    elif granted and any(c["state"] in ("ESTABLISHED", "UDP") for c in direct):
+        status = "ok"
     else:
         status = "unknown"
     names = {"xray": f"Xray {XRAY_PORT}", "privoxy": f"Privoxy {PRIVOXY_PORT}",
-             "direct": "напрямую (direct)"}
+             "direct": "прямой выход разрешён правилом" if granted else "напрямую (direct)"}
     details = []
     for path, label in names.items():
         for state in ("ESTABLISHED", "SYN_SENT", "UDP"):

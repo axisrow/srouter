@@ -73,9 +73,24 @@ def _domain(host):
 def _key(client, host, protocol, port, via):
     if not isinstance(client, str) or client not in PROFILES:
         return None
-    if type(port) is not int or not 1 <= port <= 65535 or protocol != "tcp":
+    if type(port) is not int or not 1 <= port <= 65535:
         return None
-    if via == "local":
+    if protocol != "tcp" and not (via == "direct" and protocol == "udp"):
+        return None
+    if via == "direct":
+        # Только конкретный IP. DNS для прямого исключения не нужен.
+        if not isinstance(host, str) or "%" in host:
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return None
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+            return None
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return None
+        host = str(ip)
+    elif via == "local":
         if host not in ("127.0.0.1", "::1") or port in (XRAY_PORT, PRIVOXY_PORT):
             return None
     elif via == "xray":
@@ -112,7 +127,12 @@ class Policy:
     def socket(self, client, connection):
         path = connection.get("path")
         protocol = connection.get("protocol")
-        if path in ("direct", "private") or connection.get("outbound") == "direct":
+        if path in ("direct", "private"):
+            result = self.decide(client=client, host=connection.get("peer"), port=connection.get("port"),
+                                 protocol=protocol, via="direct")
+            return result if result["decision"] == "allow" else _deny("direct_forbidden")
+        if connection.get("outbound") == "direct":
+            # Право на прямой сокет не разрешает выход в обход туннеля внутри Xray.
             return _deny("direct_forbidden")
         if not isinstance(client, str) or client not in PROFILES:
             return _deny("unknown_client")
