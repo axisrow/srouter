@@ -201,7 +201,10 @@ def _render_codex_wrapper(template_text, proxy_url):
     прокси/NO_PROXY; для App выводятся обе производные формы того же входа: Chromium (socks5:// —
     не понимает socks5h) и HTTP-плечо для Node/Rust (https-настройка НЕ понижается до http).
     Чистая функция — parity-гвард портов гоняет её на дефолте."""
+    parts = urlparse(proxy_url)
     return (template_text
+            .replace("__SROUTER_APP_PROXY_HOST__", parts.hostname or "")
+            .replace("__SROUTER_APP_PROXY_PORT__", parts.netloc.rpartition(":")[2])
             .replace("__SROUTER_CODEX_PROXY_URL__", proxy_url)
             .replace("__SROUTER_CODEX_APP_CHROMIUM_PROXY_URL__", _chromium_proxy_url(proxy_url))
             .replace("__SROUTER_CODEX_APP_HTTP_PROXY_URL__", _http_proxy_form(proxy_url))
