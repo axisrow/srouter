@@ -715,6 +715,8 @@ srouter doctor
 Источник показывает, где искать настройку. Фактический маршрут определяют
 сокеты. Например, `desktop-node` и `tool-node_repl` могут работать одновременно
 по разным маршрутам. При прямой попытке watchdog указывает профиль и состояние.
+Соединение самого AO попадает в инвентарь, но тревогой обхода не считается:
+без `scmProxyUrl` его трафик к SCM идёт напрямую (#199, #473).
 Соединение с прокси само по себе не подтверждает доставку. Проверки в одном
 отчёте используют один снимок правил. Неподтверждённая роль не получает разрешений.
 Вне AO у `exec-server` нет самостоятельного разрешённого профиля.
@@ -1465,7 +1467,9 @@ proxy-free environment.
 Run `srouter proxy-policy inventory` to see each profile's configuration source,
 process count, observed socket paths and decisions. The report excludes raw
 arguments, addresses and environment values. Unconfirmed roles cannot authorize
-connections. An exec-server without a confirmed AO parent has no grant.
+connections. An exec-server without a confirmed AO parent has no grant. Sockets
+of AO itself are listed but never raise the bypass alarm: without `scmProxyUrl`
+its SCM traffic goes direct (#199, #473).
 
 Audit only. Run `srouter proxy-policy candidates` to review possible destinations
 and `srouter proxy-policy check` to validate the manually selected rules in

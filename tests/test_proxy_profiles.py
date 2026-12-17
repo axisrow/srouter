@@ -121,3 +121,30 @@ def test_watchdog_identifies_the_actual_tool(monkeypatch):
     assert report["status"] == "degraded"
     assert any("tool-node_repl PID 100 SYN_SENT" in check.get("detail", "")
                for check in report["checks"] if not check.get("info") and not check["ok"])
+
+
+@pytest.mark.parametrize("kind,flags,profile", [
+    (kind, flags, profile) for kind, modes in proxy_profiles.ROLES.items() for flags, profile in modes.items()
+])
+def test_audit_resolves_every_catalog_entry(kind, flags, profile):
+    """Фильтр проверяет каждую запись каталога в Swift; аудит читает тот же каталог."""
+    assert proxy_profiles.resolve("codex" if kind == "codex-ao" else kind, flags.split(),
+                                  ao=kind == "codex-ao") == profile
+
+
+def test_ao_own_direct_socket_is_reported_without_bypass_alarm(monkeypatch):
+    """AO без scmProxyUrl ходит в SCM напрямую (#199, #473): собственный сокет AO — не обход туннеля."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    tool = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    own = "ao 10 user 9u IPv4 TCP 192.0.2.1:55555->203.0.113.9:443 (ESTABLISHED)\n"
+    _sample(monkeypatch, own + DIRECT, f"10 1 /bin/ao\n100 1 {tool}\n", f"10 /bin/ao\n100 {tool}\n")
+    report = health.check_all()
+    failed = [check["name"] + " · " + check["detail"] for check in report["checks"]
+              if not check.get("info") and not check["ok"]]
+    assert any("tool-node_repl PID 100 SYN_SENT" in line for line in failed)  # инструмент клиента — как раньше
+    assert not any("Agent Orchestrator" in line for line in failed)
+    rows = {row["id"]: row for row in report["routes"]}
+    assert rows["ao"]["policy"]["bypass"] == [] and not rows["ao"]["mismatch"]
+    assert report["proxy_policy"]["profiles"]["ao"]["decisions"] == {"direct_forbidden": 1}

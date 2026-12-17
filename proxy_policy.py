@@ -179,6 +179,9 @@ def audit(rows, *, policy, confirmed):
     for row in rows:
         decisions = []
         bypass = set()
+        # Обход туннеля — прямой сокет клиента или его инструмента. Сам AO так не работает:
+        # без scmProxyUrl его SCM-трафик идёт напрямую (#199, #473) и тревогой не считается.
+        protected = row["id"] in CLIENTS or row["id"] == "tools"
         for process in row["processes"]:
             if "profile" not in process:
                 continue
@@ -193,9 +196,9 @@ def audit(rows, *, policy, confirmed):
                 decisions.append(verdict["decision"])
                 # direct_forbidden покрывает public direct, частные IPv4/IPv6 и выход мимо
                 # туннеля — ровно те попытки, что policy.socket запретил как прямой обход.
-                if verdict["reason"] == "direct_forbidden":
+                if verdict["reason"] == "direct_forbidden" and protected:
                     bypass.add(f"{profile} PID {process['pid']} {connection['state']}")
-        if row["id"] in CLIENTS or row["id"] == "tools" or decisions:
+        if protected or decisions:
             row["policy"] = {**policy.summary(), "denied": decisions.count("deny"),
                              "allowed": decisions.count("allow"), "bypass": sorted(bypass)}
             if bypass:
