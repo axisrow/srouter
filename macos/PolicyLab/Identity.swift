@@ -61,8 +61,8 @@ func classify(_ pid: pid_t, policy: LabPolicy, expectedPath: String? = nil) -> S
         if current == pid && ["codex", "codex-ide", "desktop", "desktop-helpers", "browser"].contains(kind) {
             guard let arguments = roleFlags(current) else { return nil }
             flags = arguments
-            if kind == "desktop" && arguments.contains("app-server") {
-                guard let parent = path(pid_t(info.pbi_ppid)), !parent.contains("/cua_node/bin/") else { return nil }
+            if ProcessRole.toolLaunch(kind: kind, flags: arguments, parent: path(pid_t(info.pbi_ppid))) {
+                return nil
             }
         }
         lineage.append(ProcessRole(binary: kind, flags: flags))

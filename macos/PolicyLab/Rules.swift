@@ -97,6 +97,13 @@ struct ProcessRole {
         return flags
     }
 
+    /// `app-server`, запущенный инструментом из cua_node, — не сервер desktop и не IDE: аудит даёт unknown.
+    /// Непрочитанный родитель роль тоже не подтверждает.
+    static func toolLaunch(kind: String, flags: Set<String>, parent: String?) -> Bool {
+        guard ["desktop", "codex-ide"].contains(kind), flags.contains("app-server") else { return false }
+        return parent?.contains("/cua_node/bin/") != false
+    }
+
     // leaf первым. Доверяем только закреплённым исполняемым файлам.
     static func profile(_ lineage: [ProcessRole]) -> String? {
         guard let leaf = lineage.first else { return nil }

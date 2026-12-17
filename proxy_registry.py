@@ -428,7 +428,9 @@ def route_summary(row):
                 verdict = conn.get("policy")
                 if verdict:
                     reason = f"#{verdict['rule']}" if verdict["rule"] else verdict["reason"]
-                    outcomes.add(f"{process['profile']} {verdict['decision']} {reason}")
+                    # Вердикт посчитан для профиля с учётом подтверждения роли, а не для сырой роли.
+                    outcomes.add(f"{process.get('policy_profile', process['profile'])} "
+                                 f"{verdict['decision']} {reason}")
         test += " · audit " + (", ".join(sorted(outcomes)) or policy["status"])
     return (f"{row['title']} [{row['runtime'].upper()}] {row['expected']} ({configured}) → {actual}"
             f" · {row['outbound']} · {row['delivery']} {row['delivery_source']}{test}").rstrip()

@@ -1,4 +1,4 @@
-"""One policy and one role per observed process, even with multiple clients in one app."""
+"""Одна политика и одна роль на наблюдаемый процесс, даже когда в одном приложении несколько клиентов."""
 import json
 
 import pytest
@@ -10,7 +10,7 @@ import proxy_registry
 import proxy_routes
 import srouter_cli
 from test_proxy_policy import GRANT, _state
-from test_proxy_routes import ARGS, DIRECT, PROCESSES, SOCKS, _sample
+from test_proxy_routes import ARGS, DIRECT, PROCESSES, RUST, SOCKS, _sample
 from test_health import _all_up_monkey
 
 
@@ -111,6 +111,35 @@ def test_unconfirmed_role_cannot_authorize_tunnel(monkeypatch, tmp_path):
     assert report["profiles"]["unknown"]["decisions"] == {"unknown_client": 1}
 
 
+def test_route_summary_names_the_profile_the_verdict_was_computed_for(monkeypatch, tmp_path):
+    """Строка отчёта подписывает вердикт тем профилем, для которого он посчитан, — как и bypass."""
+    _sample(monkeypatch, DIRECT)
+    snap = proxy_routes.snapshot()
+    snap.roles_confirmed = False
+    snap.partial = True
+    rows = proxy_registry.audit_rows(snap, policy_path=_state(tmp_path, [GRANT]))
+    desktop = next(row for row in rows if row["id"] == "desktop")
+    assert desktop["policy"]["bypass"] == ["unknown PID 100 SYN_SENT"]
+    summary = proxy_registry.route_summary(desktop)
+    assert "audit unknown deny direct_forbidden" in summary and "desktop deny" not in summary
+
+
+def test_app_binary_and_ide_keep_their_own_role(monkeypatch):
+    """Исполняемый файл приложения и IDE не получают профиль CLI или обычного сервера:
+    exec и resume не меняют их роль, app-server под родителем cua_node остаётся неизвестной ролью."""
+    cli = "/usr/local/bin/codex"
+    node = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
+    processes = (f"25 1 /Applications/Cursor.app/Contents/MacOS/Cursor\n26 25 {cli}\n27 25 {cli}\n"
+                 f"60 1 {node}\n61 60 {RUST}\n62 1 {RUST}\n")
+    args = f"26 {cli} exec\n27 {cli} app-server\n61 {RUST} app-server\n62 {RUST} resume\n"
+    _sample(monkeypatch, "", processes, args)
+    observed = proxy_routes.snapshot()
+    assert [(observed.processes[pid]["client"], observed.processes[pid]["profile"])
+            for pid in ("26", "27", "61", "62")] == [
+        ("codex-ide", "codex-ide"), ("codex-ide", "codex-ide"), ("codex-server", "unknown"),
+        ("desktop", "desktop")]
+
+
 def test_watchdog_identifies_the_actual_tool(monkeypatch):
     probe = health._codex_app_proxy_check
     _all_up_monkey(monkeypatch)
@@ -148,3 +177,38 @@ def test_ao_own_direct_socket_is_reported_without_bypass_alarm(monkeypatch):
     rows = {row["id"]: row for row in report["routes"]}
     assert rows["ao"]["policy"]["bypass"] == [] and not rows["ao"]["mismatch"]
     assert report["proxy_policy"]["profiles"]["ao"]["decisions"] == {"direct_forbidden": 1}
+
+
+def test_client_tool_in_its_own_row_still_raises_bypass(monkeypatch):
+    """Инструмент клиента лежит в строке своего типа (git, gh, go, ssh), а не в tools:
+    его прямой сокет — обход туннеля, как и раньше. Исключение только одно — сам AO."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    monkeypatch.setattr(proxy_registry.git_proxy, "status",
+                        lambda: {"enabled": False, "state": "off", "proxy": ""})
+    own = "ao 10 user 9u IPv4 TCP 192.0.2.1:55555->203.0.113.9:443 (ESTABLISHED)\n"
+    child = "git 200 user 5u IPv4 TCP 192.0.2.1:55556->203.0.113.9:443 (SYN_SENT)\n"
+    _sample(monkeypatch, own + child, "10 1 /bin/ao\n100 1 /bin/codex\n200 100 /usr/bin/git\n",
+            "10 /bin/ao\n100 /bin/codex\n200 /usr/bin/git\n")
+    report = health.check_all()
+    failed = [check["name"] + " · " + check["detail"] for check in report["checks"]
+              if not check.get("info") and not check["ok"]]
+    assert "proxy-policy (git → github) · Прямой выход · tool-git PID 200 SYN_SENT" in failed
+    assert not any("Agent Orchestrator" in line for line in failed)
+    rows = {row["id"]: row for row in report["routes"]}
+    assert rows["git"]["mismatch"] and rows["ao"]["policy"]["bypass"] == []
+
+
+def test_ide_app_server_started_by_a_cua_tool_has_no_confirmed_role(monkeypatch):
+    """Паритет с фильтром (ProcessRole.toolLaunch): app-server бинарника IDE (маркер IDE в его собственном
+    пути — так его закрепляет стенд), запущенный инструментом из cua_node, роли не подтверждает —
+    как и app-server Rust-бинарника. Запущенный самой IDE — подтверждает."""
+    ide = "/Applications/Visual Studio Code.app/Contents/Resources/app/extensions/openai.chatgpt/bin/codex"
+    node = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
+    code = "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+    _sample(monkeypatch, "", f"25 1 {code}\n26 25 {ide}\n60 1 {node}\n61 60 {ide}\n",
+            f"26 {ide} app-server\n61 {ide} app-server\n")
+    observed = proxy_routes.snapshot()
+    assert [(observed.processes[pid]["client"], observed.processes[pid]["profile"])
+            for pid in ("26", "61")] == [("codex-ide", "codex-ide"), ("codex-server", "unknown")]

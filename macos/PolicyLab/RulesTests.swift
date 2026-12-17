@@ -97,6 +97,16 @@ struct RulesTests {
         precondition(role("codex", ["app-server", "sandbox"], ["ao"]) == nil)
         precondition(role("tool-fake") == nil)
         precondition(role("tool-node_repl", [], ["desktop"]) == "tool-node_repl")
+        // Аудит и фильтр сходятся: app-server, запущенный инструментом из cua_node, не подтверждает
+        // роль ни Rust-бинарника, ни IDE. Обычный codex app-server и запуск без этого флага — подтверждает.
+        let cua = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
+        precondition(ProcessRole.toolLaunch(kind: "desktop", flags: ["app-server"], parent: cua))
+        precondition(ProcessRole.toolLaunch(kind: "codex-ide", flags: ["app-server"], parent: cua))
+        precondition(ProcessRole.toolLaunch(kind: "codex-ide", flags: ["app-server"], parent: nil))
+        precondition(!ProcessRole.toolLaunch(kind: "desktop", flags: ["app-server"],
+                                             parent: "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"))
+        precondition(!ProcessRole.toolLaunch(kind: "codex-ide", flags: ["exec-server"], parent: cua))
+        precondition(!ProcessRole.toolLaunch(kind: "codex", flags: ["app-server"], parent: cua))
         for (kind, modes) in profileCatalog {
             for (flags, client) in modes {
                 let arguments = flags.split(separator: " ").map(String.init)
