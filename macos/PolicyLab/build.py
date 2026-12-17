@@ -37,7 +37,8 @@ def compile_catalog(cache):
 def test_rules(cache):
     out = cache / "rules-test"
     run(["/usr/bin/xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(cache),
-         str(cache / "Catalog.swift"), str(ROOT / "Rules.swift"), str(ROOT / "RulesTests.swift"), "-o", str(out)])
+         str(cache / "Catalog.swift"), str(ROOT / "Rules.swift"), str(ROOT / "FilterSetup.swift"),
+         str(ROOT / "RulesTests.swift"), "-o", str(out)])
     print(run([str(out)]).decode().strip())
 
 
@@ -60,7 +61,7 @@ def make_bundle(bundle, identifier, binary, main, cache, service=None):
         plist["NSSystemExtensionUsageDescription"] = "Фильтр тестового пользователя srouter в macOS VM."
         plist["LSUIElement"] = True
     write_plist(contents / "Info.plist", plist)
-    sources = ["Rules.swift", "Identity.swift", main]
+    sources = ["Rules.swift", "Identity.swift", main] + ([] if service else ["FilterSetup.swift"])
     if service:
         sources.append("Filter.swift")
     run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",

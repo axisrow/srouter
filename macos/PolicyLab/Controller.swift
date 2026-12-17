@@ -28,6 +28,42 @@ private final class Activation: NSObject, OSSystemExtensionRequestDelegate {
     }
 }
 
+/// Настоящие настройки фильтра для логики включения.
+private final class SystemStore: FilterStore {
+    private let manager = NEFilterManager.shared()
+
+    var enabled: Bool {
+        get { manager.isEnabled }
+        set { manager.isEnabled = newValue }
+    }
+
+    var record: FilterRecord? {
+        get {
+            guard let config = manager.providerConfiguration else { return nil }
+            return FilterRecord(extensionID: config.filterDataProviderBundleIdentifier ?? "",
+                                sockets: config.filterSockets,
+                                policy: config.vendorConfiguration?["policy"] as? Data ?? Data())
+        }
+        set {
+            guard let newValue else {
+                manager.providerConfiguration = nil
+                return
+            }
+            let config = NEFilterProviderConfiguration()
+            config.filterSockets = newValue.sockets
+            config.filterPackets = false
+            config.filterDataProviderBundleIdentifier = newValue.extensionID
+            config.vendorConfiguration = ["policy": newValue.policy]
+            manager.providerConfiguration = config
+            manager.localizedDescription = "srouter PolicyLab"
+        }
+    }
+
+    func load(_ done: @escaping (Error?) -> Void) { manager.loadFromPreferences { done($0) } }
+    func save(_ done: @escaping (Error?) -> Void) { manager.saveToPreferences { done($0) } }
+    func remove(_ done: @escaping (Error?) -> Void) { manager.removeFromPreferences { done($0) } }
+}
+
 @main
 struct Controller {
     private static let delegate = Activation()
@@ -46,24 +82,22 @@ struct Controller {
             OSSystemExtensionManager.shared.submitRequest(req)
             dispatchMain()
         }
-        let manager = NEFilterManager.shared()
-        manager.loadFromPreferences { error in
+        let store = SystemStore()
+        store.load { error in
             if let error { fail(error.localizedDescription) }
-            let saved = manager.providerConfiguration
-            if let saved, saved.filterDataProviderBundleIdentifier != extensionID {
+            let saved = store.record
+            if let saved, saved.extensionID != extensionID {
                 fail("Обнаружена чужая конфигурация. Изменения отменены.")
             }
             if command == "status" {
-                let snapshot = saved?.vendorConfiguration?["policy"] as? Data
-                let current = snapshot.flatMap { try? JSONDecoder().decode(LabPolicy.self, from: $0) }
+                let current = try? JSONDecoder().decode(LabPolicy.self, from: saved?.policy ?? Data())
                 let generation = current.flatMap { $0.isValid ? $0.generation : nil }
-                print("configured=\(manager.isEnabled) generation=\(generation ?? "-")")
+                print("configured=\(store.enabled) generation=\(generation ?? "-")")
                 exit(0)
             }
             if command == "profile" {
-                guard args.count == 3, let pid = pid_t(args[1]), pid > 1, manager.isEnabled,
-                      let bytes = saved?.vendorConfiguration?["policy"] as? Data,
-                      let active = try? JSONDecoder().decode(LabPolicy.self, from: bytes),
+                guard args.count == 3, let pid = pid_t(args[1]), pid > 1, store.enabled,
+                      let active = try? JSONDecoder().decode(LabPolicy.self, from: saved?.policy ?? Data()),
                       active.isValid, active.generation == args[2],
                       let role = classify(pid, policy: active)
                 else { fail("Не подтверждены источник или версия политики.") }
@@ -72,55 +106,19 @@ struct Controller {
             }
             if command == "disable" {
                 guard saved != nil else { exit(0) }
-                manager.removeFromPreferences { error in
-                    if let error { fail(error.localizedDescription) }
-                    manager.loadFromPreferences { error in
-                        if let error { fail(error.localizedDescription) }
-                        guard !manager.isEnabled, manager.providerConfiguration == nil else {
-                            fail("Снятие фильтра не подтверждено. Проверьте status.")
-                        }
-                        print("Конфигурация фильтра снята.")
-                        exit(0)
-                    }
+                FilterSetup.restore(store, to: (false, nil), unconfirmed: "Снятие фильтра не подтверждено") { reason in
+                    if let reason { fail(reason) }
+                    print("Конфигурация фильтра снята.")
+                    exit(0)
                 }
                 return
             }
-            guard command == "enable", !manager.isEnabled, saved == nil else {
-                fail("Укажите install, enable, status, disable или remove. Перед заменой снимите прежний фильтр.")
-            }
-            let data = FileHandle.standardInput.readDataToEndOfFile()
-            guard let plan = try? JSONDecoder().decode(LabPolicy.self, from: data),
-                  plan.uid >= 501, plan.uid != getuid(), plan.proxyPort == 10808,
-                  plan.isValid else {
-                fail("Нужен проверенный план для отдельного тестового пользователя.")
-            }
-            let config = NEFilterProviderConfiguration()
-            config.filterSockets = true
-            config.filterPackets = false
-            config.filterDataProviderBundleIdentifier = extensionID
-            config.vendorConfiguration = ["policy": data]
-            manager.providerConfiguration = config
-            manager.localizedDescription = "srouter PolicyLab"
-            manager.isEnabled = true
-            manager.saveToPreferences { error in
-                if let error { fail(error.localizedDescription) }
-                manager.loadFromPreferences { error in
-                    if let error { fail("Не удалось проверить сохранение: " + error.localizedDescription) }
-                    guard let readback = manager.providerConfiguration,
-                          readback.filterDataProviderBundleIdentifier == extensionID,
-                          let bytes = readback.vendorConfiguration?["policy"] as? Data, bytes == data else {
-                        fail("Прочитана другая конфигурация. Не перезаписываем её. Проверьте status.")
-                    }
-                    guard manager.isEnabled && readback.filterSockets else {
-                        manager.removeFromPreferences { error in
-                            if let error { fail("Откат не подтверждён: " + error.localizedDescription) }
-                            fail("Включение не подтверждено. Новая запись удалена.")
-                        }
-                        return
-                    }
-                    print("Настройки сохранены и прочитаны обратно. Проверьте трафик на стенде.")
-                    exit(0)
-                }
+            guard command == "enable" else { fail("Укажите install, enable, status, disable или remove.") }
+            FilterSetup.enable(read: { FileHandle.standardInput.readDataToEndOfFile() }, extensionID: extensionID,
+                               operatorUID: getuid(), in: store) { outcome in
+                if !outcome.ok { fail(outcome.message) }
+                print(outcome.message)
+                exit(0)
             }
         }
         dispatchMain()

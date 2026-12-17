@@ -147,6 +147,150 @@ struct RulesTests {
                 }
             }
         }
-        print("PolicyLab rules, role boundaries and serialization OK")
+        try setup()
+        print("PolicyLab rules, role boundaries, rollback and serialization OK")
+    }
+
+    /// Контроллер: сохранённая конфигурация не перезаписывается, включение и откат подтверждаются чтением.
+    static func setup() throws {
+        let grants = [
+            LabPolicy.Rule(client: "tool-node_repl", host: "example.org", via: "xray", port: 443, transport: "tcp")
+        ]
+        let pins = ["/lab/node_repl": "tool-node_repl"]
+        func snapshot(catalog: String = catalogVersion, uid: uid_t = 59001) throws -> Data {
+            var plan = LabPolicy(uid: uid, binaries: pins, rules: grants, proxyPort: 10808, generation: "test")
+            plan.catalog = catalog
+            return try JSONEncoder().encode(plan)
+        }
+        let input = try snapshot()
+        let own = FilterRecord(extensionID: "lab.filter", sockets: true, policy: input)
+        // Одна попытка включения даёт ровно один исход.
+        func attempt(_ store: MemoryStore, _ plan: Data = input) -> FilterSetup.Outcome {
+            var outcomes = [FilterSetup.Outcome]()
+            FilterSetup.enable(read: { plan }, extensionID: own.extensionID, operatorUID: getuid(), in: store) {
+                outcomes.append($0)
+            }
+            precondition(outcomes.count == 1)
+            return outcomes[0]
+        }
+        func occupied(_ record: FilterRecord?, enabled: Bool = false) -> MemoryStore {
+            let store = MemoryStore()
+            store.record = record
+            store.enabled = enabled
+            store.save { _ in }
+            return store
+        }
+        let foreign = FilterRecord(extensionID: "other.filter", sockets: true, policy: input)
+
+        // Любая сохранённая конфигурация — своя выключенная, своя включённая, чужая — остаётся без изменений.
+        let busy = FilterSetup.Outcome(false, "Перед заменой снимите прежний фильтр.")
+        for store in [occupied(own), occupied(own, enabled: true), occupied(foreign)] {
+            let before = store.bytes
+            precondition(attempt(store) == busy)
+            precondition(store.saves == 1 && store.removals == 0 && store.bytes == before)
+        }
+        // Отказ по занятой конфигурации не ждёт stdin.
+        var reads = 0
+        var outcomes = [FilterSetup.Outcome]()
+        FilterSetup.enable(read: { reads += 1; return input }, extensionID: own.extensionID, operatorUID: getuid(),
+                           in: occupied(own)) { outcomes.append($0) }
+        precondition(reads == 0 && outcomes.count == 1 && outcomes[0] == busy)
+        // Непригодный план: устаревший каталог, служебный UID, UID самого оператора. Записи нет.
+        let rejected = FilterSetup.Outcome(false, "Нужен проверенный план для отдельного тестового пользователя.")
+        for plan in try [snapshot(catalog: "old"), snapshot(uid: 500), snapshot(uid: getuid())] {
+            let empty = MemoryStore()
+            precondition(attempt(empty, plan) == rejected && empty.saves == 0 && empty.bytes.isEmpty)
+        }
+        // Подтверждённое включение: обратно прочитаны те же байты снимка.
+        let confirmed = MemoryStore()
+        let success = FilterSetup.Outcome(true, "Настройки сохранены и прочитаны обратно. Проверьте трафик на стенде.")
+        precondition(attempt(confirmed) == success)
+        precondition(confirmed.enabled && confirmed.record == own && confirmed.saves == 1 && confirmed.removals == 0)
+
+        // Неподтверждённое включение: своя запись снята, настройки вернулись к исходным байтам.
+        let rolledBack = FilterSetup.Outcome(false, "Включение не подтверждено. Новая запись удалена.")
+        let off = MemoryStore()
+        let original = off.bytes
+        off.enableSticks = false
+        precondition(attempt(off) == rolledBack)
+        precondition(off.saves == 1 && off.removals == 1 && off.bytes == original && !off.enabled && off.record == nil)
+        let noSockets = MemoryStore()
+        noSockets.written = { state in
+            MemoryStore.State(enabled: state.enabled,
+                              record: FilterRecord(extensionID: own.extensionID, sockets: false, policy: own.policy))
+        }
+        precondition(attempt(noSockets) == rolledBack && noSockets.bytes == original)
+        // Система не сняла запись: оператор получает «не подтверждён», а не «удалена».
+        let stuck = MemoryStore()
+        stuck.enableSticks = false
+        stuck.removeSticks = false
+        precondition(attempt(stuck) == (false, "Откат не подтверждён. Проверьте status."))
+        precondition(stuck.removals == 1 && stuck.record == own)
+        let broken = MemoryStore()
+        broken.enableSticks = false
+        broken.removeError = NSError(domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "система отказала"])
+        precondition(attempt(broken) == (false, "Откат не подтверждён: система отказала"))
+        // Прочитана другая запись — чужой снимок или чужое расширение: она не изменяется.
+        let kept = FilterSetup.Outcome(false, "Прочитана другая конфигурация. Не перезаписываем её. Проверьте status.")
+        let replaced = FilterRecord(extensionID: own.extensionID, sockets: true, policy: try snapshot(uid: 59002))
+        for other in [replaced, foreign] {
+            let store = MemoryStore()
+            store.written = { _ in MemoryStore.State(enabled: true, record: other) }
+            precondition(attempt(store) == kept && store.removals == 0 && store.record == other)
+        }
+        // Снятие фильтра — той же проверкой чтением.
+        let cleared = "Снятие фильтра не подтверждено"
+        let disabled = occupied(own, enabled: true)
+        var reasons = [String?]()
+        FilterSetup.restore(disabled, to: (false, nil), unconfirmed: cleared) { reasons.append($0) }
+        precondition(reasons == [nil] && disabled.bytes.isEmpty && !disabled.enabled)
+        let live = occupied(own, enabled: true)
+        live.removeSticks = false
+        reasons = []
+        FilterSetup.restore(live, to: (false, nil), unconfirmed: cleared) { reasons.append($0) }
+        precondition(reasons == ["\(cleared). Проверьте status."] && live.record == own)
+    }
+}
+
+/// Настройки в проверке — байты: сохранение кодирует состояние, чтение декодирует, как у системы.
+final class MemoryStore: FilterStore {
+    struct State: Codable {
+        var enabled: Bool
+        var record: FilterRecord?
+    }
+
+    var bytes = Data()  // пустые настройки
+    var enabled = false
+    var record: FilterRecord?
+    private(set) var saves = 0
+    private(set) var removals = 0
+    /// Поведение системы: включение не подтверждено, снятие записи не действует.
+    var enableSticks = true, removeSticks = true
+    var written: ((State) -> State)?
+    var removeError: Error?
+
+    func load(_ done: @escaping (Error?) -> Void) {
+        enabled = false
+        record = nil
+        if let state = try? JSONDecoder().decode(State.self, from: bytes) {
+            enabled = state.enabled
+            record = state.record
+        }
+        done(nil)
+    }
+
+    func save(_ done: @escaping (Error?) -> Void) {
+        saves += 1
+        var state = State(enabled: enabled && enableSticks, record: record)
+        if let written { state = written(state) }
+        bytes = try! JSONEncoder().encode(state)
+        done(nil)
+    }
+
+    func remove(_ done: @escaping (Error?) -> Void) {
+        removals += 1
+        if let removeError { return done(removeError) }
+        if removeSticks { bytes = Data() }
+        done(nil)
     }
 }
