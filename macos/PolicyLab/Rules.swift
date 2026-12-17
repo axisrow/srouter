@@ -63,6 +63,20 @@ struct LabPolicy: Codable, Equatable {
     }
 }
 
+extension LabPolicy {
+    /// Снимок без версии каталога старше каталога. Он читается недействующим: фильтр стартует
+    /// с пустыми правилами, а не падает, оставляя потоки тестового пользователя без фильтра.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        uid = try values.decode(uid_t.self, forKey: .uid)
+        binaries = try values.decode([String: String].self, forKey: .binaries)
+        rules = try values.decode([Rule].self, forKey: .rules)
+        proxyPort = try values.decode(UInt16.self, forKey: .proxyPort)
+        generation = try values.decode(String.self, forKey: .generation)
+        catalog = try values.decodeIfPresent(String.self, forKey: .catalog) ?? ""
+    }
+}
+
 struct ProcessRole {
     let binary: String
     let flags: Set<String>

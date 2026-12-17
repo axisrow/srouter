@@ -109,6 +109,12 @@ struct RulesTests {
         stale.catalog = "old"
         precondition(!stale.isValid)
         precondition(!stale.permits(profile: "desktop-node", address: "192.0.2.2", port: 9443, transport: "tcp"))
+        // Снимок без версии каталога старше самого каталога: действующим он быть не может.
+        var unversioned = try JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as! [String: Any]
+        unversioned.removeValue(forKey: "catalog")
+        let legacy = try JSONDecoder().decode(LabPolicy.self, from: JSONSerialization.data(withJSONObject: unversioned))
+        precondition(!legacy.isValid)
+        precondition(!legacy.permits(profile: "codex-ao", address: "127.0.0.1", port: 10808, transport: "tcp"))
         let pins = ["/lab/node_repl": "tool-node_repl", "/lab/codex": "codex"]
         func valid(_ rules: [LabPolicy.Rule], _ binaries: [String: String]) -> Bool {
             LabPolicy(uid: plan.uid, binaries: binaries, rules: rules, proxyPort: plan.proxyPort,
