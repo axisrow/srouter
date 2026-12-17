@@ -378,7 +378,10 @@ def _workspace_result(observed):
 
 
 def audit_rows(observed, *, probe=False, checks=None, policy_path=None):
-    """Один контракт для doctor, /health, watchdog и панели."""
+    """Один контракт для doctor, /health, watchdog и панели.
+
+    Вложенные probe строк видят тот же снимок и тот же файл правил, что и аудит.
+    """
     with proxy_routes.audit_session(observed):
         policy = proxy_routes.select_policy(policy_path)
         rows = [_row(spec, probe, checks or {}, observed) for spec in CONSUMERS]
