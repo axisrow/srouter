@@ -267,17 +267,26 @@ def _assign_profiles(processes, parents, commands, markers):
 
 
 class Snapshot:
+    def _read(self, cmd):
+        result = sys_probe.run(cmd, timeout=3)
+        # rc=None без таймаута означает отказ запуска, а не успешную пустую выборку.
+        if result.get("rc") is None and not result.get("timeout"):
+            self.launch_failed = self.partial = True
+            self.error = self.error or f"Не удалось запустить {os.path.basename(cmd[0])}"
+        return result
+
     def __init__(self):
         self.processes = {}
         self.connections = []
         self.error = ""
+        self.launch_failed = False
         self.app_proxy_flag = False
         self.ps_ok = False
         self.partial = False
         self.roles_confirmed = False
-        result = sys_probe.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], timeout=3)
-        if result.get("timeout") or result.get("rc") not in (0, None):
-            self.error = "timeout ps" if result.get("timeout") else "ps недоступен"
+        result = self._read(["/bin/ps", "-axo", "pid=,ppid=,comm="])
+        if result.get("timeout") or result.get("rc") != 0:
+            self.error = self.error or ("timeout ps" if result.get("timeout") else "ps недоступен")
             return
         commands = {}
         parents = {}
@@ -297,7 +306,7 @@ class Snapshot:
             self.roles_confirmed = True
             return
         pids = ",".join(self.processes)
-        args = sys_probe.run(["/bin/ps", "-wwE", "-p", pids, "-o", "pid=,args="], timeout=3)
+        args = self._read(["/bin/ps", "-wwE", "-p", pids, "-o", "pid=,args="])
         markers = {}
         if not args.get("timeout"):
             for line in (args.get("out") or "").splitlines():
@@ -326,20 +335,19 @@ class Snapshot:
                                 break
         # Второй ps — роли и env. Таймаут или ненулевой rc (исчезшие PID, частичный вывод)
         # означают неполный снимок: роль не подтверждена, но уже собранные данные сохраняем.
-        if args.get("timeout") or args.get("rc") not in (0, None):
+        if args.get("timeout") or args.get("rc") != 0:
             self.partial = True
         else:
             self.roles_confirmed = True
         _assign_profiles(self.processes, parents, commands, markers)
-        sockets = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
-                                 "-iTCP", "-iUDP"], timeout=3)
+        sockets = self._read(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
+                              "-iTCP", "-iUDP"])
         # Частичный вывод lsof при таймауте всё равно содержит живые сокеты — сохраняем их.
-        lsof_degraded = sockets.get("timeout") or sockets.get("rc") == 1
+        lsof_degraded = sockets.get("timeout") or sockets.get("rc") in (1, None)
         if sockets.get("timeout"):
-            self.error = "timeout lsof"
-            self.partial = True
-        elif sockets.get("rc") not in (0, 1, None):
-            self.error = "lsof недоступен"
+            self.error = self.error or "timeout lsof"
+        elif not lsof_degraded and sockets.get("rc") != 0:
+            self.error = self.error or "lsof недоступен"
             return
         self.partial = self.partial or lsof_degraded
         destinations = None
