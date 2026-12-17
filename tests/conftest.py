@@ -185,6 +185,24 @@ def _block_osascript_admin(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _guarded_run)
 
 
+@pytest.fixture(scope="session")
+def _absent_local_state(tmp_path_factory):
+    return tmp_path_factory.mktemp("no-local-state") / "srouter.local.json"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_local_state(monkeypatch, _absent_local_state):
+    """Глобальный предохранитель: аудит и вложенные probe читают default state (srouter.local.json).
+
+    Реальные direct-правила из srouter.local.json машины разработчика меняли бы вердикты тестов
+    с direct-сокетами (ok вместо down) только на этой машине. Как в чистом worktree: файла нет.
+    Гвард — test_proxy_policy::test_ambient_local_state_cannot_change_verdicts.
+    """
+    import local_state
+
+    monkeypatch.setattr(local_state, "_DEFAULT_PATH", _absent_local_state)
+
+
 @pytest.fixture(autouse=True)
 def _block_ao_daemon_http(monkeypatch):
     """Глобальный предохранитель (issue #436): ни один тест не ходит в ЖИВОЙ AO-демон.

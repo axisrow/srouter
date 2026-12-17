@@ -406,6 +406,7 @@ def check_all(*, active_claude=False, policy_path=None):
     claude-proxy check имеет смысл только когда CC запущен: если unknown (CC не работает) — он
     добавляется в checks как info (не driver), чтобы не ронять вердикт без причины.
     """
+    proxy_routes.select_policy(policy_path)
     checks = []
     checks.append({"name": f"privoxy ({PRIVOXY_PORT})", "ok": _port_up(PRIVOXY_PORT)})
     xray_up = _port_up(XRAY_PORT)

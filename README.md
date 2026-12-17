@@ -728,19 +728,24 @@ srouter doctor
 }
 ```
 
-Для внешнего назначения требуется точное DNS-имя, TCP-порт и подтверждённый
-выход через туннель. Для локального сервиса нужны `via: "local"`, адрес
-`127.0.0.1` или `::1` и конкретный TCP-порт. Прокси-порты исключены из этой
-категории. Прямые внешние подключения, UDP, неизвестные потомки, чужие профили
-и неопределённые цели получают решение `deny`. Одна некорректная запись или
-дубликат отменяет все разрешения в проверяемом списке.
+Для `via: "xray"` нужны точное DNS-имя, TCP-порт и подтверждённый выход
+через туннель. Для `via: "local"` укажите `127.0.0.1` или `::1` и конкретный
+TCP-порт вне прокси. Явное исключение `via: "direct"` привязано к профилю,
+одному IP-адресу, порту и протоколу TCP либо UDP. Подсети и имена для прямых
+исключений не принимаются. Неверная запись или дубликат отменяет весь список.
+
+Отдельный [стенд PolicyLab](macos/PolicyLab/README.md) предназначен только для
+копий macOS VM. Его системный фильтр требует подписи и отдельного ручного
+включения. Штатные команды srouter не устанавливают и не включают фильтр.
 
 У Codex есть профили `codex`, `codex-server`, `codex-daemon`, `codex-ide`.
 Для запусков из AO по цепочке родителей выделены `codex-ao`, `codex-ao-server`,
 `codex-ao-daemon` и `codex-ao-exec`; промежуточные codex-процессы и оболочки
 (`ao → codex exec → codex app-server`) цепочку не прерывают, поэтому потомок
 `codex exec` не получает права обычного сервера. Путь к файлу в каталоге AO без
-подтверждения родителя сам по себе прав не даёт.
+подтверждения родителя сам по себе прав не даёт. Профиль `ao` нужен только
+стенду PolicyLab: аудит процессы AO не наблюдает, а стенд без правил для `ao`
+отбрасывает потоки самого AO.
 У приложения есть профили `desktop`, `desktop-exec`, `chromium`, `desktop-helpers`,
 `desktop-node`, `desktop-storage`, `desktop-renderer` и `desktop-gpu`.
 В дереве защищённого клиента распознанные инструменты используют свои профили
@@ -750,7 +755,7 @@ srouter doctor
 В `/health` и `/api/proxy/overview` поле `proxy_policy` показывает режим, состояние
 и счётчики. Подробности находятся в `processes[].profile` и `sockets[].policy`.
 Номер правила начинается с 1. `SYN_SENT` публичному адресу в обход обязательного
-прокси сразу снижает статус. Частные IPv4/IPv6 и UDP мимо обязательного прокси
+прокси сразу снижает статус. Частные IPv4/IPv6 и UDP без прямого исключения
 политика запрещает так же (`direct_forbidden`): они попадают в `bypass` аудита и
 деградируют `/health` — в том числе когда Xray подтверждён в других соединениях
 того же процесса. Независимый Claude.app и другие клиенты вне области политики
@@ -1451,9 +1456,11 @@ proxy-free environment.
 Audit only. Run `srouter proxy-policy candidates` to review possible destinations
 and `srouter proxy-policy check` to validate the manually selected rules in
 `srouter.local.json`. The default `proxy_policy` is an empty list in audit mode.
-Each rule requires an exact client profile, host, TCP port, protocol and route.
-The simulation denies unknown destinations, direct external connections, UDP
-and unmatched child processes. An invalid rule invalidates the whole list.
+Each rule requires an exact client profile, host, port, protocol and route.
+The direct route only accepts an exact IP address with a TCP or UDP port.
+Unknown destinations and unmatched children are denied. An invalid rule
+invalidates the whole list. See [PolicyLab](macos/PolicyLab/README.md) for
+the separate experimental VM filter.
 The panel and doctor show the matching rule number or rejection reason.
 No live enforcement is enabled. See the [isolated macOS test](tests/macos/README.md).
 

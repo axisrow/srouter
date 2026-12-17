@@ -1,5 +1,6 @@
 """Контракт #466: одинаковые решения в диагностике и на изолированном стенде."""
 import json
+from pathlib import Path
 
 import pytest
 
@@ -335,3 +336,72 @@ def test_isolated_config_separates_profiles_and_closes_every_fallback(tmp_path):
         gen_xray_config.policy_test_config(policy, dict.fromkeys(ports, 30201), 30203)
     empty = proxy_policy.load(_state(tmp_path, []))
     assert len(gen_xray_config.policy_test_config(empty, ports, 30203)["routing"]["rules"]) == 1
+
+
+DIRECT_RULE = dict(GRANT, client="desktop", host="2001:db8::11", protocol="tcp", via="direct")
+
+
+def test_granted_direct_is_not_ok_on_partial_snapshot(monkeypatch, tmp_path):
+    """lsof обрезан (rc=1): видимый direct-сокет разрешён, но туннель не подтверждён — unknown, не ok."""
+    with proxy_routes.audit_session():
+        proxy_routes.select_policy(_state(tmp_path, [DIRECT_RULE]))
+        _sample(monkeypatch, DIRECT.replace("SYN_SENT", "ESTABLISHED"))
+        runner = proxy_routes.sys_probe.run
+
+        def partial(cmd, timeout):
+            result = runner(cmd, timeout)
+            if cmd[0] == "/usr/sbin/lsof":
+                result["rc"] = 1
+            return result
+
+        monkeypatch.setattr(proxy_routes.sys_probe, "run", partial)
+        assert proxy_routes.snapshot().partial
+        assert proxy_routes.probe(("desktop",), "mock")["status"] == "unknown"
+
+
+def test_probe_reads_policy_once_per_report(monkeypatch, tmp_path):
+    state = _state(tmp_path, [DIRECT_RULE])
+    with proxy_routes.audit_session():
+        _sample(monkeypatch, DIRECT.replace("SYN_SENT", "ESTABLISHED"))
+        loads = []
+        real = proxy_policy.load
+        monkeypatch.setattr(proxy_policy, "load", lambda path=None: (loads.append(path), real(path))[1])
+        proxy_routes.select_policy(state)
+        assert proxy_routes.probe(("desktop",), "mock")["status"] == "ok"
+        assert proxy_routes.probe(("desktop",), "mock")["status"] == "ok"
+        assert loads == [state]
+
+
+def test_audit_rows_feeds_policy_path_to_nested_probes(monkeypatch, tmp_path):
+    """Один контракт doctor, /health, watchdog и панели: вложенные пробы видят тот же файл, что аудит."""
+    state = _state(tmp_path, [DIRECT_RULE])
+    with proxy_routes.audit_session():
+        _sample(monkeypatch, DIRECT.replace("SYN_SENT", "ESTABLISHED"))
+        loads = []
+        real = proxy_policy.load
+        monkeypatch.setattr(proxy_policy, "load", lambda path=None: (loads.append(path), real(path))[1])
+        rows = proxy_registry.audit_rows(proxy_routes.snapshot(), policy_path=state)
+        assert loads and None not in loads
+        assert next(row for row in rows if row["id"] == "desktop")["runtime"] == "ok"
+
+
+def test_doctor_state_reaches_every_nested_probe(monkeypatch, tmp_path):
+    """doctor --state: и ранние пробы, и пробы строк отчёта читают --state; без него — degraded."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    _sample(monkeypatch, DIRECT.replace("SYN_SENT", "ESTABLISHED"))
+    state = _state(tmp_path, [DIRECT_RULE])
+    loads = []
+    real = proxy_policy.load
+    monkeypatch.setattr(proxy_policy, "load", lambda path=None: (loads.append(path), real(path))[1])
+    assert health.check_all(policy_path=state)["status"] != "degraded"
+    assert loads and None not in loads
+    assert health.check_all()["status"] == "degraded"
+
+
+def test_ambient_local_state_cannot_change_verdicts():
+    """Гвард: реальные direct-правила из srouter.local.json машины разработчика не влияют на тесты."""
+    import local_state
+
+    assert local_state._DEFAULT_PATH != Path(local_state.__file__).resolve().parent / "srouter.local.json"
