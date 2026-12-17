@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 from contextlib import contextmanager
@@ -17,7 +18,8 @@ from macos.PolicyLab import stand
 
 
 ROLE = "codex-ao"
-CLIENTS = ("chromium", "desktop-node", "desktop", "codex-ao", "codex")
+CLIENTS = ("chromium", "desktop-node", "desktop", "codex-ao", "codex",
+           "tool-node_repl", "codex-daemon", "codex-ao-daemon", "codex-ao-server", "codex-ao-exec")
 DEST = {"client": ROLE, "host": "example.org", "port": 443, "protocol": "tcp", "via": "xray"}
 UID = 59001
 
@@ -171,6 +173,61 @@ def test_enable_hands_validated_snapshot_to_controller(tmp_path, monkeypatch, gu
     pins = {str(Path("/bin/sh").resolve()): "codex"}
     assert json.loads(Path(f"{stub}.stdin").read_bytes()) == stand.snapshot(proxy_policy.load(state), UID, pins)
     assert capsys.readouterr().out == "saved\n"
+
+
+def test_plan_only_shows_counts_and_catalog(tmp_path, monkeypatch, guest, capsys):
+    state = policy_file(tmp_path, [DEST])
+    lab_argv(monkeypatch, state, "plan")
+    monkeypatch.setattr(stand, "controller", lambda *_: pytest.fail("plan must not call the app"))
+    stand.main()
+    text = capsys.readouterr().out
+    result = json.loads(text)
+    assert result["bindings"] == ["codex"]
+    assert result["rules"] == 1 and not result["enforced"]
+    assert result["catalog"] == stand.CATALOG_VERSION
+    assert "example.org" not in text and "/bin/sh" not in text
+    monkeypatch.setattr(stand, "CATALOG_VERSION", "different")
+    stand.main()
+    assert json.loads(capsys.readouterr().out)["generation"] != result["generation"]
+
+
+def test_signed_app_registers_separate_helpers_without_granting_rights(tmp_path, monkeypatch):
+    bundle = tmp_path / "ChatGPT.app"
+    for name in ("MacOS/ChatGPT", "Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                 "Resources/cua_node/bin/node", "Resources/cua_node/bin/node_repl",
+                 "Frameworks/Codex Framework.framework/Versions/Current/Helpers/Service.app/Contents/MacOS/Service"):
+        path = bundle / "Contents" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o755)
+    monkeypatch.setattr(stand, "trusted", lambda _: True)
+    calls = []
+    monkeypatch.setattr(stand, "run", lambda cmd, timeout: calls.append(cmd))
+    pins = stand.chatgpt_bindings(bundle)
+    assert set(pins.values()) == {"browser", "desktop", "desktop-helpers", "tool-node", "tool-node_repl"}
+    assert calls[0][:3] == ["/usr/bin/codesign", "--verify", "--strict"]
+    assert "com.openai.codex" in calls[0][3]
+    rules = stand.snapshot(proxy_policy.load(policy_file(tmp_path, [DEST])), UID, pins)["rules"]
+    assert [rule["client"] for rule in rules] == [ROLE]
+    tool = bundle / "Contents/Resources/cua_node/bin/node_repl"
+    tool.unlink()
+    tool.symlink_to("/bin/sh")
+    with pytest.raises(ValueError, match="вне"):
+        stand.chatgpt_bindings(bundle)
+
+    def reject(cmd, timeout):
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(stand, "run", reject)
+    with pytest.raises(ValueError, match="подпись"):
+        stand.chatgpt_bindings(bundle)
+
+
+def test_plan_disallows_relabeling_helper(tmp_path, monkeypatch, guest):
+    lab_argv(monkeypatch, policy_file(tmp_path, [DEST]), "plan", "--chatgpt-app", "/Applications/ChatGPT.app")
+    monkeypatch.setattr(stand, "chatgpt_bindings", lambda _: {str(Path("/bin/sh").resolve()): "tool-node_repl"})
+    with pytest.raises(SystemExit) as exc:
+        stand.main()
+    assert exc.value.code == 2
 
 
 def test_enable_refuses_direct_rule_on_upstream_port(tmp_path, monkeypatch, guest, capsys):

@@ -18,12 +18,10 @@ from typing import Dict, List, TypedDict
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 import proxy_policy  # noqa: E402
+from proxy_profiles import BINARY_KINDS, CATALOG_VERSION  # noqa: E402
 from health_constants import XRAY_PORT  # noqa: E402
 
 APP = "/Applications/SrouterLab.app/Contents/MacOS/SrouterLab"
-BINARY_KINDS = {"ao", "browser", "desktop", "desktop-helpers", "codex", "codex-ide"} | {
-    role for role in proxy_policy.PROFILES if role.startswith("tool-")
-}
 
 
 def run(cmd, timeout=8, *, data=None):
@@ -55,6 +53,7 @@ def controller(command, *, data=None):
 
 class Snapshot(TypedDict):
     uid: int
+    catalog: str
     proxyPort: int
     binaries: Dict[str, str]
     rules: List[dict]
@@ -69,9 +68,10 @@ def snapshot(policy, uid, binaries) -> Snapshot:
         raise ValueError("Неизвестная роль")
     rules = [dict(client=c, host=h, transport=proto, port=p, via=v)
              for c, h, proto, p, v in policy.rules] if policy.status == "ready" else []
-    result = dict(uid=uid, proxyPort=XRAY_PORT, binaries=binaries, rules=rules)
+    result = dict(uid=uid, catalog=CATALOG_VERSION, proxyPort=XRAY_PORT, binaries=binaries, rules=rules)
     generation = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
-    return Snapshot(uid=uid, proxyPort=XRAY_PORT, binaries=binaries, rules=rules, generation=generation)
+    return Snapshot(uid=uid, catalog=CATALOG_VERSION, proxyPort=XRAY_PORT, binaries=binaries,
+                    rules=rules, generation=generation)
 
 
 def trusted(path):
@@ -94,6 +94,36 @@ def bindings(values):
             raise ValueError("Требуются защищённые от записи пути root")
         result[str(path)] = role
     return result
+
+
+def chatgpt_bindings(bundle):
+    """Привязать только проверенные исполняемые файлы внутри оригинального приложения."""
+    root = bundle.resolve(strict=True)
+    if not root.is_dir() or not trusted(root):
+        raise ValueError("Нужна защищённая копия ChatGPT.app в тестовой ВМ")
+    requirement = ('anchor apple generic and identifier "com.openai.codex" '
+                   'and certificate leaf[subject.OU] = "2DC432GLL2"')
+    try:
+        run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(root)], timeout=90)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Не подтверждена подпись ChatGPT.app") from exc
+    contents = root / "Contents"
+    resources = contents / "Resources"
+    entries = [
+        ("browser", contents / "MacOS/ChatGPT"),
+        ("desktop", resources / "codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+        ("tool-node", resources / "cua_node/bin/node"),
+        ("tool-node_repl", resources / "cua_node/bin/node_repl"),
+    ]
+    helpers = contents / "Frameworks/Codex Framework.framework/Versions/Current/Helpers"
+    for app in sorted(helpers.glob("*.app")):
+        entries.append(("desktop-helpers", app / "Contents/MacOS" / app.stem))
+    if not any(role == "desktop-helpers" for role, _ in entries):
+        raise ValueError("Не найдены исполняемые файлы Electron")
+    pins = bindings([f"{role}={path}" for role, path in entries])
+    if not all(root in Path(path).parents for path in pins):
+        raise ValueError("Исполняемый файл находится вне проверенного приложения")
+    return pins
 
 
 def peer_pid(output, port):
@@ -253,24 +283,35 @@ class Gate(socketserver.BaseRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("install", "enable", "status", "serve", "disable", "remove"))
+    parser.add_argument("action", choices=("plan", "install", "enable", "status", "serve", "disable", "remove"))
     parser.add_argument("--state", type=Path, default=ROOT / "srouter.local.json")
     parser.add_argument("--uid", type=int)
     parser.add_argument("--binary", action="append", default=[], metavar="ROLE=PATH")
+    parser.add_argument("--chatgpt-app", type=Path, help="Оригинальная подписанная ChatGPT.app в ВМ")
     parser.add_argument("--upstream", help="IPv4 тестового Xray на серверной VM, TCP 10990")
     args = parser.parse_args()
     guard()
-    if args.action not in ("serve", "enable"):
+    if args.action not in ("plan", "serve", "enable"):
         print(controller(args.action))
         return
     try:
         policy = proxy_policy.load(args.state)
         mapping = bindings(args.binary)
+        if args.chatgpt_app:
+            app = chatgpt_bindings(args.chatgpt_app)
+            if app.keys() & mapping.keys():
+                raise ValueError("Нельзя переопределять роли проверенного приложения")
+            mapping.update(app)
         config = snapshot(policy, args.uid, mapping)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if any(via == "direct" and port == 10990 for _, _, _, port, via in policy.rules):
         parser.error("Порт тестового Xray зарезервирован для шлюза")
+    if args.action == "plan":
+        print(json.dumps({"generation": config["generation"], "catalog": config["catalog"],
+                          "policy": policy.status, "rules": len(config["rules"]),
+                          "bindings": sorted(set(mapping.values())), "enforced": False}))
+        return
     if args.action == "enable":
         print(controller("enable", data=json.dumps(config).encode()))
         return

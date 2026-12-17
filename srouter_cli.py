@@ -1081,9 +1081,25 @@ def cmd_proxy_policy(args) -> int:
     """Проверить правила или показать наблюдения/кандидатов без изменения настроек."""
     import proxy_policy
     import proxy_routes
-    policy = proxy_policy.load(args.state)
-    report = policy.summary()
     observation_error = ""
+    if args.policy_action == "inventory":
+        import proxy_registry
+        import proxy_profiles
+        with proxy_routes.audit_session():
+            snap = proxy_routes.snapshot()
+            policy = proxy_routes.select_policy(args.state)
+            rows = proxy_registry.audit_rows(snap, policy_path=args.state)
+        report = policy.summary()
+        report["profiles"] = proxy_policy.inventory(rows)
+        report["sources"] = {p: proxy_profiles.source(p) for p in sorted(proxy_profiles.PROFILES)}
+        report["consumers"] = [{"id": row["id"], "source": row["note"], "expected": row["expected"]}
+                               for row in rows]
+        observation_error = snap.error
+        report.update(observation_error=snap.error, partial=any(row["partial"] for row in rows),
+                      roles_confirmed=snap.roles_confirmed, app_proxy_flag=snap.app_proxy_flag)
+    else:
+        policy = proxy_policy.load(args.state)
+        report = policy.summary()
     if args.policy_action == "candidates":
         report["candidates"] = proxy_policy.candidates()
     elif args.policy_action == "observed":
@@ -2017,7 +2033,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=fn)
 
     policy = sub.add_parser("proxy-policy", help="Белый список Codex и ChatGPT.app (только аудит).")
-    policy.add_argument("policy_action", choices=("check", "candidates", "observed"))
+    policy.add_argument("policy_action", choices=("check", "candidates", "observed", "inventory"))
     policy.add_argument("--state", default=None, help="Путь к srouter.local.json")
     policy.set_defaults(func=cmd_proxy_policy)
 

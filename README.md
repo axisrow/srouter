@@ -702,6 +702,7 @@ Mirror — дефолт по канону #199: Go-сборки живут пр�
 
 ```bash
 srouter proxy-policy observed
+srouter proxy-policy inventory
 srouter proxy-policy candidates
 srouter proxy-policy check --state srouter.local.example.json
 srouter proxy-policy check
@@ -715,6 +716,16 @@ srouter doctor
 код второго `ps` либо `lsof`) поля `partial` и `roles_confirmed` показывают, что
 роли не подтверждены, а уже собранные сокеты сохраняются в массиве. Пустой
 массив без помечек — соединений действительно нет.
+Команда `inventory` выводит список клиентов, источники настроек по профилям и
+счётчики наблюдаемых путей и решений без аргументов, адресов и значений env.
+Источник показывает, где искать настройку. Фактический маршрут определяют
+сокеты. Например, `desktop-node` и `tool-node_repl` могут работать одновременно
+по разным маршрутам. При прямой попытке watchdog указывает профиль и состояние.
+Соединение самого AO попадает в инвентарь, но тревогой обхода не считается:
+без `scmProxyUrl` его трафик к SCM идёт напрямую (#199, #473).
+Соединение с прокси само по себе не подтверждает доставку. Проверки в одном
+отчёте используют один снимок правил. Неподтверждённая роль не получает разрешений.
+Вне AO у `exec-server` нет самостоятельного разрешённого профиля.
 Собирайте таблицу после запуска нужных компонентов и не превращайте наблюдения
 в разрешения автоматически.
 
@@ -749,9 +760,11 @@ TCP-порт вне прокси. Явное исключение `via: "direct"
 `codex-ao-daemon` и `codex-ao-exec`; промежуточные codex-процессы и оболочки
 (`ao → codex exec → codex app-server`) цепочку не прерывают, поэтому потомок
 `codex exec` не получает права обычного сервера. Путь к файлу в каталоге AO без
-подтверждения родителя сам по себе прав не даёт. Профиль `ao` нужен только
-стенду PolicyLab: аудит процессы AO не наблюдает, а стенд без правил для `ao`
-отбрасывает потоки самого AO.
+подтверждения родителя сам по себе прав не даёт. Профиль `ao` — сам процесс AO:
+аудит проверяет его сокеты теми же правилами и показывает их в инвентаре, но
+не расширяет область на потомков AO вне Codex, а прямой сокет самого AO
+тревогой обхода не считается: без `scmProxyUrl` его трафик к SCM идёт напрямую.
+Стенд без правил для `ao` отбрасывает потоки самого AO.
 У приложения есть профили `desktop`, `desktop-exec`, `chromium`, `desktop-helpers`,
 `desktop-node`, `desktop-storage`, `desktop-renderer` и `desktop-gpu`.
 В дереве защищённого клиента распознанные инструменты используют свои профили
@@ -1463,6 +1476,13 @@ or a marker-less `~/bin/go` is never overwritten without `--force` (#307 canon).
 proxy-free environment.
 
 ## Codex and ChatGPT.app allowlist (#466)
+
+Run `srouter proxy-policy inventory` to see each profile's configuration source,
+process count, observed socket paths and decisions. The report excludes raw
+arguments, addresses and environment values. Unconfirmed roles cannot authorize
+connections. An exec-server without a confirmed AO parent has no grant. Sockets
+of AO itself are listed but never raise the bypass alarm: without `scmProxyUrl`
+its SCM traffic goes direct (#199, #473).
 
 Audit only. Run `srouter proxy-policy candidates` to review possible destinations
 and `srouter proxy-policy check` to validate the manually selected rules in

@@ -6,11 +6,9 @@ import re
 import hot_routes
 import local_state
 from health_constants import PRIVOXY_PORT, XRAY_PORT
-from proxy_routes import CLIENTS, TOOLS
+from proxy_profiles import CLIENTS, PROFILES, source
 
 
-# ao — профиль самого AO на стенде PolicyLab (аудит процессы AO не наблюдает).
-PROFILES = CLIENTS | {"ao"} | {"tool-" + tool for tool in TOOLS}
 _FIELDS = {"client", "host", "protocol", "port", "via"}
 
 
@@ -177,27 +175,55 @@ def load(path=None):
     return Policy("ready" if rules else "empty", tuple(rules))
 
 
-def audit(rows, path=None):
-    policy = load(path)
+def audit(rows, *, policy, confirmed):
     for row in rows:
         decisions = []
         bypass = set()
+        # Обход туннеля — прямой сокет клиента или его инструмента, в какой бы строке он ни лежал
+        # (git, gh, go, ssh — строки своего типа, не tools). Исключение одно — сам AO: без scmProxyUrl
+        # его SCM-трафик идёт напрямую (#199, #473) и тревогой не считается.
         for process in row["processes"]:
             if "profile" not in process:
                 continue
+            profile = process["profile"] if confirmed and not process.get("role_unconfirmed") else "unknown"
+            if process.get("role_unconfirmed"):
+                row["partial"] = True
+            process["policy_profile"] = profile
+            process["profile_source"] = source(profile)
             for connection in process["sockets"]:
-                verdict = policy.socket(process["profile"], connection)
+                verdict = policy.socket(profile, connection)
                 connection["policy"] = verdict
                 decisions.append(verdict["decision"])
                 # direct_forbidden покрывает public direct, частные IPv4/IPv6 и выход мимо
                 # туннеля — ровно те попытки, что policy.socket запретил как прямой обход.
-                if verdict["reason"] == "direct_forbidden":
-                    bypass.add(f"PID {process['pid']} {connection['state']}")
+                if verdict["reason"] == "direct_forbidden" and row["id"] != "ao":
+                    bypass.add(f"{profile} PID {process['pid']} {connection['state']}")
         if row["id"] in CLIENTS or row["id"] == "tools" or decisions:
             row["policy"] = {**policy.summary(), "denied": decisions.count("deny"),
                              "allowed": decisions.count("allow"), "bypass": sorted(bypass)}
             if bypass:
                 row["mismatch"] = True
+
+
+def inventory(rows):
+    """Сводка по отдельным профилям, без адресов, команд и значений окружения."""
+    result = {}
+    for row in rows:
+        for process in row["processes"]:
+            profile = process.get("policy_profile")
+            if not profile:
+                continue
+            record = result.setdefault(profile, {
+                "processes": 0, "source": process["profile_source"], "paths": {}, "decisions": {},
+                "with_proxy_setting": 0,
+            })
+            record["processes"] += 1
+            record["with_proxy_setting"] += int(bool(process.get("settings")))
+            for connection in process["sockets"]:
+                for group, key in (("paths", connection["path"] + "/" + connection["state"]),
+                                   ("decisions", connection["policy"]["reason"])):
+                    record[group][key] = record[group].get(key, 0) + 1
+    return result
 
 
 def summary(rows):
@@ -206,6 +232,7 @@ def summary(rows):
         return None
     result = {key: value for key, value in protected[0].items() if key not in ("denied", "allowed", "bypass")}
     result["partial"] = any(row.get("partial") for row in rows)
+    result["profiles"] = inventory(rows)
     for key in ("denied", "allowed"):
         result[key] = sum(record[key] for record in protected)
     return result

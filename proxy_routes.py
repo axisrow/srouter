@@ -14,27 +14,17 @@ from urllib.parse import urlsplit
 import codex_app_launcher
 import hot_routes
 import local_state
+import proxy_policy
+import proxy_profiles
+from proxy_profiles import CLIENTS, TOOLS
 import sys_probe
 from health_constants import PRIVOXY_PORT, XRAY_PORT
 
 
 _current: ContextVar[Optional[dict]] = ContextVar("proxy_observation", default=None)
-_NETWORK_SERVICE = "--utility-sub-type=network.mojom.NetworkService"
-_ELECTRON_ROLES = {
-    _NETWORK_SERVICE: "NetworkService",
-    "--utility-sub-type=node.mojom.NodeService": "NodeService",
-    "--utility-sub-type=storage.mojom.StorageService": "StorageService",
-    "--type=renderer": "renderer",
-    "--type=gpu-process": "GPU",
-}
 _PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in (
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
 ))
-CLIENTS = frozenset(("codex", "codex-ao", "codex-ide", "codex-server", "codex-daemon",
-                     "codex-ao-server", "codex-ao-daemon", "codex-ao-exec",
-                     "desktop", "desktop-exec", "chromium", "desktop-helpers",
-                     "desktop-node", "desktop-storage", "desktop-gpu", "desktop-renderer"))
-TOOLS = frozenset(("git", "gh", "go", "ssh", "node_repl", "node", "sandbox"))
 _TOOLS = {"git": "git", "git-remote-http": "git", "git-remote-https": "git",
           "gh": "gh", "go": "go", "ssh": "ssh", "ao": "ao"}
 _PROXY_SETTING = re.compile(r"(?:^|\s)(--proxy-server|(?:https?|all)_proxy)=(\S+)", re.I)
@@ -53,8 +43,11 @@ _ACCESS = re.compile(
 
 
 @contextmanager
-def audit_session():
-    token = _current.set({})
+def audit_session(observed=None):
+    if observed is not None and sampled() is observed:
+        yield
+        return
+    token = _current.set({"snapshot": observed} if observed is not None else {})
     try:
         yield
     finally:
@@ -71,23 +64,18 @@ def snapshot():
 
 
 def select_policy(path):
-    """Единый источник исключений для вложенных probe; загружается один раз за снимок."""
+    """Один неизменяемый набор правил для всех проверок текущего отчёта."""
     cache = _current.get()
-    if cache is not None:
+    if cache is None:
+        return proxy_policy.load(path)
+    if "policy" not in cache or cache.get("policy_path") != path:
+        cache["policy"] = proxy_policy.load(path)
         cache["policy_path"] = path
-        cache.pop("policy", None)
+    return cache["policy"]
 
 
 def current_policy():
-    """Все probe одного отчёта видят один список правил, как один снимок сокетов."""
-    cache = _current.get()
-    if cache is None:
-        import proxy_policy
-        return proxy_policy.load(None)
-    if "policy" not in cache:
-        import proxy_policy
-        cache["policy"] = proxy_policy.load(cache.get("policy_path"))
-    return cache["policy"]
+    return select_policy((_current.get() or {}).get("policy_path"))
 
 
 def sampled():
@@ -224,39 +212,49 @@ def _ao_origin(pid, parents, commands):
     return False
 
 
-def _assign_profiles(processes, parents, commands):
-    """Расширяем область аудита на потомков, сохраняя собственную роль каждого."""
+def _assign_profiles(processes, parents, commands, markers):
+    """Роль определяется заново для каждого процесса. Родитель не передаёт разрешения."""
     children = {}
     for pid, parent in parents.items():
         children.setdefault(parent, []).append(pid)
     pending = []
     for pid, process in processes.items():
-        client = process["client"]
-        role = process["component"]
-        if client == "tools":
-            profile = "tool-" + role
-        elif client not in CLIENTS:
+        kind = process["client"]
+        if kind == "tools":
+            kind = "tool-" + process["component"]
+        elif kind not in CLIENTS and kind != "ao":
             continue
-        elif client in ("codex", "codex-server") and _ao_origin(pid, parents, commands):
+        flags = markers.get(pid, set())
+        if kind in ("codex", "codex-ide", "desktop", "desktop-helpers") and pid not in markers:
+            process["role_unconfirmed"] = True
+        if kind == "desktop-helpers" and commands[pid].endswith((
+                "/ChatGPT.app/Contents/MacOS/ChatGPT", "/Codex.app/Contents/MacOS/Codex")):
+            kind = "browser"
+        ao = kind == "codex" and _ao_origin(pid, parents, commands)
+        profile = proxy_profiles.resolve(kind, flags, ao=ao)
+        if ao:
             process["origin"] = "ao"
-            profile = {"app-server": "codex-ao-server", "daemon": "codex-ao-daemon",
-                       "exec-server": "codex-ao-exec"}.get(role, "codex-ao")
-        elif client in ("codex", "codex-server") and "/.ao/" in commands[pid]:
-            # Путь к управляемому бинарнику не доказывает происхождение процесса.
-            process["origin"] = "unknown"
-            profile = "unknown"
-        elif client == "codex-server" and role == "daemon":
-            profile = "codex-daemon"
-        elif client == "desktop" and role == "exec-server":
-            profile = "desktop-exec"
-        elif client == "desktop-helpers":
-            profile = {"NodeService": "desktop-node", "StorageService": "desktop-storage",
-                       "GPU": "desktop-gpu", "renderer": "desktop-renderer",
-                       "browser": "desktop-helpers"}.get(role, "unknown")
-        else:
-            profile = client
+        elif kind == "codex" and "/.ao/" in commands[pid]:
+            process["origin"] = profile = "unknown"
+        if profile == "tool-sandbox":
+            process.update(client="tools", component="sandbox")
+        elif kind == "browser":
+            process["component"] = "browser"
+        elif kind == "desktop-helpers" and profile != "unknown":
+            process["component"] = proxy_profiles.ELECTRON[next(iter(flags))][1]
+            if profile == "chromium":
+                process["client"] = "chromium"
+        elif kind in ("codex", "desktop", "codex-ide"):
+            if "exec-server" in flags:
+                process["component"] = "exec-server"
+            elif "app-server" in flags and (kind == "codex" or "/cua_node/bin/" in commands.get(parents[pid], "")):
+                process.update(client="codex-server", component="daemon" if "daemon" in flags else "app-server")
+                if kind != "codex":
+                    profile = "unknown"
         process["profile"] = profile
-        pending.append(pid)
+        # Сам AO имеет собственные правила. Область потомков начинается с Codex.
+        if kind != "ao":
+            pending.append(pid)
     while pending:
         for pid in children.get(pending.pop(), ()):
             process = processes.setdefault(pid, {"pid": pid, "client": "tools", "component": "unknown",
@@ -300,6 +298,7 @@ class Snapshot:
             return
         pids = ",".join(self.processes)
         args = sys_probe.run(["/bin/ps", "-wwE", "-p", pids, "-o", "pid=,args="], timeout=3)
+        markers = {}
         if not args.get("timeout"):
             for line in (args.get("out") or "").splitlines():
                 parts = line.split(None, 1)
@@ -312,42 +311,26 @@ class Snapshot:
                     self.app_proxy_flag = True
                 for key, value in _PROXY_SETTING.findall(values):
                     process["settings"][key] = safe_proxy(value)
-                if process["client"] == "desktop-helpers":
-                    flags = set(argv.split())
-                    roles = [role for flag, role in _ELECTRON_ROLES.items() if flag in flags]
-                    if len(roles) == 1:
-                        process["component"] = roles[0]
-                        if roles[0] == "NetworkService":
-                            process["client"] = "chromium"
-                        elif roles[0] == "NodeService":
-                            process["node_env_proxy"] = bool(re.search(
-                                r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
-                    elif not roles and commands[parts[0]].endswith((
-                            "/ChatGPT.app/Contents/MacOS/ChatGPT", "/Codex.app/Contents/MacOS/Codex")):
-                        process["component"] = "browser"
-                elif process["client"] in ("desktop", "codex", "codex-ide"):
-                    mode = re.search(r"(?:^|\s)(app-server|exec-server|sandbox|exec|resume)(?:\s|$)", argv)
-                    if not mode:
-                        continue
-                    command = mode.group(1)
-                    parent = commands.get(parents[parts[0]], "")
-                    if command == "sandbox":
-                        process.update(client="tools", component=command)
-                    elif command == "exec-server":
-                        process.update(component=command)
-                    elif command == "app-server":
-                        if process["client"] == "codex" or "/cua_node/bin/" in parent:
-                            daemon = re.search(r"\sdaemon(?:\s|$)|--listen[= ]unix://", argv)
-                            process.update(client="codex-server", component="daemon" if daemon else "app-server")
-                    else:
-                        process.update(client="codex", component=command)
+                if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
+                    tokens = argv.split()
+                    flags = markers[parts[0]] = proxy_profiles.flags(tokens)
+                    if flags == {"--utility-sub-type=node.mojom.NodeService"}:
+                        process["node_env_proxy"] = bool(re.search(
+                            r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
+                    if process["client"] == "codex" and not flags:
+                        for token in tokens:
+                            if token == "--":
+                                break
+                            if token in ("exec", "resume"):
+                                process["component"] = token
+                                break
         # Второй ps — роли и env. Таймаут или ненулевой rc (исчезшие PID, частичный вывод)
         # означают неполный снимок: роль не подтверждена, но уже собранные данные сохраняем.
         if args.get("timeout") or args.get("rc") not in (0, None):
             self.partial = True
         else:
             self.roles_confirmed = True
-        _assign_profiles(self.processes, parents, commands)
+        _assign_profiles(self.processes, parents, commands, markers)
         sockets = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
                                  "-iTCP", "-iUDP"], timeout=3)
         # Частичный вывод lsof при таймауте всё равно содержит живые сокеты — сохраняем их.
@@ -419,7 +402,8 @@ def probe(clients, title, *, observed=None):
     if direct and observed.roles_confirmed:
         policy = current_policy()
         granted = all(
-            policy.socket(observed.processes[conn["pid"]].get("profile"), conn)["decision"] == "allow"
+            not observed.processes[conn["pid"]].get("role_unconfirmed")
+            and policy.socket(observed.processes[conn["pid"]].get("profile"), conn)["decision"] == "allow"
             for conn in direct
         )
         has_direct = not granted

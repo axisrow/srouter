@@ -55,10 +55,15 @@ func classify(_ pid: pid_t, policy: LabPolicy, expectedPath: String? = nil) -> S
         }
         let kind = policy.binaries[binary] ?? "unknown"
         if current != pid && binary.hasSuffix("/ao") && kind != "ao" { return nil }
+        if kind == "ao" && info.pbi_uid != policy.uid { return nil }
+        if current != pid && kind.hasPrefix("tool-") { break }
         var flags = Set<String>()
-        if current == pid && ["codex", "codex-ide", "desktop", "desktop-helpers"].contains(kind) {
+        if current == pid && ["codex", "codex-ide", "desktop", "desktop-helpers", "browser"].contains(kind) {
             guard let arguments = roleFlags(current) else { return nil }
             flags = arguments
+            if ProcessRole.toolLaunch(kind: kind, flags: arguments, parent: path(pid_t(info.pbi_ppid))) {
+                return nil
+            }
         }
         lineage.append(ProcessRole(binary: kind, flags: flags))
         checks.append((current, info, binary))
@@ -72,6 +77,8 @@ func classify(_ pid: pid_t, policy: LabPolicy, expectedPath: String? = nil) -> S
               before.pbi_start_tvusec == after.pbi_start_tvusec,
               before.pbi_ppid == after.pbi_ppid, path(p) == binary else { return nil }
     }
+    if lineage.first?.binary == "codex", checks.first?.2.contains("/.ao/") == true,
+       !lineage.contains(where: { $0.binary == "ao" }) { return nil }
     return ProcessRole.profile(lineage)
 }
 

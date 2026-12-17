@@ -379,9 +379,10 @@ def _workspace_result(observed):
 
 def audit_rows(observed, *, probe=False, checks=None, policy_path=None):
     """Один контракт для doctor, /health, watchdog и панели."""
-    proxy_routes.select_policy(policy_path)  # вложенные probe — против того же файла, что и аудит
-    rows = [_row(spec, probe, checks or {}, observed) for spec in CONSUMERS]
-    proxy_policy.audit(rows, policy_path)
+    with proxy_routes.audit_session(observed):
+        policy = proxy_routes.select_policy(policy_path)
+        rows = [_row(spec, probe, checks or {}, observed) for spec in CONSUMERS]
+    proxy_policy.audit(rows, policy=policy, confirmed=observed.roles_confirmed)
     if probe and observed.pids("desktop", "chromium", "codex", "codex-ide", "codex-server"):
         test = sys_probe.socks_probe("chatgpt.com", health._CODENV_SOCKS_URL, connect_timeout=3, max_time=5)
         for row in rows:
@@ -427,7 +428,9 @@ def route_summary(row):
                 verdict = conn.get("policy")
                 if verdict:
                     reason = f"#{verdict['rule']}" if verdict["rule"] else verdict["reason"]
-                    outcomes.add(f"{process['profile']} {verdict['decision']} {reason}")
+                    # Вердикт посчитан для профиля с учётом подтверждения роли, а не для сырой роли.
+                    outcomes.add(f"{process.get('policy_profile', process['profile'])} "
+                                 f"{verdict['decision']} {reason}")
         test += " · audit " + (", ".join(sorted(outcomes)) or policy["status"])
     return (f"{row['title']} [{row['runtime'].upper()}] {row['expected']} ({configured}) → {actual}"
             f" · {row['outbound']} · {row['delivery']} {row['delivery_source']}{test}").rstrip()
