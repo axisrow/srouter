@@ -140,6 +140,31 @@ def test_app_binary_and_ide_keep_their_own_role(monkeypatch):
         ("desktop", "desktop")]
 
 
+def test_unconfirmed_role_is_not_granted_by_a_nested_probe(monkeypatch, tmp_path):
+    """Второй ps потерял строку процесса, а его direct-сокет снят: правило прямого исключения
+    не разрешает выход неподтверждённой ролью — проба строки и аудит обязаны сойтись."""
+    grant = dict(GRANT, client="desktop", host="2001:db8::11", port=443, protocol="tcp", via="direct")
+    state = _state(tmp_path, [grant])
+    _sample(monkeypatch, DIRECT.replace("SYN_SENT", "ESTABLISHED"))
+    runner = proxy_routes.sys_probe.run
+
+    def lost_line(cmd, timeout):
+        result = runner(cmd, timeout)
+        if cmd[0] == "/bin/ps" and cmd[1] != "-axo":
+            result["out"] = "".join(line for line in result["out"].splitlines(keepends=True)
+                                    if not line.startswith("100 "))
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", lost_line)
+    with proxy_routes.audit_session():
+        proxy_routes.select_policy(state)
+        observed = proxy_routes.snapshot()
+        assert observed.roles_confirmed and observed.processes["100"]["role_unconfirmed"]
+        assert proxy_routes.probe(("desktop",), "mock")["status"] == "down"
+        row = next(r for r in proxy_registry.audit_rows(observed, policy_path=state) if r["id"] == "desktop")
+        assert row["runtime"] == "down" and row["policy"]["bypass"] == ["unknown PID 100 ESTABLISHED"]
+
+
 def test_watchdog_identifies_the_actual_tool(monkeypatch):
     probe = health._codex_app_proxy_check
     _all_up_monkey(monkeypatch)
