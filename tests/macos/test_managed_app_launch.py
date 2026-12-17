@@ -12,11 +12,12 @@ import codex_wrappers
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="Нужны macOS plutil и nc")
 TEMPLATE = Path(__file__).resolve().parents[2] / "launchagents/srouter-codex-app-proxy-wrapper.sh"
-# Chromium признаёт префиксом и «--», и «-» и обрезает пробелы у аргумента (base/command_line.cc),
-# последний дубль switch побеждает: все три формы переключают маршрут управляемого запуска.
+# Chromium признаёт префиксом и «--», и «-» и обрезает пробелы с обеих сторон аргумента
+# (base/command_line.cc), последний дубль switch побеждает: все эти формы переключают маршрут.
 ROUTE_FLAG_PREFIXES = ("--", "-", " --")
-ROUTE_FLAGS_WITH_VALUE = ("proxy-server", "proxy-bypass-list", "proxy-pac-url")
-ROUTE_FLAGS_WITHOUT_VALUE = ("no-proxy-server", "proxy-auto-detect")
+ROUTE_FLAG_SUFFIXES = ("", " ", "\t", "\r")
+ROUTE_FLAGS = (("proxy-server", "=direct://"), ("proxy-bypass-list", "=*"), ("proxy-pac-url", "=x"),
+               ("no-proxy-server", ""), ("proxy-auto-detect", ""))
 
 
 def _listen(family, host):
@@ -105,20 +106,21 @@ def test_managed_launch_passes_with_listener(tmp_path, family, bind_host, url_ho
 
 
 def test_managed_launch_rejects_route_override_flags(tmp_path):
-    """Флаги маршрута Chromium отклоняются до open (rc 2) во всех формах, которые он разбирает;
-    похожие имена и аргумент без тире — не switch, запуск проходит."""
+    """Флаги маршрута Chromium отклоняются до open (rc 2) во всех формах, которые он разбирает,
+    включая пробелы с обеих сторон аргумента; похожие имена и аргумент без тире — не switch,
+    запуск проходит."""
     sock, port = _listen(socket.AF_INET, "127.0.0.1")
     launch, marker = _launcher(tmp_path, f"socks5h://127.0.0.1:{port}")
-    overrides = [*(f"{prefix}{flag}=direct://" for flag in ROUTE_FLAGS_WITH_VALUE
-                   for prefix in ROUTE_FLAG_PREFIXES),
-                 *(f"{prefix}{flag}" for flag in ROUTE_FLAGS_WITHOUT_VALUE
-                   for prefix in ROUTE_FLAG_PREFIXES)]
+    overrides = [f"{prefix}{flag}{value}{suffix}" for suffix in ROUTE_FLAG_SUFFIXES
+                 for flag, value in ROUTE_FLAGS for prefix in ROUTE_FLAG_PREFIXES]
     for arg in overrides:
         result = launch(arg)
         assert (result.returncode, marker.exists()) == (2, False), (arg, result.stdout, result.stderr)
         assert "нельзя переопределять маршрут" in result.stderr, (arg, result.stderr)
         assert result.stdout == ""
-    lookalikes = ("--test-flag", "--enable-features=proxy-server", "--foo-proxy-server=1", "proxy-server")
+    # Пробел внутри («--proxy-server =x») Chromium не вырезает: имя switch с хвостом — другой ключ.
+    lookalikes = ("--test-flag", "--enable-features=proxy-server", "--foo-proxy-server=1", "proxy-server",
+                  "--proxy-server =x")
     assert launch(*lookalikes).returncode == 0
     assert marker.read_text().splitlines()[-len(lookalikes):] == list(lookalikes)
     sock.close()

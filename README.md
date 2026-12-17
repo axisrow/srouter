@@ -400,9 +400,10 @@ binary/exec.LookPath), поэтому границей служит именно
   socks5h. `NODE_USE_ENV_PROXY=1` действует в дереве приложения. Программы с собственным
   сетевым клиентом могут игнорировать окружение. Проверяйте каждый процесс отдельно.
   Перед запуском обёртка проверяет доступность настроенного локального TCP-порта и
-  отклоняет конфликтующие флаги Chromium. Если порт недоступен, приложение не стартует.
-  Эта проверка не гарантирует доставку, работу дочерних инструментов или блокировку
-  после потери прокси. Запуск из Dock идёт отдельно.
+  отклоняет конфликтующие флаги Chromium. Если порт недоступен, приложение не стартует,
+  а причина пишется в `/tmp/codex-app-proxy.log`. Эта проверка не гарантирует доставку, работу
+  дочерних инструментов или блокировку после потери прокси. Запуск из Dock без launcher'а
+  идёт отдельно; launcher (`srouter wrappers codex-app install`) ведёт через эту же обёртку.
 - **LaunchAgent `com.srouter.codenv` — residual-чистка gui-домена (контракт 2026-10-07)** —
   ambient env-прокси в launchd gui-домен НЕ сеется (через туннель ходит только явно попросившее:
   xray-правила, git per-host, per-tool wrappers, `curl -x`). Агент (RunAtLoad + StartInterval=300,
@@ -1173,8 +1174,10 @@ optimization (they route traffic through the right channel without relying on th
   built-in proxy support and keeps socks5h for `ALL_PROXY`. Check individual
   helpers for clients that ignore these settings.
   The launcher checks the configured local TCP listener before opening the app
-  and rejects conflicting Chromium proxy flags. This does not verify delivery,
-  protect against later outages or affect regular launches from the Dock.
+  and rejects conflicting Chromium proxy flags. If the port is down, the app does not
+  start and the reason goes to `/tmp/codex-app-proxy.log`. This does not verify delivery
+  or protect against later outages. Plain launches from the Dock bypass this check; the
+  Dock launcher (`srouter wrappers codex-app install`) goes through this wrapper.
 - **LaunchAgent `com.srouter.codenv` — gui-domain residual cleanup (2026-10-07 contract)** —
   ambient env-proxy is NOT seeded into the launchd gui-domain (only explicitly opted-in traffic
   goes through the tunnel: xray rules, git per-host, per-tool wrappers, `curl -x`). The agent

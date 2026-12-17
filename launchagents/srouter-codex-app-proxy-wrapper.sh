@@ -44,12 +44,13 @@ if /usr/bin/pgrep -x "$APP_EXEC_NAME" >/dev/null 2>&1; then
   exit 1
 fi
 
-# Chromium обрезает пробелы у аргумента и признаёт префиксом и «--», и «-» (base/command_line.cc,
-# kSwitchPrefixes), последний дубль побеждает. Сравниваем имя switch так же — иначе
-# «-proxy-server=…» обходит запрет.
+# Chromium обрезает пробелы с обеих сторон аргумента и признаёт префиксом и «--», и «-»
+# (base/command_line.cc, kSwitchPrefixes), последний дубль побеждает. Сравниваем имя switch
+# так же — иначе «-proxy-server=…» или «--no-proxy-server » обходят запрет.
 setopt extendedglob
 for arg in "$@"; do
-  flag="${${arg%%=*}##[[:space:]]#}"
+  trimmed="${${arg##[[:space:]]#}%%[[:space:]]#}"
+  flag="${trimmed%%=*}"
   [[ "$flag" == -* ]] || continue
   case "${flag##-#}" in
     no-proxy-server|proxy-server|proxy-bypass-list|proxy-pac-url|proxy-auto-detect)
