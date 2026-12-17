@@ -696,6 +696,7 @@ Mirror — дефолт по канону #199: Go-сборки живут пр�
 
 ```bash
 srouter proxy-policy observed
+srouter proxy-policy inventory
 srouter proxy-policy candidates
 srouter proxy-policy check --state srouter.local.example.json
 srouter proxy-policy check
@@ -709,6 +710,14 @@ srouter doctor
 код второго `ps` либо `lsof`) поля `partial` и `roles_confirmed` показывают, что
 роли не подтверждены, а уже собранные сокеты сохраняются в массиве. Пустой
 массив без помечек — соединений действительно нет.
+Команда `inventory` выводит список клиентов, источники настроек по профилям и
+счётчики наблюдаемых путей и решений без аргументов, адресов и значений env.
+Источник показывает, где искать настройку. Фактический маршрут определяют
+сокеты. Например, `desktop-node` и `tool-node_repl` могут работать одновременно
+по разным маршрутам. При прямой попытке watchdog указывает профиль и состояние.
+Соединение с прокси само по себе не подтверждает доставку. Проверки в одном
+отчёте используют один снимок правил. Неподтверждённая роль не получает разрешений.
+Вне AO у `exec-server` нет самостоятельного разрешённого профиля.
 Собирайте таблицу после запуска нужных компонентов и не превращайте наблюдения
 в разрешения автоматически.
 
@@ -1452,6 +1461,11 @@ or a marker-less `~/bin/go` is never overwritten without `--force` (#307 canon).
 proxy-free environment.
 
 ## Codex and ChatGPT.app allowlist (#466)
+
+Run `srouter proxy-policy inventory` to see each profile's configuration source,
+process count, observed socket paths and decisions. The report excludes raw
+arguments, addresses and environment values. Unconfirmed roles cannot authorize
+connections. An exec-server without a confirmed AO parent has no grant.
 
 Audit only. Run `srouter proxy-policy candidates` to review possible destinations
 and `srouter proxy-policy check` to validate the manually selected rules in

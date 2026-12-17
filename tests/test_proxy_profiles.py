@@ -1,0 +1,107 @@
+"""One policy and one role per observed process, even with multiple clients in one app."""
+import json
+
+import pytest
+
+import health
+import proxy_policy
+import proxy_profiles
+import proxy_registry
+import proxy_routes
+import srouter_cli
+from test_proxy_policy import GRANT, _state
+from test_proxy_routes import ARGS, DIRECT, PROCESSES, SOCKS, _sample
+from test_health import _all_up_monkey
+
+
+@pytest.mark.parametrize("kind,args,ao,expected", [
+    ("codex", ["exec", "app-server", "daemon"], False, "codex"),
+    ("codex", ["resume", "sandbox"], True, "codex-ao"),
+    ("codex", ["--", "app-server"], False, "codex"),
+    ("codex", ["app-server", "--listen", "unix:///tmp/test"], True, "codex-ao-daemon"),
+    ("codex", ["app-server", "--listen=unix:///tmp/test"], False, "codex-daemon"),
+    ("codex", ["exec-server"], True, "codex-ao-exec"),
+    ("codex", ["exec-server"], False, "unknown"),
+    ("codex-ao", [], True, "unknown"),
+    ("codex", ["app-server", "sandbox"], True, "unknown"),
+    ("desktop-helpers", ["--type=renderer", "--type=gpu-process"], False, "unknown"),
+    ("desktop", ["sandbox"], False, "tool-sandbox"),
+    ("tool-node_repl", [], True, "tool-node_repl"),
+    ("unexpected", [], False, "unknown"),
+])
+def test_role_boundaries(kind, args, ao, expected):
+    assert proxy_profiles.resolve(kind, proxy_profiles.flags(args), ao=ao) == expected
+
+
+def test_inventory_covers_ao_tools_and_unknown_children_without_endpoints(monkeypatch, tmp_path, capsys):
+    state = _state(tmp_path, [GRANT])
+    tool = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    ps = f"10 1 /bin/ao\n11 10 /bin/codex\n12 11 /usr/bin/python3\n100 1 {tool}\n200 1 /usr/bin/git\n"
+    args = f"11 /bin/codex exec app-server daemon\n100 {tool} HTTPS_PROXY=http://user:secret@example.org:8080\n"
+    _sample(monkeypatch, DIRECT + SOCKS, ps, args)
+    before = state.read_bytes()
+    assert srouter_cli.main(["proxy-policy", "inventory", "--state", str(state)]) == 0
+    text = capsys.readouterr().out
+    assert "secret" not in text and "example.org" not in text and "2001:db8" not in text
+    data = json.loads(text)
+    assert set(data["sources"]) == proxy_profiles.PROFILES
+    assert {c["id"] for c in data["consumers"]} == {c.id for c in proxy_registry.CONSUMERS}
+    assert set(data["profiles"]) == {"ao", "codex-ao", "tool-node_repl", "unknown"}
+    tool_stats = data["profiles"]["tool-node_repl"]
+    assert tool_stats["paths"] == {"direct/SYN_SENT": 1}
+    assert tool_stats["decisions"] == {"direct_forbidden": 1}
+    assert tool_stats["with_proxy_setting"] == 1
+    assert data["profiles"]["codex-ao"]["source"] == "codexProxyUrl"
+    assert not data["enforced"] and state.read_bytes() == before
+
+
+def test_one_policy_read_per_report_and_explicit_change(monkeypatch, tmp_path):
+    a = _state(tmp_path, [GRANT])
+    b = tmp_path / "empty.json"
+    b.write_text(json.dumps({"proxy_policy": {"mode": "audit", "rules": []}}))
+    _sample(monkeypatch, DIRECT, PROCESSES, ARGS)
+    load = proxy_policy.load
+    calls = []
+
+    def counted(path):
+        calls.append(path)
+        return load(path)
+
+    monkeypatch.setattr(proxy_policy, "load", counted)
+    with proxy_routes.audit_session():
+        first = proxy_routes.select_policy(a)
+        a.write_text("{")
+        rows = proxy_registry.audit_rows(proxy_routes.snapshot(), policy_path=a)
+        report = proxy_policy.summary(rows)
+        assert report is not None and report["status"] == "ready"
+        assert proxy_routes.current_policy() is first
+        assert proxy_routes.select_policy(b).status == "empty"
+    with proxy_routes.audit_session():
+        assert proxy_routes.select_policy(a).status == "unreadable"
+    assert calls == [a, b, a]
+
+
+def test_unconfirmed_role_cannot_authorize_tunnel(monkeypatch, tmp_path):
+    grant = dict(GRANT, client="chromium")
+    _sample(monkeypatch, SOCKS)
+    snap = proxy_routes.snapshot()
+    snap.roles_confirmed = False
+    snap.partial = True
+    snap.connections[0].update(destination="example.org:443", outbound="tunnel")
+    rows = proxy_registry.audit_rows(snap, policy_path=_state(tmp_path, [grant]))
+    report = proxy_policy.summary(rows)
+    assert report is not None
+    assert report["partial"] and report["allowed"] == 0
+    assert report["profiles"]["unknown"]["decisions"] == {"unknown_client": 1}
+
+
+def test_watchdog_identifies_the_actual_tool(monkeypatch):
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    tool = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
+    _sample(monkeypatch, DIRECT, f"100 1 {tool}\n", f"100 {tool}\n")
+    report = health.check_all()
+    assert report["status"] == "degraded"
+    assert any("tool-node_repl PID 100 SYN_SENT" in check.get("detail", "")
+               for check in report["checks"] if not check.get("info") and not check["ok"])
