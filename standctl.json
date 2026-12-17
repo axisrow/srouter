@@ -33,6 +33,7 @@
             "-q",
             "-n",
             "0",
+            "tests/macos/test_managed_app_launch.py",
             "tests/test_system_proxy.py",
             "tests/test_system_proxy_control.py",
             "tests/test_proxy_registry.py",

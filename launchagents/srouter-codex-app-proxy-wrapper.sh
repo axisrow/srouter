@@ -44,6 +44,21 @@ if /usr/bin/pgrep -x "$APP_EXEC_NAME" >/dev/null 2>&1; then
   exit 1
 fi
 
+for arg in "$@"; do
+  case "${arg%%=*}" in
+    --no-proxy-server|--proxy-server|--proxy-bypass-list|--proxy-pac-url|--proxy-auto-detect)
+      print -ru2 -- "srouter: нельзя переопределять маршрут управляемого запуска."
+      exit 2
+      ;;
+  esac
+done
+
+# Доступность локального входа проверяем до open. Маршрут дочерних процессов проверяет аудит.
+if ! /usr/bin/nc -z -G 3 "__SROUTER_APP_PROXY_HOST__" "__SROUTER_APP_PROXY_PORT__" >/dev/null 2>&1; then
+  print -ru2 -- "srouter: локальный прокси недоступен. Приложение не запущено."
+  exit 1
+fi
+
 {
   print -r -- ""
   print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE via $CHROMIUM_PROXY_URL (Chromium + app-server)"
