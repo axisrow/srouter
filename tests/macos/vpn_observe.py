@@ -24,15 +24,41 @@ def socks_state(socks):
     return "xray" if control._is_target_endpoint(socks) else "other"
 
 
+def recheck_tcp(connections):
+    """lsof даёт 1 для всей выборки, если один PID из списка недоступен (завершился или чужой)."""
+    if not connections:
+        return Counter()
+    pids = sorted({c["pid"] for c in connections})
+    result = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(pids), "-iTCP"], timeout=3)
+    if result.get("timeout") or result.get("rc") != 0:
+        return Counter()
+    matches = Counter()
+    for line in result["out"].splitlines():
+        fields = line.split(None, 2)
+        match = proxy_routes._ENDPOINT.search(line)
+        if not match or len(fields) < 2 or match[1] != "TCP":
+            continue
+        peer = proxy_routes._endpoint(match[3])
+        if peer:
+            matches[fields[1], str(peer[0]), peer[1], match[4]] += 1
+    return matches
+
+
 def sample(saved, effective, observed):
     services = Counter(socks_state(s["socks"]) for s in saved.get("services", ()))
     roles = {pid: p["profile"] for pid, p in observed.processes.items() if p.get("profile") in ROLES}
+    connections = [c for c in observed.connections if c["pid"] in roles and c["protocol"] == "tcp"]
     sockets = Counter()
-    for conn in observed.connections:
-        role = roles.get(conn["pid"])
-        if role and conn["protocol"] == "tcp":
-            family = ipaddress.ip_address(conn["peer"]).version
-            sockets[f"{role}/v{family}/{conn['path']}/{conn['state']}"] += 1
+    rechecked = Counter()
+    matches = recheck_tcp(connections) if observed.partial and observed.roles_confirmed else Counter()
+    for conn in connections:
+        family = ipaddress.ip_address(conn["peer"]).version
+        label = f"{roles[conn['pid']]}/v{family}/{conn['path']}/{conn['state']}"
+        sockets[label] += 1
+        key = (conn["pid"], conn["peer"], conn["port"], conn["state"])
+        if matches[key]:
+            matches[key] -= 1
+            rechecked[label] += 1
     return {
         "vpn_interface": control._is_vpn_iface(saved["interface"]) if saved.get("interface") else None,
         "saved": services if saved["status"] == "ok" else None,
@@ -41,6 +67,7 @@ def sample(saved, effective, observed):
         "explicit_proxy": observed.app_proxy_flag,
         "roles": sorted(set(roles.values())),
         "tcp": sockets,
+        "rechecked_tcp": rechecked,
     }
 
 
