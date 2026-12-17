@@ -44,9 +44,15 @@ if /usr/bin/pgrep -x "$APP_EXEC_NAME" >/dev/null 2>&1; then
   exit 1
 fi
 
+# Chromium обрезает пробелы у аргумента и признаёт префиксом и «--», и «-» (base/command_line.cc,
+# kSwitchPrefixes), последний дубль побеждает. Сравниваем имя switch так же — иначе
+# «-proxy-server=…» обходит запрет.
+setopt extendedglob
 for arg in "$@"; do
-  case "${arg%%=*}" in
-    --no-proxy-server|--proxy-server|--proxy-bypass-list|--proxy-pac-url|--proxy-auto-detect)
+  flag="${${arg%%=*}##[[:space:]]#}"
+  [[ "$flag" == -* ]] || continue
+  case "${flag##-#}" in
+    no-proxy-server|proxy-server|proxy-bypass-list|proxy-pac-url|proxy-auto-detect)
       print -ru2 -- "srouter: нельзя переопределять маршрут управляемого запуска."
       exit 2
       ;;
@@ -56,6 +62,8 @@ done
 # Доступность локального входа проверяем до open. Маршрут дочерних процессов проверяет аудит.
 if ! /usr/bin/nc -z -G 3 "__SROUTER_APP_PROXY_HOST__" "__SROUTER_APP_PROXY_PORT__" >/dev/null 2>&1; then
   print -ru2 -- "srouter: локальный прокси недоступен. Приложение не запущено."
+  # Запуск из Dock-launcher'а не имеет stderr — причина отказа остаётся в логе.
+  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Refused $APP_BUNDLE: локальный прокси недоступен (__SROUTER_APP_PROXY_HOST__:__SROUTER_APP_PROXY_PORT__)" >>"$LOG"
   exit 1
 fi
 
