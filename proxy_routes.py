@@ -399,7 +399,8 @@ def probe(clients, title, *, observed=None):
     if direct and observed.roles_confirmed:
         policy = current_policy()
         granted = all(
-            policy.socket(observed.processes[conn["pid"]].get("profile"), conn)["decision"] == "allow"
+            not observed.processes[conn["pid"]].get("role_unconfirmed")
+            and policy.socket(observed.processes[conn["pid"]].get("profile"), conn)["decision"] == "allow"
             for conn in direct
         )
         has_direct = not granted

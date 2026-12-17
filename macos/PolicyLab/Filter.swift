@@ -16,7 +16,9 @@ final class SrouterLabFilter: NEFilterDataProvider {
             completionHandler(NSError(domain: "srouter.policy.lab", code: 1))
             return
         }
-        policy = decoded
+        // Оператор остаётся доступен, а старый или некорректный снимок не выдаёт разрешений.
+        policy = decoded.isValid ? decoded : LabPolicy(uid: decoded.uid, binaries: [:], rules: [],
+                                                       proxyPort: decoded.proxyPort, generation: "")
         apply(NEFilterSettings(rules: [], defaultAction: .filterData), completionHandler: completionHandler)
     }
 

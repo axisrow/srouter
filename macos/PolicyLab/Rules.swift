@@ -14,10 +14,34 @@ struct LabPolicy: Codable, Equatable {
     let rules: [Rule]
     let proxyPort: UInt16
     let generation: String
+    var catalog: String = catalogVersion
+
+    var isValid: Bool {
+        guard uid >= 501, proxyPort == 10808, catalog == catalogVersion,
+              !generation.isEmpty, !binaries.isEmpty else { return false }
+        let known = Set(profileCatalog.values.flatMap { $0.values })
+        return binaries.allSatisfy { path, kind in
+            path.hasPrefix("/") && kind != "codex-ao" && profileCatalog[kind] != nil
+        } && rules.allSatisfy { rule in
+            guard known.contains(rule.client), rule.port > 0, !rule.host.isEmpty else { return false }
+            switch rule.via {
+            case "direct":
+                return rule.port != 10990 && ["tcp", "udp"].contains(rule.transport)
+                    && LabPolicy.text(NWEndpoint.Host(rule.host)) == rule.host
+            case "local":
+                return rule.transport == "tcp" && ["127.0.0.1", "::1"].contains(rule.host)
+                    && rule.port != proxyPort && rule.port != 8118
+            case "xray":
+                return rule.transport == "tcp" && LabPolicy.text(NWEndpoint.Host(rule.host)) == nil
+            default:
+                return false
+            }
+        }
+    }
 
     // Ни адрес прокси, ни разрешение другой роли не открывают прямой выход.
     func permits(profile: String?, address: String, port: UInt16, transport: String) -> Bool {
-        guard let profile, port > 0 else { return false }
+        guard catalog == catalogVersion, let profile, port > 0 else { return false }
         let proxy = address == "127.0.0.1" && port == proxyPort
         let local = address == "127.0.0.1" || address == "::1"
         return rules.contains { rule in
@@ -50,10 +74,10 @@ struct ProcessRole {
         for arg in arguments {
             if arg == "--" || arg == "exec" || arg == "resume" { break }
             // Аудит считает daemon и по форме через пробел: --listen unix://…
-            if listen && arg.hasPrefix("unix://") { flags.insert("--listen=unix:") }
+            if listen && arg.hasPrefix("unix://") { flags.insert("daemon") }
             listen = arg == "--listen"
-            if arg.hasPrefix("--listen=unix:") { flags.insert("--listen=unix:") }
-            if arg.hasPrefix("--utility-sub-type=") || arg.hasPrefix("--type=")
+            if arg.hasPrefix("--listen=unix:") { flags.insert("daemon") }
+            if profileCatalog["desktop-helpers"]?[arg] != nil
                 || ["app-server", "exec-server", "sandbox", "daemon"].contains(arg) { flags.insert(arg) }
         }
         return flags
@@ -62,44 +86,9 @@ struct ProcessRole {
     // leaf первым. Доверяем только закреплённым исполняемым файлам.
     static func profile(_ lineage: [ProcessRole]) -> String? {
         guard let leaf = lineage.first else { return nil }
-        let parents = lineage.dropFirst().map(\.binary)
-        switch leaf.binary {
-        case "desktop":
-            // Аудит: `sandbox macos` у Rust-бинарника — отдельная роль, не разрешения desktop.
-            if leaf.flags.contains("sandbox") { return "tool-sandbox" }
-            return leaf.flags.contains("exec-server") ? "desktop-exec" : "desktop"
-        case "desktop-helpers":
-            let choices = [
-                "--utility-sub-type=network.mojom.NetworkService": "chromium",
-                "--utility-sub-type=node.mojom.NodeService": "desktop-node",
-                "--utility-sub-type=storage.mojom.StorageService": "desktop-storage",
-                "--type=gpu-process": "desktop-gpu", "--type=renderer": "desktop-renderer"
-            ]
-            let matches = choices.filter { leaf.flags.contains($0.key) }
-            if matches.count == 1 { return matches.first?.value }
-            return nil
-        case "codex-ide":
-            return leaf.flags.contains("sandbox") ? "tool-sandbox" : leaf.binary
-        case "codex":
-            let ao = parents.contains("ao")
-            if leaf.flags.contains("sandbox") { return "tool-sandbox" }
-            if leaf.flags.contains("exec-server") {
-                // Строже аудита, который даёт здесь codex: вне AO профиль не подтверждён.
-                return ao ? "codex-ao-exec" : nil
-            }
-            if leaf.flags.contains("app-server") {
-                if leaf.flags.contains("daemon") || leaf.flags.contains("--listen=unix:") {
-                    return ao ? "codex-ao-daemon" : "codex-daemon"
-                }
-                return ao ? "codex-ao-server" : "codex-server"
-            }
-            return ao ? "codex-ao" : "codex"
-        case "ao": return "ao"
-        case "unknown": return nil
-        default:
-            if leaf.binary == "browser" { return "desktop-helpers" }
-            if leaf.binary.hasPrefix("tool-") { return leaf.binary }
-            return nil
-        }
+        guard leaf.binary != "codex-ao" else { return nil }
+        let ao = lineage.dropFirst().contains { $0.binary == "ao" }
+        let kind = leaf.binary == "codex" && ao ? "codex-ao" : leaf.binary
+        return profileCatalog[kind]?[leaf.flags.sorted().joined(separator: " ")]
     }
 }

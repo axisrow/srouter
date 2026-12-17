@@ -1,14 +1,18 @@
 """Сборка лабораторного приложения. По умолчанию ничего не подписывает и не устанавливает."""
 import argparse
+import json
 import os
 from pathlib import Path
 import plistlib
 import re
 import subprocess
+import sys
 import tempfile
 
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT.parents[1]))
+from proxy_profiles import CATALOG_VERSION, ROLES  # noqa: E402
 FILTER = "com.apple.developer.networking.networkextension"
 INSTALL = "com.apple.developer.system-extension.install"
 
@@ -19,6 +23,22 @@ def run(cmd, timeout=180):
 
 def write_plist(path, data):
     path.write_bytes(plistlib.dumps(data))
+
+
+def compile_catalog(cache):
+    """Вшиваем проверенные роли в оба бинарника, без чтения пользовательского state."""
+    data = json.dumps(ROLES, sort_keys=True).replace("{", "[").replace("}", "]")
+    (cache / "Catalog.swift").write_text(
+        f'let profileCatalog: [String: [String: String]] = {data}\n'
+        f'let catalogVersion = "{CATALOG_VERSION}"\n'
+    )
+
+
+def test_rules(cache):
+    out = cache / "rules-test"
+    run(["/usr/bin/xcrun", "swiftc", "-parse-as-library", "-module-cache-path", str(cache),
+         str(cache / "Catalog.swift"), str(ROOT / "Rules.swift"), str(ROOT / "RulesTests.swift"), "-o", str(out)])
+    print(run([str(out)]).decode().strip())
 
 
 def make_bundle(bundle, identifier, binary, main, cache, service=None):
@@ -46,7 +66,7 @@ def make_bundle(bundle, identifier, binary, main, cache, service=None):
     run(["/usr/bin/xcrun", "swiftc", "-swift-version", "5", "-parse-as-library",
          "-module-cache-path", str(cache), "-import-objc-header", str(ROOT / "Identity.h"),
          "-target", "arm64-apple-macosx15.0", "-lbsm", "-o", str(macos / binary),
-         *[str(ROOT / source) for source in sources]])
+         str(cache / "Catalog.swift"), *[str(ROOT / source) for source in sources]])
 
 
 def sign(bundle, identifier, is_filter, team, cache):
@@ -74,9 +94,18 @@ def sign(bundle, identifier, is_filter, team, cache):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--test", action="store_true", help="Проверить нативные правила без установки")
     parser.add_argument("--sign", action="store_true")
     args = parser.parse_args()
+    if not args.out and (not args.test or args.sign):
+        parser.error("Укажите --out для сборки или --test для проверки")
+    if args.test:
+        with tempfile.TemporaryDirectory() as td:
+            compile_catalog(Path(td))
+            test_rules(Path(td))
+        if not args.out:
+            return
     team = os.environ.get("TEAM_ID", "UNSIGNED")
     identifier = os.environ.get("LAB_BUNDLE_ID", "org.srouter.PolicyLab")
     if not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", identifier):
@@ -91,6 +120,7 @@ def main():
         raise SystemExit("Укажите пустой каталог сборки")
     with tempfile.TemporaryDirectory() as td:
         cache = Path(td)
+        compile_catalog(cache)
         make_bundle(app, identifier, "SrouterLab", "Controller.swift", cache)
         make_bundle(ext, ext_id, "SrouterLabFilter", "ExtensionMain.swift", cache, team + "." + ext_id)
         if args.sign:

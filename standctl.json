@@ -39,6 +39,7 @@
             "tests/test_proxy_routes.py",
             "tests/test_proxy_policy.py",
             "tests/test_proxy_profiles.py",
+            "tests/test_policy_lab.py",
             "tests/test_health.py::test_health_py_runs_standalone_via_watchdog_invocation"
           ]
         }

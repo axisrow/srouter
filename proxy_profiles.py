@@ -1,4 +1,6 @@
 """Профили аудита и PolicyLab. Тип исполняемого файла устанавливает вызывающая сторона."""
+import hashlib
+import json
 
 TOOLS = frozenset(("git", "gh", "go", "ssh", "node_repl", "node", "sandbox"))
 ELECTRON = {
@@ -27,6 +29,7 @@ PROFILES = frozenset(p for modes in ROLES.values() for p in modes.values())
 CLIENTS = frozenset(p for p in PROFILES if not p.startswith("tool-") and p != "ao")
 # codex-ao — результат проверки родителей, не допустимая привязка бинарника.
 BINARY_KINDS = frozenset(ROLES) - {"codex-ao"}
+CATALOG_VERSION = hashlib.sha256(json.dumps(ROLES, sort_keys=True).encode()).hexdigest()
 
 
 def flags(arguments):
