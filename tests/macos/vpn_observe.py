@@ -25,7 +25,7 @@ def socks_state(socks):
 
 
 def recheck_tcp(connections):
-    """lsof может вернуть 1 для всей выборки из-за соседнего процесса без сокетов."""
+    """lsof даёт 1 для всей выборки, если один PID из списка недоступен (завершился или чужой)."""
     if not connections:
         return Counter()
     pids = sorted({c["pid"] for c in connections})
@@ -50,8 +50,7 @@ def sample(saved, effective, observed):
     connections = [c for c in observed.connections if c["pid"] in roles and c["protocol"] == "tcp"]
     sockets = Counter()
     rechecked = Counter()
-    matches = (recheck_tcp(connections) if observed.partial and observed.roles_confirmed
-               and not observed.error else Counter())
+    matches = recheck_tcp(connections) if observed.partial and observed.roles_confirmed else Counter()
     for conn in connections:
         family = ipaddress.ip_address(conn["peer"]).version
         label = f"{roles[conn['pid']]}/v{family}/{conn['path']}/{conn['state']}"
