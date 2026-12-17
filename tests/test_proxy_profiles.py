@@ -81,6 +81,22 @@ def test_one_policy_read_per_report_and_explicit_change(monkeypatch, tmp_path):
     assert calls == [a, b, a]
 
 
+def test_standalone_audit_binds_nested_checks_to_the_supplied_snapshot(monkeypatch, tmp_path):
+    calls = _sample(monkeypatch, SOCKS)
+    snap = proxy_routes.snapshot()
+    seen = []
+
+    def check():
+        seen.append((proxy_routes.snapshot(), proxy_routes.current_policy().rules))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(health, "_codex_app_proxy_check", check)
+    proxy_registry.audit_rows(snap, policy_path=_state(tmp_path, [GRANT]))
+    assert len(seen) == 1 and seen[0][0] is snap and len(seen[0][1]) == 1
+    assert sum(cmd[0] == "/usr/sbin/lsof" for cmd in calls) == 1
+    assert proxy_routes.sampled() is None
+
+
 def test_unconfirmed_role_cannot_authorize_tunnel(monkeypatch, tmp_path):
     grant = dict(GRANT, client="chromium")
     _sample(monkeypatch, SOCKS)

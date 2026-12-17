@@ -43,8 +43,11 @@ _ACCESS = re.compile(
 
 
 @contextmanager
-def audit_session():
-    token = _current.set({})
+def audit_session(observed=None):
+    if observed is not None and sampled() is observed:
+        yield
+        return
+    token = _current.set({"snapshot": observed} if observed is not None else {})
     try:
         yield
     finally:
