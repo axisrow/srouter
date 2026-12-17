@@ -173,6 +173,46 @@ def test_private_udp_attempt_degrades(monkeypatch, tmp_path):
                for check in result["checks"])
 
 
+@pytest.mark.parametrize("stage", ["ps-list", "ps-roles", "lsof"])
+@pytest.mark.parametrize("action", ["observed", "inventory"])
+def test_snapshot_launch_failure_is_not_an_empty_success(monkeypatch, tmp_path, capsys, stage, action):
+    """#487. rc=None без таймаута означает, что инструмент не запустился."""
+    _sample(monkeypatch, SOCKS if stage == "ps-roles" else "")
+    runner = proxy_routes.sys_probe.run
+
+    def failed(cmd, timeout):
+        current = {"/usr/sbin/lsof": "lsof"}.get(cmd[0])
+        if cmd[0] == "/bin/ps":
+            current = "ps-list" if cmd[1] == "-axo" else "ps-roles"
+        if current == stage:
+            return {"rc": None, "timeout": False, "out": "", "err": "OSError: private-details"}
+        return runner(cmd, timeout)
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", failed)
+    state = _state(tmp_path, [])
+    rc = srouter_cli.main(["proxy-policy", action, "--state", str(state)])
+    output = capsys.readouterr().out
+    data = json.loads(output)
+    assert rc == 1 and data["partial"]
+    assert stage.split("-")[0] in data["observation_error"] and "private-details" not in output
+    assert data["roles_confirmed"] is (stage == "lsof")
+    if action == "observed":
+        assert bool(data["observed"]) is (stage == "ps-roles")
+
+
+def test_snapshot_launch_failure_degrades_watchdog(monkeypatch):
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    _sample(monkeypatch, "")
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", lambda *a, **kw: {
+        "rc": None, "out": "", "timeout": False, "err": "OSError"})
+    report = health.check_all()
+    assert report["status"] == "degraded"
+    assert any(c["name"] == "proxy-policy (сбор данных)" and "ps" in c["detail"]
+               and not c.get("info") and not c["ok"] for c in report["checks"])
+
+
 @pytest.mark.parametrize("mode", [{"timeout": True}, {"rc": 1}])
 def test_observed_marks_partial_when_roles_ps_degrades(monkeypatch, mode):
     """Таймаут или rc=1 второго ps — неполный снимок: partial, роли не подтверждены,
@@ -217,12 +257,12 @@ def test_observed_preserves_sockets_on_lsof_timeout(monkeypatch):
     def degraded(cmd, timeout):
         result = runner(cmd, timeout)
         if cmd[0] == "/usr/sbin/lsof":
-            result["timeout"] = True
+            result.update(rc=None, timeout=True)
         return result
 
     monkeypatch.setattr(proxy_routes.sys_probe, "run", degraded)
     snap = proxy_routes.snapshot()
-    assert snap.error == "timeout lsof" and snap.partial
+    assert snap.error == "timeout lsof" and snap.partial and not snap.launch_failed
     assert proxy_policy.observed(snap), "сокеты из частичного вывода lsof сохраняются"
 
 

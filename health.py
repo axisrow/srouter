@@ -821,6 +821,8 @@ def check_all(*, active_claude=False, policy_path=None):
     observed = proxy_routes.sampled()
     if observed is not None:
         import proxy_registry
+        if observed.launch_failed:
+            checks.append({"name": "proxy-policy (сбор данных)", "ok": False, "detail": observed.error})
         measured = {"claude": cp, "codex": cx, "desktop": ap, "chromium": acp, "claude-app": cap, "ssh": ssh_t}
         if active is not None:
             measured["transport"] = active
