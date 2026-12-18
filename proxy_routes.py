@@ -276,7 +276,9 @@ class Snapshot:
         self.partial = False
         self.roles_confirmed = False
         result = sys_probe.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], timeout=3)
-        if result.get("timeout") or result.get("rc") not in (0, None):
+        # rc=None без таймаута — процесс не стартовал (нет бинаря, EACCES, fork/ENOMEM): сбой
+        # инструмента, а не «ничего не запущено» (#487). Полное наблюдение — только rc=0.
+        if result.get("timeout") or result.get("rc") != 0:
             self.error = "timeout ps" if result.get("timeout") else "ps недоступен"
             return
         commands = {}
@@ -324,9 +326,10 @@ class Snapshot:
                             if token in ("exec", "resume"):
                                 process["component"] = token
                                 break
-        # Второй ps — роли и env. Таймаут или ненулевой rc (исчезшие PID, частичный вывод)
-        # означают неполный снимок: роль не подтверждена, но уже собранные данные сохраняем.
-        if args.get("timeout") or args.get("rc") not in (0, None):
+        # Второй ps — роли и env. Таймаут, ненулевой rc (исчезшие PID, частичный вывод) или
+        # незапуск (rc=None без таймаута, #487) означают неполный снимок: роль не подтверждена,
+        # но уже собранные данные сохраняем.
+        if args.get("timeout") or args.get("rc") != 0:
             self.partial = True
         else:
             self.roles_confirmed = True
@@ -338,7 +341,8 @@ class Snapshot:
         if sockets.get("timeout"):
             self.error = "timeout lsof"
             self.partial = True
-        elif sockets.get("rc") not in (0, 1, None):
+        elif sockets.get("rc") not in (0, 1):
+            # Включая rc=None без таймаута: lsof не стартовал, пустой вывод — не «сокетов нет» (#487).
             self.error = "lsof недоступен"
             return
         self.partial = self.partial or lsof_degraded

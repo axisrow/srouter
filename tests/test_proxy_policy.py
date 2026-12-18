@@ -23,6 +23,22 @@ def _state(tmp_path, rules):
     return path
 
 
+# Ответ sys_probe.run при сбое запуска процесса (нет бинаря, EACCES, fork/ENOMEM): rc=None, таймаута не было.
+NOT_STARTED = {"rc": None, "out": "", "err": "FileNotFoundError: [Errno 2] No such file or directory",
+               "timeout": False}
+
+
+def _not_started(monkeypatch, tool, sockets=SOCKS):
+    """#487: `tool` (префикс argv) не стартовал, остальные команды отдают обычный снимок."""
+    _sample(monkeypatch, sockets)
+    runner = proxy_routes.sys_probe.run
+
+    def run(cmd, timeout):
+        return dict(NOT_STARTED) if cmd[:len(tool)] == list(tool) else runner(cmd, timeout)
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", run)
+
+
 def test_exact_scope_host_port_and_path(tmp_path):
     policy = proxy_policy.load(_state(tmp_path, [GRANT]))
     assert policy.decide(**GRANT) == {"decision": "allow", "reason": "matched", "rule": 1}
@@ -173,10 +189,10 @@ def test_private_udp_attempt_degrades(monkeypatch, tmp_path):
                for check in result["checks"])
 
 
-@pytest.mark.parametrize("mode", [{"timeout": True}, {"rc": 1}])
+@pytest.mark.parametrize("mode", [{"timeout": True}, {"rc": 1}, NOT_STARTED])
 def test_observed_marks_partial_when_roles_ps_degrades(monkeypatch, mode):
-    """Таймаут или rc=1 второго ps — неполный снимок: partial, роли не подтверждены,
-    уже собранные сокеты сохраняются (не превращаются в тихий «пусто»)."""
+    """Таймаут, rc=1 или незапуск (rc=None без таймаута, #487) второго ps — неполный снимок: partial,
+    роли не подтверждены, уже собранные сокеты сохраняются (не превращаются в тихий «пусто»)."""
     _sample(monkeypatch, SOCKS)
     runner = proxy_routes.sys_probe.run
 
@@ -255,6 +271,35 @@ def test_observed_ps_failure_is_reported_not_empty(monkeypatch):
     monkeypatch.setattr(proxy_routes.sys_probe, "run", dead)
     snap = proxy_routes.snapshot()
     assert snap.error and proxy_policy.observed(snap) == []
+
+
+def test_ps_not_started_is_reported_not_empty(monkeypatch, tmp_path, capsys):
+    """#487: первый ps не стартовал — это не «ничего не запущено» и не полный пустой снимок."""
+    _not_started(monkeypatch, ("/bin/ps", "-axo"))
+    snap = proxy_routes.snapshot()
+    assert snap.error == "ps недоступен" and not snap.ps_ok and not snap.roles_confirmed
+    assert proxy_routes.probe(("chromium",), "mock") == {"status": "unknown", "source": "n/a",
+                                                        "detail": "ps недоступен"}
+    result = proxy_registry.overview()
+    assert result["proxy_policy"]["partial"]
+    assert {row["running"] for row in result["consumers"] if row["id"] not in ("system", "gui")} == {None}
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(_state(tmp_path, []))]) == 1
+    assert json.loads(capsys.readouterr().out)["observation_error"] == "ps недоступен"
+
+
+def test_lsof_not_started_is_reported_not_zero_sockets(monkeypatch, tmp_path, capsys):
+    """#487: lsof не стартовал — пустота не доказывает «сокетов нет» (direct SYN_SENT не спрятать).
+    Отдельно от таймаута (#483): error без partial, перепроверка не требуется — сокетов нет вовсе."""
+    _not_started(monkeypatch, ("/usr/sbin/lsof",), DIRECT)
+    snap = proxy_routes.snapshot()
+    assert snap.error == "lsof недоступен" and snap.roles_confirmed and not snap.partial
+    assert proxy_policy.observed(snap) == []
+    assert proxy_routes.probe(("desktop",), "mock")["detail"] == "lsof недоступен"
+    rows = {row["id"]: row for row in proxy_registry.overview()["consumers"]}
+    assert rows["desktop"]["running"] is True and rows["desktop"]["partial"]
+    assert rows["desktop"]["runtime"] == "unknown" and "lsof недоступен" in rows["desktop"]["detail"]
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(_state(tmp_path, []))]) == 1
+    assert json.loads(capsys.readouterr().out)["observation_error"] == "lsof недоступен"
 
 
 def test_observed_empty_snapshot_is_not_a_failure(monkeypatch):
