@@ -70,6 +70,7 @@ import go_proxy  # 2026-09-30: тумблер Go-модулей в обход GF
 import isolate_firewall  # protect: вкл/откл PF-изоляции Anthropic (strict-подсети, 2026-10-09)
 import vscode_proxy  # issue #185: scoped SOCKS5 для codex-расширения через VSCode http.proxy
 import ao_proxy  # issue #436: scmProxyUrl AO-демона синхронен с эффективным прокси srouter
+import node_repl_proxy  # issue #492: прокси окружения MCP node_repl (config.toml · mcp_servers.node_repl.env)
 import health  # doctor-проверки стека
 import privoxy_audit  # пассивный root-owned аудит lifecycle-команд Privoxy (#122)
 import privoxy_system  # root-gated system LaunchDaemon для Privoxy (#122)
@@ -534,6 +535,103 @@ def cmd_wrappers_codex_app(args) -> int:
     return 0 if st["status"] == "ok" else 1
 
 
+_NODE_REPL_STATES = {"managed-on": "корректно", "absent": "отсутствует", "foreign": "чужая",
+                     "mixed": "частично", "unknown": "неизвестно"}
+
+
+def _print_node_repl_native(report):
+    """Результат для нативного MCP — по конфигурации, без выводов из песочницы дочернего JS."""
+    foreign = ", ".join(f"{key}={value}" for key, value in report["foreign"].items())
+    if report["state"] == "managed-on":
+        return f"{len(report['managed'])} из {len(node_repl_proxy.KEYS)} ключей на месте — новые экземпляры node_repl получат маршрут"
+    if report["managed"]:
+        return (f"на месте {len(report['managed'])} из {len(node_repl_proxy.KEYS)}; "
+                + ("чужие: " + foreign if foreign else "отсутствуют: " + ", ".join(report["absent"])))
+    if foreign:
+        return f"чужие значения: {foreign} — srouter их не перезаписывает без --force"
+    detail = f"; {report['detail']}" if report["detail"] else ""
+    if report["server"] is False:
+        return f"ключи прокси отсутствуют{detail}"
+    return "ключи прокси отсутствуют — новые экземпляры node_repl идут напрямую" + detail
+
+
+def _print_node_repl_status(report, processes):
+    state = report["state"]
+    print(f"node-repl-proxy: {_NODE_REPL_STATES[state]} ({state})")
+    print(f"  источник: {report['config']} → {node_repl_proxy.SOURCE}")
+    print(f"  владелец секции: {report['owner']}")
+    if state == "unknown":
+        print(f"  причина: {report['detail'] or report['proxy_err']}")
+    else:
+        print(f"  значения: clients.{node_repl_proxy.CLIENT} ({report['proxy_source']}) → "
+              f"HTTP(S)_PROXY {report['proxy']}, ALL_PROXY {report['socks']}, NO_PROXY loopback, "
+              "NODE_USE_ENV_PROXY=1")
+        print(f"  нативный MCP: {_print_node_repl_native(report)}")
+        print(f"  дочерний JS: {node_repl_proxy.JS_NOTE}")
+        print("  применено srouter: rollback вернёт прежние значения" if report["lease"] else
+              "  srouter значения не записывал: rollback снимет ключи по совпадению значения")
+    if processes["error"] or processes["partial"]:
+        print(f"  процессы: снимок неполный ({processes['error'] or 'частичный снимок'})")
+    for title, group in (("нативный MCP", "native"), ("дочерний JS", "js")):
+        if not processes[group]:
+            print(f"  процессы · {title}: не запущены")
+        for row in processes[group]:
+            print(f"  процессы · {title} PID {row['pid']}: env {', '.join(row['proxy']) or 'без прокси-переменных'};"
+                  f" {'NODE_USE_ENV_PROXY=1' if row['node_env_proxy'] else 'NODE_USE_ENV_PROXY не задан'};"
+                  f" сокеты: {', '.join(row['sockets']) or 'нет'}")
+    if state == "managed-on":
+        print("  ничего делать не нужно; после обновления или перезапуска Codex проверь снова: "
+              "srouter node-repl-proxy status")
+    elif state != "unknown":
+        if report["server"] is False:
+            print("  секцию создаёт ChatGPT.app/Codex при запуске; затем: srouter node-repl-proxy restore")
+        elif report["foreign"]:
+            print("  восстановление: srouter node-repl-proxy restore --force "
+                  "(чужие строки сохраняются в лизинг, их вернёт rollback)")
+        else:
+            print("  восстановление: srouter node-repl-proxy restore")
+
+
+def cmd_node_repl_proxy(args) -> int:
+    """status|restore|rollback прокси окружения MCP node_repl (node_repl_proxy, #492).
+
+    status — диагностика [mcp_servers.node_repl.env] отдельно от desktop-node и глобального
+    окружения: rc 0 — корректна, 1 — отсутствует/чужая, 2 — нечитаема. restore/rollback —
+    явные действия с бэкапом и атомарной записью; работающие сессии не прерывают — маршрут
+    получают только новые экземпляры node_repl после перечитывания конфигурации.
+    """
+    paths = {"path": getattr(args, "config", None),
+             "state_path": getattr(args, "state", None) or InstallEnv.from_env().state_path}
+    action = getattr(args, "node_repl_action", "status")
+    if action == "status":
+        report = node_repl_proxy.status(**paths)
+        _print_node_repl_status(report, node_repl_proxy.live())
+        return {"managed-on": 0, "unknown": 2}.get(report["state"], 1)
+    if action == "restore":
+        result = node_repl_proxy.restore(force=bool(getattr(args, "force", False)), **paths)
+    else:
+        result = node_repl_proxy.rollback(**paths)
+    if not result["ok"]:
+        print(f"node-repl-proxy: отказ — {result['err']}")
+        if result.get("conflict"):
+            print("  перезаписать осознанно: srouter node-repl-proxy restore --force "
+                  "(прежние строки сохраняются в лизинг, их вернёт rollback)")
+        return 1
+    if not result["changed"]:
+        print("node-repl-proxy: " + ("откатывать нечего — ключей srouter в конфиге нет."
+                                     if action == "rollback" else "настройка уже корректна — ничего не изменено."))
+    elif action == "restore":
+        print(f"node-repl-proxy: восстановлено — {len(node_repl_proxy.KEYS)} ключей прокси в "
+              f"{node_repl_proxy.SOURCE}. Бэкап: {result['backup']}")
+        print("  Работающие сессии не прерываются: маршрут получат новые экземпляры node_repl после "
+              "перечитывания конфигурации. Проверка новых процессов: srouter node-repl-proxy status")
+    else:
+        kept = f"; сохранены изменённые после restore: {', '.join(result['kept'])}" if result["kept"] else ""
+        print(f"node-repl-proxy: откат — снято {len(result['removed'])}, возвращено прежних "
+              f"{len(result['restored'])}{kept}." + (f" {result['err']}" if result.get("err") else ""))
+    return 0
+
+
 def cmd_uninstall(args, *, runner=None) -> int:
     """Вернуть прежние настройки; данные и зависимости удалять только по отдельному выбору."""
     env = _env_from_args(args)
@@ -636,8 +734,11 @@ def cmd_uninstall(args, *, runner=None) -> int:
     # issue #436: снять НАШЕ scmProxyUrl AO-демона (xray остановлен — мёртвый socks в
     # настройке демона ломал бы его SCM-клиентов). Value-match: чужое не трогаем (#112).
     ap = ao_proxy.disable()
+    # issue #492: снять НАШИ ключи прокси из [mcp_servers.node_repl.env] — после остановки xray
+    # мёртвый прокси в окружении MCP ломал бы node_repl. Value-match: чужое не трогаем (#112).
+    np_ = node_repl_proxy.rollback(state_path=state_path)
     for label, status in (("Claude Code", cp), ("git github-proxy", gp), ("VSCode", vp),
-                          ("AO scm-proxy", ap)):
+                          ("AO scm-proxy", ap), ("node_repl MCP", np_)):
         if not status.get("ok") or status.get("err"):
             errors.append(f"{label} не восстановлен: {status.get('err', 'unknown')}")
 
@@ -2122,6 +2223,27 @@ def build_parser() -> argparse.ArgumentParser:
     ao_codex = sub.add_parser("ao-codex-proxy", help="Прокси новых процессов Codex в AO, отдельно от SCM.")
     ao_codex.add_argument("action", choices=("status", "sync", "clear"))
     ao_codex.set_defaults(func=cmd_ao_codex_proxy)
+
+    # node-repl-proxy (#492): прокси окружения MCP node_repl живёт только в таблице env самого
+    # сервера; ChatGPT.app перезаписывает таблицу при запуске — настройку проверяем и восстанавливаем явно.
+    p_nrp = sub.add_parser(
+        "node-repl-proxy",
+        help="Прокси окружения MCP node_repl (Codex/ChatGPT.app): status | restore | rollback.")
+    p_nrp_sub = p_nrp.add_subparsers(dest="node_repl_action", required=True)
+    for sub_name, sub_help in (
+        ("status", "Диагностика [mcp_servers.node_repl.env]: отсутствует / корректно / чужая."),
+        ("restore", "Восстановить ключи прокси (бэкап, атомарная запись; чужие — только --force)."),
+        ("rollback", "Точечный откат: снять только ключи srouter, вернуть прежние строки."),
+    ):
+        sp = p_nrp_sub.add_parser(sub_name, help=sub_help)
+        sp.add_argument("--config", default=None,
+                        help="Путь к config.toml (по умолчанию $CODEX_HOME/config.toml или ~/.codex/config.toml).")
+        sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
+        if sub_name == "restore":
+            sp.add_argument("--force", action="store_true",
+                            help="Перезаписать ЧУЖИЕ значения ключей прокси (#307); прежние строки "
+                                 "сохраняются в лизинг и возвращаются rollback.")
+        sp.set_defaults(func=cmd_node_repl_proxy)
 
     # go-proxy (2026-09-30): тумблер Go-модулей в обход GFW. proxy.golang.org — чёрная дыра
     # напрямую; транспортного конфига у Go нет → режимы mirror (GOPROXY=goproxy.cn) и

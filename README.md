@@ -790,6 +790,45 @@ loopback-порты и отдельный Xray. Штатный запуск че
 локальный способ вернуть последнюю рабочую конфигурацию и успешный тест связи в
 новой сессии. Текущая сессия не получает скрытого исключения.
 
+## Прокси окружения MCP node_repl (#492)
+
+Codex не передаёт прокси-переменные родителя в окружение MCP-сервера. `node_repl` (профиль
+`tool-node_repl`) берёт их только из таблицы `[mcp_servers.node_repl.env]` в `config.toml`
+(`$CODEX_HOME`, по умолчанию `~/.codex`) — это отдельный источник от `desktop-node` (NodeService
+приложения, блок `~/.zshrc`) и от глобального окружения. Секцию пишет само ChatGPT.app:
+`config/batchWrite` с `replace` подставляет заново собранную таблицу при запуске, поэтому
+дописанные ключи могут пропасть после обновления или перезапуска приложения.
+
+```bash
+srouter node-repl-proxy status              # rc 0 — корректно, 1 — отсутствует или чужая, 2 — нечитаема
+srouter node-repl-proxy restore [--force]   # восстановить девять ключей: бэкап, атомарная запись
+srouter node-repl-proxy rollback            # точечный откат: только ключи srouter
+```
+
+`status` различает отсутствующую, корректную и чужую настройку и показывает живые процессы
+раздельно: нативный MCP (`node_repl`) и дочерний JS (worker инструмента `js`). Значения берутся
+из существующей настройки `clients.chatgpt_app` (`srouter.local.json`): `HTTP_PROXY` и
+`HTTPS_PROXY` — HTTP-форма входа Xray, `ALL_PROXY` — SOCKS5h, `NO_PROXY` — loopback, оба регистра,
+`NODE_USE_ENV_PROXY=1`. Глобальные переменные не добавляются. `--config` и `--state` задают
+другой профиль и state.
+
+`restore` идемпотентен: на корректной настройке ничего не пишет. Перед записью создаёт поколение
+бэкапа `config.toml.srouter-backup-<время>` и лизинг с прежними строками ключей
+(`config.toml.srouter-proxy-backup.json`). Правятся только строки этих девяти ключей: права
+файла и остальной TOML сохраняются, результат сверяется разбором. Чужие значения перезаписываются
+только с `--force`. `rollback` снимает лишь ключи, равные управляемым значениям, и возвращает
+прежние строки из лизинга; изменённые после `restore` ключи остаются. `srouter uninstall`
+вызывает тот же откат.
+
+Ограничения. Работающие процессы не прерываются: маршрут получают только новые экземпляры
+`node_repl` после перечитывания конфигурации. Сам `node_repl` использует прокси из своей таблицы,
+а worker инструмента `js` запускается с минимальным окружением, и его `fetch` идёт напрямую
+(в песочнице Codex — `EPERM`); это не доказывает маршрут MCP, srouter песочницу не меняет.
+Codex пишет `config.toml` без общего файлового замка: его запись сразу после `restore` может
+снять ключи — следующая проверка `status` это покажет. Если `env` задан inline-таблицей или
+точечными ключами, srouter отказывается без записи. Живая проверка на временном профиле —
+[tests/macos/README.md](tests/macos/README.md) (`SROUTER_NODE_REPL_LAB=1`).
+
 ## Ручная отметка качества интернета `srouter mark`
 
 ```bash
@@ -1495,6 +1534,45 @@ invalidates the whole list. See [PolicyLab](macos/PolicyLab/README.md) for
 the separate experimental VM filter.
 The panel and doctor show the matching rule number or rejection reason.
 No live enforcement is enabled. See the [isolated macOS test](tests/macos/README.md).
+
+## Proxy environment of the node_repl MCP (#492)
+
+Codex does not pass the parent's proxy variables into the environment of an MCP server.
+`node_repl` (profile `tool-node_repl`) takes them only from the `[mcp_servers.node_repl.env]`
+table in `config.toml` (`$CODEX_HOME`, `~/.codex` by default). That is a separate source from
+`desktop-node` (the app's NodeService, the `~/.zshrc` block) and from the global environment.
+ChatGPT.app owns the section: `config/batchWrite` with `replace` substitutes a rebuilt table at
+launch, so added keys can disappear after an app update or restart.
+
+```bash
+srouter node-repl-proxy status              # rc 0 — correct, 1 — missing or foreign, 2 — unreadable
+srouter node-repl-proxy restore [--force]   # restore the nine keys: backup, atomic write
+srouter node-repl-proxy rollback            # targeted rollback: only the srouter keys
+```
+
+`status` tells a missing, correct and foreign setting apart and shows live processes
+separately: the native MCP (`node_repl`) and the child JS (the worker of the `js` tool). The
+values come from the existing `clients.chatgpt_app` setting (`srouter.local.json`):
+`HTTP_PROXY` and `HTTPS_PROXY` in the HTTP form of the Xray listener, `ALL_PROXY` as SOCKS5h,
+`NO_PROXY` with loopback, both letter cases, `NODE_USE_ENV_PROXY=1`. No global variables are
+added. `--config` and `--state` select another profile and state.
+
+`restore` is idempotent: it writes nothing when the setting is already correct. Before writing
+it creates a backup generation `config.toml.srouter-backup-<time>` and a lease with the previous
+key lines (`config.toml.srouter-proxy-backup.json`). Only the lines of these nine keys are
+edited: file permissions and the rest of the TOML are preserved, and the result is verified by
+parsing. Foreign values are overwritten only with `--force`. `rollback` removes only keys equal
+to the managed values and returns the previous lines from the lease; keys changed after
+`restore` stay. `srouter uninstall` calls the same rollback.
+
+Limitations. Running processes are not interrupted: only new `node_repl` instances get the route
+after the configuration is re-read. `node_repl` itself uses the proxy from its table, while the
+worker of the `js` tool starts with a minimal environment and its `fetch` goes direct (`EPERM`
+inside the Codex sandbox); that does not prove the MCP route, and srouter leaves the sandbox
+alone. Codex writes `config.toml` without a shared file lock: its write right after `restore`
+can drop the keys — the next `status` shows that. If `env` is an inline table or dotted keys,
+srouter refuses without writing. The live check on a temporary profile is in
+[tests/macos/README.md](tests/macos/README.md) (`SROUTER_NODE_REPL_LAB=1`).
 
 ## Manual internet-quality mark `srouter mark`
 
