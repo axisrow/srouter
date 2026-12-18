@@ -288,9 +288,9 @@ def test_ps_not_started_is_reported_not_empty(monkeypatch, tmp_path, capsys):
 
 
 def test_lsof_not_started_is_reported_not_zero_sockets(monkeypatch, tmp_path, capsys):
-    """#487: lsof не стартовал — пустота не доказывает «сокетов нет» (direct SYN_SENT не спрятать).
-    Отдельно от таймаута (#483): error без partial, перепроверка не требуется — сокетов нет вовсе."""
-    _not_started(monkeypatch, ("/usr/sbin/lsof",), DIRECT)
+    """#487: lsof не стартовал — пустой вывод не доказывает «сокетов нет»: снимок с ошибкой, а не
+    полный и пустой. Отдельно от таймаута (#483): error без partial, сокетов нет вовсе."""
+    _not_started(monkeypatch, ("/usr/sbin/lsof",))
     snap = proxy_routes.snapshot()
     assert snap.error == "lsof недоступен" and snap.roles_confirmed and not snap.partial
     assert proxy_policy.observed(snap) == []
