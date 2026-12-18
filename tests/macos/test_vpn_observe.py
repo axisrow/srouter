@@ -90,7 +90,9 @@ def test_monitor_refuses_physical_mac(monkeypatch):
 
 def test_monitor_samples_vm_without_inventing_data(monkeypatch, capsys):
     """Позитивная ветка main(): гость подтверждён → цикл печатает JSON-строки и завершается без
-    падения, даже если программ гостя нет — данные не выдумываются (effective=unknown, saved=null)."""
+    падения, даже если программ гостя нет — данные не выдумываются (effective=unknown, saved=null).
+    #487: инструмент гостя не стартовал (rc=None без таймаута) — выборка помечена partial,
+    а не выглядит полной и пустой."""
     monkeypatch.setattr(watch.sys, "argv", ["vpn_observe.py", "--seconds", "1"])
     monkeypatch.setattr(watch.sys, "platform", "darwin")
     monkeypatch.setenv("SROUTER_VM_ACCEPTANCE", "1")
@@ -110,3 +112,4 @@ def test_monitor_samples_vm_without_inventing_data(monkeypatch, capsys):
     row, = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert row["effective"] == "unknown" and row["saved"] is None and row["roles"] == []
     assert row["vpn_interface"] is None and row["tcp"] == {} and row["seconds"] == 0.0
+    assert row["partial"], "ps не стартовал — это сбой инструмента, а не «в госте пусто»"
