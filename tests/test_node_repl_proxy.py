@@ -295,6 +295,60 @@ def test_foreign_setting_is_a_conflict_until_force_and_rollback_returns_it_byte_
     assert not lease_file(profile).exists() and len(backups(profile)) == 1
 
 
+OFFICE = CORPORATE.splitlines(keepends=True)[0]
+OFFICE_HTTPS = CORPORATE.splitlines(keepends=True)[1]
+
+
+def test_rollback_does_not_resurrect_values_removed_before_the_last_restore(profile):
+    """force на чужих значениях → приложение пересоздало секцию → restore без force → rollback.
+    Чужие строки исчезли ещё ДО второго restore (их убрало приложение, не srouter): лизинг
+    описывает только то, что заменил последний restore, — возвращать нечего."""
+    profile.config.write_text(hand_made(CORPORATE))
+    assert nrp.restore(force=True)["changed"] is True
+    recreated = (HEAD.replace("example-model", "example-model-2")
+                 + SECTION.replace("0.0.0-example", "1.0.0-example") + TAIL)
+    profile.config.write_text(recreated)
+    assert nrp.restore()["changed"] is True
+    assert json.loads(lease_file(profile).read_text())["raw"] == {}
+    result = nrp.rollback()
+    assert result["restored"] == [] and result["removed"] == list(MANAGED)
+    assert profile.config.read_text() == recreated and not lease_file(profile).exists()
+
+
+def test_lease_keeps_previous_lines_only_for_keys_still_managed(profile):
+    """Ключи, заменённые раньше и до сих пор стоящие нашим значением, остаются обязанностью
+    отката: после промежуточного restore (удалённый ключ дополнился) чужие строки
+    возвращаются байт-в-байт. Семь ручных строк, совпавших с нашими, лизинг не описывает —
+    rollback снимает их по совпадению значения."""
+    original = hand_made(OFFICE + OFFICE_HTTPS
+                         + LINES.replace(f'HTTP_PROXY = "{HTTP}"\n', "").replace(f'HTTPS_PROXY = "{HTTP}"\n', ""))
+    after = HEAD + SECTION.replace(ENV_HEADER, ENV_HEADER + OFFICE + OFFICE_HTTPS) + TAIL
+    profile.config.write_text(original)
+    assert nrp.restore(force=True)["changed"] is True
+    profile.config.write_text(profile.config.read_text().replace(f'no_proxy = "{LOOPBACK}"\n', ""))
+    assert nrp.restore()["changed"] is True
+    assert json.loads(lease_file(profile).read_text())["raw"] == {"HTTP_PROXY": OFFICE, "HTTPS_PROXY": OFFICE_HTTPS}
+    result = nrp.rollback()
+    assert result["restored"] == ["HTTP_PROXY", "HTTPS_PROXY"]
+    assert result["removed"] == [key for key in MANAGED if key not in ("HTTP_PROXY", "HTTPS_PROXY")]
+    assert profile.config.read_text() == after and not lease_file(profile).exists()
+
+
+def test_lease_drops_previous_line_of_a_key_that_was_absent_before_restore(profile):
+    """Тот же случай, но перед вторым restore пользователь стёр ключ, у которого в лизинге
+    была прежняя чужая строка: новый restore создал ключ заново, откатывать нечего —
+    rollback снимает его, а не возвращает строку, исчезнувшую до restore."""
+    rest = LINES.replace(f'HTTP_PROXY = "{HTTP}"\n', "").replace(f'HTTPS_PROXY = "{HTTP}"\n', "")
+    profile.config.write_text(hand_made(OFFICE + OFFICE_HTTPS + rest))
+    assert nrp.restore(force=True)["changed"] is True
+    profile.config.write_text(profile.config.read_text().replace(f'HTTPS_PROXY = "{HTTP}"\n', ""))
+    assert nrp.restore()["changed"] is True
+    assert json.loads(lease_file(profile).read_text())["raw"] == {"HTTP_PROXY": OFFICE}
+    result = nrp.rollback()
+    assert result["restored"] == ["HTTP_PROXY"] and "HTTPS_PROXY" in result["removed"]
+    assert profile.config.read_text() == HEAD + SECTION.replace(ENV_HEADER, ENV_HEADER + OFFICE) + TAIL
+
+
 def test_rollback_touches_only_managed_keys_and_keeps_later_edits(profile):
     nrp.restore()
     later = 'BROWSER_USE_CODEX_APP_VERSION = "2.0.0-example"\nCUSTOM_NOTE = "оставить"\n# комментарий пользователя\n'
@@ -347,6 +401,20 @@ def test_server_without_env_table_gets_one_and_rollback_restores_bytes(profile, 
     assert profile.config.read_text() == original and not lease_file(profile).exists()
 
 
+def test_created_table_is_remembered_until_the_section_is_recreated(profile):
+    """Таблицу env создал srouter; следующий restore только дополнил удалённый ключ — таблица
+    всё ещё наша, и откат снимает её вместе с ключами. После пересоздания секции — уже нет."""
+    original = HEAD + SERVER_ONLY + TAIL
+    profile.config.write_text(original)
+    nrp.restore()
+    profile.config.write_text(profile.config.read_text().replace(f'NO_PROXY = "{LOOPBACK}"\n', ""))
+    assert nrp.restore()["changed"] is True
+    saved = json.loads(lease_file(profile).read_text())
+    assert saved["created_table"] is True and saved["raw"] == {}
+    assert nrp.rollback()["removed"] == list(MANAGED)
+    assert profile.config.read_text() == original and not lease_file(profile).exists()
+
+
 @pytest.mark.parametrize("damage", ["server", "tomllib", "lock", "lease"])
 def test_restore_refuses_without_mutation(profile, damage, monkeypatch):
     if damage == "server":
@@ -395,6 +463,44 @@ def test_failed_write_leaves_original_and_lease_untouched(profile, monkeypatch):
     failing["config"] = True
     assert nrp.rollback()["ok"] is False
     assert profile.config.read_bytes() == kept and lease_file(profile).exists()
+
+
+def test_tmp_file_creation_failure_is_a_structured_refusal(profile, monkeypatch, capsys):
+    """ENOSPC/EMFILE/каталог без права на запись при создании tmp — отказ {ok: False, err},
+    а не исключение из restore/rollback (в uninstall оно рвало бы откат посреди пути)."""
+    broken = {"on": True}
+    mkstemp = nrp.tempfile.mkstemp
+
+    def flaky(*args, **kwargs):
+        if broken["on"]:
+            raise OSError(28, "No space left on device")
+        return mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr(nrp, "tempfile", SimpleNamespace(mkstemp=flaky))
+    original = profile.config.read_bytes()
+    assert command("restore") == 1
+    out = capsys.readouterr().out
+    assert "отказ" in out and "Traceback" not in out
+    assert profile.config.read_bytes() == original and not lease_file(profile).exists()
+    broken["on"] = False
+    assert nrp.restore()["ok"]
+    kept = profile.config.read_bytes()
+    broken["on"] = True
+    result = nrp.rollback()
+    assert result["ok"] is False and "запис" in result["err"]
+    assert profile.config.read_bytes() == kept and lease_file(profile).exists()
+
+
+def test_lock_reports_unavailable_and_does_not_mask_body_errors(tmp_path, monkeypatch):
+    target = tmp_path / "config.toml"
+    monkeypatch.setattr(nrp, "LOCK_WAIT", 0.0)
+    with nrp._locked(target) as locked:
+        assert locked is True
+        with nrp._locked(target) as second:  # тот же процесс держит flock другим дескриптором
+            assert second is False
+    with pytest.raises(OSError):  # ошибка тела проходит как есть, не превращаясь в RuntimeError
+        with nrp._locked(target):
+            raise OSError(28)
 
 
 def test_change_during_operation_is_not_overwritten(profile, monkeypatch):

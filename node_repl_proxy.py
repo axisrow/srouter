@@ -74,6 +74,7 @@ JS_NOTE = ("worker инструмента js не наследует прокс�
 KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "http_proxy", "https_proxy", "all_proxy", "no_proxy", "NODE_USE_ENV_PROXY")
 NO_PROXY_KEYS = ("NO_PROXY", "no_proxy")
+_TABLE_FLAGS = ("created_table", "blank_before", "blank_after", "eof_newline")  # как srouter добавлял таблицу
 LOCK_WAIT = 5.0
 
 _HEADER = re.compile(r"[ \t]*\[+([^\n]*?)\]+[ \t]*(?:#.*)?$")
@@ -216,7 +217,8 @@ def _create(lines, found, env):
     if header < 0:
         raise _Unsupported(f"[{TABLE}] задана неявно (inline-таблицей или точечными ключами)")
     newline = _newline(lines[header])
-    created = {"created_table": True, "blank_before": False, "blank_after": False, "eof_newline": False}
+    created = dict.fromkeys(_TABLE_FLAGS, False)
+    created["created_table"] = True
     block = [f"[{TABLE}.env]{newline}"] + [_render("", key, env[key], newline) for key in KEYS]
     created["blank_before"] = bool(lines[end - 1].strip())  # как пишет приложение: под-таблица после пустой строки
     block = ([newline] if created["blank_before"] else []) + block
@@ -347,6 +349,14 @@ def _unchanged(path, text):
         return False
 
 
+def _missing(path):
+    """Файла нет. Ошибка stat — не «нет»: дальше _load даст структурированный отказ."""
+    try:
+        return not path.exists()
+    except OSError:
+        return False
+
+
 def _load(path):
     """(text, data, meta) под локом; при отказе — (None, причина)."""
     try:
@@ -364,10 +374,14 @@ def _meta(path):
 
 
 def _write(path, data, meta):
-    """Атомарная замена (tmp + fsync + rename) с сохранением режима и владельца. True при успехе."""
-    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    tmp = Path(name)
+    """Атомарная замена (tmp + fsync + rename) с сохранением режима и владельца. True при успехе.
+
+    Не бросает: OSError на любой стадии (нет места, исчерпаны дескрипторы, каталог без права на
+    запись) — структурированный отказ вызывающего, исходный файл не тронут."""
+    tmp = None
     try:
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
         with os.fdopen(fd, "wb") as handle:
             os.fchmod(handle.fileno(), meta["mode"])
             if (meta["uid"], meta["gid"]) != (os.geteuid(), os.getegid()):
@@ -379,10 +393,11 @@ def _write(path, data, meta):
         local_state._fsync_parent_dir(path)
         return True
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
 
 
@@ -406,7 +421,10 @@ def _locked(path):
     flock на config.toml.lock и своего файла замка не оставляют. Его запись в окне операции
     ловится перечитыванием перед заменой и контролем после записи; запись Codex ПОСЛЕ нашей
     могла бы снять ключи — это видно следующему status (документированный остаточный риск, как
-    у git_proxy). Ждём лок не дольше LOCK_WAIT: работающие сессии не прерываем."""
+    у git_proxy). Ждём лок не дольше LOCK_WAIT: работающие сессии не прерываем.
+
+    Недоступный лок даёт False; ошибка внутри тела проходит вызывающему как есть (try/except
+    вокруг yield превращал бы её в RuntimeError от contextlib)."""
     try:
         fd = os.open(path.parent / (path.name + ".srouter-proxy-lock"), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
@@ -422,9 +440,12 @@ def _locked(path):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
-        yield True
     except OSError:
+        os.close(fd)
         yield False
+        return
+    try:
+        yield True
     finally:
         os.close(fd)
 
@@ -554,7 +575,7 @@ def restore(path=None, state_path=None, force=False) -> dict:
         return {"ok": False, "changed": False,
                 "err": f"{entry['err']}; восстановление отменено — исправь clients.{CLIENT}.proxy "
                        "в srouter.local.json"}
-    if not path.exists():
+    if _missing(path):
         return {"ok": False, "changed": False, "err": f"{path} не найден — профиль Codex не создан"}
     with _locked(path) as locked:
         if not locked:
@@ -564,7 +585,7 @@ def restore(path=None, state_path=None, force=False) -> dict:
             return {"ok": False, "changed": False, "err": err}
         text, data, meta = loaded
         try:
-            state, _done, _absent, foreign = _classify(data, managed)
+            state, done, _absent, foreign = _classify(data, managed)
             server, env = _tables(data)
         except ValueError as exc:
             return {"ok": False, "changed": False, "err": f"конфиг нечитаем: {exc}"}
@@ -582,8 +603,14 @@ def restore(path=None, state_path=None, force=False) -> dict:
         except (_Unsupported, ValueError) as exc:
             return {"ok": False, "changed": False, "state": state, "err": f"{exc} — правь {SOURCE} вручную"}
         previous = _read_lease(path)
-        lease = {"version": 1, "created_table": False, "blank_before": False, "blank_after": False,
-                 "eof_newline": False, "raw": {**(previous or {}).get("raw", {}), **raw}, **(created or {})}
+        # Лизинг описывает только то, что заменил srouter и что до сих пор на месте. Строка
+        # ключа, заменённого раньше, нужна откату, пока ключ стоит нашим значением; ключи,
+        # исчезнувшие между запусками (секцию пересоздало приложение), откатывать не на что.
+        # Таблица, созданная srouter, остаётся нашей, пока в ней есть наши ключи.
+        lease = {"version": 1, **dict.fromkeys(_TABLE_FLAGS, False), "raw": dict(raw), **(created or {})}
+        if done and not created:
+            lease["raw"].update({key: line for key, line in (previous or {}).get("raw", {}).items() if key in done})
+            lease.update({flag: (previous or {}).get(flag, False) for flag in _TABLE_FLAGS})
         made = _backup(path)
         if not made:
             return {"ok": False, "changed": False, "err": "не удалось создать резервную копию конфига"}
@@ -610,7 +637,7 @@ def rollback(path=None, state_path=None) -> dict:
     nothing = {"ok": True, "changed": False, "removed": [], "restored": [], "kept": []}
     if managed is None or entry["err"]:
         return {"ok": False, "changed": False, "err": f"{entry['err']}; настройки не тронуты"}
-    if not path.exists():
+    if _missing(path):
         return dict(nothing)
     with _locked(path) as locked:
         if not locked:
