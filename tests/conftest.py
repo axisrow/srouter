@@ -217,3 +217,17 @@ def _block_ao_daemon_http(monkeypatch):
     """
     import ao_proxy
     monkeypatch.setattr(ao_proxy, "_daemon_base_url", lambda *a, **k: None)
+
+
+@pytest.fixture(scope="session")
+def _absent_codex_config(tmp_path_factory):
+    return tmp_path_factory.mktemp("no-codex-config") / "config.toml"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_codex_config(monkeypatch, _absent_codex_config):
+    """Глобальный предохранитель (issue #492): ни один тест не читает и не правит рабочий
+    ~/.codex/config.toml через путь по умолчанию node_repl_proxy (CLI и uninstall).
+    Тесты самого модуля задают путь явно или через SROUTER_CODEX_CONFIG / --config."""
+    monkeypatch.setenv("SROUTER_CODEX_CONFIG", str(_absent_codex_config))
+    monkeypatch.delenv("CODEX_HOME", raising=False)

@@ -78,6 +78,9 @@ def _stub_cmd_uninstall_internals(monkeypatch, *, env_ok, leftover=None, tty=Tru
     monkeypatch.setattr(srouter_cli, "_remove_codex_isolation",
                         lambda *a: {"ok": True, "note": "Codex PF: mock."})
     monkeypatch.setattr(srouter_cli, "_remove_claude_app_wrapper", lambda: "")
+    # issue #492: node_repl_proxy.rollback лезет в ~/.codex/config.toml — замокан.
+    monkeypatch.setattr(srouter_cli, "node_repl_proxy",
+                        SimpleNamespace(rollback=lambda **k: {"ok": True, "changed": False}))
     # ЕДИНСТВЕННЫЙ варьируемый параметр: статус env-cleanup.
     monkeypatch.setattr(srouter_cli, "_remove_launchctl_env",
                         lambda runner, env=None: {"ok": env_ok, "note": "Codex env: mock."})
@@ -246,3 +249,31 @@ def test_cmd_uninstall_disables_ao_scm_proxy(monkeypatch):
 
     assert rc == 0
     assert calls["ao_disable"] == 1, "uninstall обязан снять scmProxyUrl AO (issue #436)"
+
+
+# ============== issue #492: uninstall снимает НАШИ ключи прокси из окружения MCP node_repl ==============
+def test_cmd_uninstall_rolls_back_node_repl_proxy(monkeypatch):
+    """issue #492: после остановки xray мёртвый прокси в [mcp_servers.node_repl.env] ломал бы
+    node_repl — uninstall обязан вызвать node_repl_proxy.rollback (value-match: чужое не трогаем)."""
+    _stub_cmd_uninstall_internals(monkeypatch, env_ok=True, tty=False)
+    calls = []
+    monkeypatch.setattr(srouter_cli, "node_repl_proxy", SimpleNamespace(
+        rollback=lambda **k: (calls.append(k), {"ok": True, "changed": True})[1]))
+
+    rc = srouter.cmd_uninstall(_args(yes=True))
+
+    assert rc == 0
+    assert len(calls) == 1, "uninstall обязан откатить прокси окружения node_repl (issue #492)"
+
+
+def test_cmd_uninstall_returns_nonzero_when_node_repl_proxy_not_removed(monkeypatch, capsys):
+    """Тот же инвариант, что для git-proxy и env-cleanup: rollback ok=False → rc=2, а не тихий успех."""
+    _stub_cmd_uninstall_internals(monkeypatch, env_ok=True, tty=False)
+    monkeypatch.setattr(srouter_cli, "node_repl_proxy", SimpleNamespace(
+        rollback=lambda **k: {"ok": False, "err": "конфиг занят"}))
+
+    rc = srouter.cmd_uninstall(_args(yes=True))
+
+    assert rc == 2
+    err = capsys.readouterr().err.lower()
+    assert "node_repl" in err and "конфиг занят" in err, err

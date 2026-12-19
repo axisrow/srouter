@@ -75,6 +75,7 @@ Never commit `srouter.local.json`, `srouter_config.py`, `.env*`, real diagnostic
 - CC sessions carry no global `HTTPS_PROXY` (empty strings in `~/.claude/settings.json` + NO_PROXY loopback/z.ai/yandex).
 - Explicit tunnel consumers: git per-host config, `codex-srouter` wrapper (socks5h pointwise), `curl -x socks5h://127.0.0.1:10808`, ChatGPT.app/Codex.app via `~/bin/codex-app-proxy` (`--proxy-server=socks5://127.0.0.1:10808`; Dock-запуск флаг не передаёт — `srouter wrappers codex-app install` ставит launcher .app-bundle в `~/Applications` и подменяет Dock-тайл, uninstall возвращает исходный; при NE-VPN primary scutil-снапшот пуст и Chromium без флага уходит direct — контракт 2026-11-05: только 10808, никогда direct).
 - Contract test: `tests/test_codex_env_contract.py` (stub launchctl: zero setenv + all six unsetenv).
+- **MCP `node_repl`** (profile `tool-node_repl`, #492): the parent's proxy env never reaches MCP servers — the route lives only in `[mcp_servers.node_repl.env]` of `~/.codex/config.toml` (values from `clients.chatgpt_app`), managed by `srouter node-repl-proxy status|restore|rollback` (manual action only, no auto-restore). ChatGPT.app replaces that table at launch (`config/batchWrite` replace): re-check with `status` after an app update. It is checked separately from `desktop-node` and from the global environment; the `js` tool worker does not inherit the keys.
 
 ## Manual PF isolation of Anthropic
 

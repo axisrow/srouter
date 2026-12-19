@@ -70,5 +70,9 @@ def source(profile):
     if profile.startswith("desktop"):
         return "clients.chatgpt_app"
     if profile.startswith("tool-"):
+        # node_repl запускает Codex как MCP-сервер: прокси берёт только из своей таблицы env,
+        # значение — из настройки клиента (issue #492). Остальные инструменты — своим окружением.
+        if profile == "tool-node_repl":
+            return "clients.chatgpt_app · mcp_servers.node_repl.env"
         return "tool-specific / env"
     return "unknown"

@@ -313,6 +313,10 @@ class Snapshot:
                     self.app_proxy_flag = True
                 for key, value in _PROXY_SETTING.findall(values):
                     process["settings"][key] = safe_proxy(value)
+                if process["client"] == "tools":
+                    # node_repl и его node-потомки читают прокси окружения только с этим флагом (#492).
+                    process["node_env_proxy"] = bool(re.search(
+                        r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
                 if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)

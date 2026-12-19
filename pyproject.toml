@@ -37,6 +37,7 @@ py-modules = [
     "codex_wrappers",
     "claude_wrappers",
     "codex_app_launcher",
+    "node_repl_proxy",
     "srouter_launchd",
     "install_lib",
     "install_plist",
