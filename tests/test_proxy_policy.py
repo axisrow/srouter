@@ -116,6 +116,42 @@ def test_parent_scope_and_udp_failures_are_visible(monkeypatch, tmp_path):
     assert rows["tools"]["policy"]["enforced"] is False
 
 
+AO_DAEMON = "/Applications/Agent Orchestrator.app/Contents/Resources/daemon/ao"
+CODEX_BIN = ("/opt/homebrew/lib/node_modules/@openai/codex/node_modules/"
+             "@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex")
+
+
+def test_ao_direct_socket_is_exempt_but_codex_ao_child_raises_bypass(monkeypatch, tmp_path):
+    """#491: право самого AO на прямой сокет не переносится на потомка.
+
+    Прямой сокет процесса ao — инвентарь без тревоги обхода (решение владельца
+    2026-12-18 по #486: scmProxyUrl покрывает только SCM-клиенты демона, прочие его
+    исходящие, например телеметрия, идут напрямую всегда). Тот же прямой сокет у
+    дочернего Codex (родительская цепочка ведёт к ao) остаётся bypass в строке codex
+    с профилем codex-ao — разрешённый выход AO не может скрыть попытку потомка.
+    """
+    monkeypatch.setattr(proxy_policy.local_state, "_DEFAULT_PATH", _state(tmp_path, [GRANT]))
+    _sample(monkeypatch,
+            f"ao 10 user 6u IPv4 TCP 127.0.0.1:50101->203.0.113.9:443 (SYN_SENT)\n{DIRECT}",
+            f"10 1 {AO_DAEMON}\n100 10 {CODEX_BIN}\n",
+            f"10 {AO_DAEMON}\n100 {CODEX_BIN} resume 01a2b3c4\n")
+    consumers = proxy_registry.overview()["consumers"]
+    rows = {row["id"]: row for row in consumers}
+    ao_row = rows["ao"]
+    assert [proc["pid"] for proc in ao_row["processes"]] == ["10"]
+    assert ao_row["processes"][0]["profile"] == "ao"
+    assert ao_row["processes"][0]["sockets"][0]["policy"]["decision"] == "deny"
+    assert ao_row["policy"]["bypass"] == []
+    assert not ao_row["mismatch"]
+    assert proxy_policy.inventory(consumers)["ao"]["decisions"]["direct_forbidden"] == 1
+    codex_row = rows["codex"]
+    assert codex_row["processes"][0]["profile"] == "codex-ao"
+    assert codex_row["processes"][0].get("origin") == "ao"
+    assert any("PID 100" in entry and "SYN_SENT" in entry
+               for entry in codex_row["policy"]["bypass"])
+    assert codex_row["mismatch"]
+
+
 def test_partial_lsof_cannot_hide_a_direct_attempt(monkeypatch):
     _sample(monkeypatch, DIRECT)
     runner = proxy_routes.sys_probe.run

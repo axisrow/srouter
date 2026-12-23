@@ -724,7 +724,11 @@ srouter doctor
 сокеты. Например, `desktop-node` и `tool-node_repl` могут работать одновременно
 по разным маршрутам. При прямой попытке watchdog указывает профиль и состояние.
 Соединение самого AO попадает в инвентарь, но тревогой обхода не считается:
-без `scmProxyUrl` его трафик к SCM идёт напрямую (#199, #473).
+без `scmProxyUrl` его трафик к SCM идёт напрямую (#199, #473). Исключение
+безусловное: `scmProxyUrl` по дизайну покрывает только SCM-клиенты демона
+(#436), а остальной его исходящий трафик — например экспорт телеметрии
+PostHog — идёт напрямую всегда (#491); право AO не распространяется на потомков, прямой
+сокет дочернего Codex остаётся обходом (профиль `codex-ao`, строка `codex`).
 Соединение с прокси само по себе не подтверждает доставку. Проверки в одном
 отчёте используют один снимок правил. Неподтверждённая роль не получает разрешений.
 Вне AO у `exec-server` нет самостоятельного разрешённого профиля.
@@ -1524,7 +1528,11 @@ process count, observed socket paths and decisions. The report excludes raw
 arguments, addresses and environment values. Unconfirmed roles cannot authorize
 connections. An exec-server without a confirmed AO parent has no grant. Sockets
 of AO itself are listed but never raise the bypass alarm: without `scmProxyUrl`
-its SCM traffic goes direct (#199, #473).
+its SCM traffic goes direct (#199, #473). The exemption is unconditional:
+by design `scmProxyUrl` covers only the daemon's SCM clients (#436), while its
+other outbound traffic — such as PostHog telemetry export — always goes direct
+(#491); the grant does not extend to children, and a direct socket of a child
+Codex remains a bypass (profile `codex-ao`, row `codex`).
 
 Audit only. Run `srouter proxy-policy candidates` to review possible destinations
 and `srouter proxy-policy check` to validate the manually selected rules in
