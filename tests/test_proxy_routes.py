@@ -92,12 +92,16 @@ _DIRECT_UDP = "Helper 200 user 57u IPv4 UDP 192.168.3.170:55415->198.51.100.7:44
 
 def _empty_snapshot_mocks(monkeypatch, *, enabled):
     """Снапшот scutil: empty (VPN-окно #470) или живой (SOCKS на Xray). Seed в именном
-    сервисе остаётся включённым в обоих случаях — как на машине 2026-12-18."""
+    сервисе остаётся включённым в обоих случаях — как на машине 2026-12-18. Форма
+    system_proxy_control.status — живая (system_proxy_control.py): target=True,
+    services per-service."""
     monkeypatch.setattr(system_proxy, "status", lambda: {
         "status": "ok", "any_enabled": enabled, "detail": "mock"})
+    socks = {"enabled": True, "server": "127.0.0.1", "port": 10808}
     monkeypatch.setattr(system_proxy_control, "status", lambda *a, **k: {
         "status": "ok", "service": "Wi-Fi", "interface": "en0",
-        "socks": {"enabled": True, "server": "127.0.0.1", "port": 10808}})
+        "services": [{"service": "Wi-Fi", "socks": socks}],
+        "socks": socks, "target": True})
 
 
 def test_chromium_mixed_route_signals_despite_healthy_xray_pool(monkeypatch):
@@ -131,6 +135,7 @@ def test_chromium_direct_socket_still_signals_when_snapshot_recovers(monkeypatch
     result = health._codex_app_chromium_proxy_check()
     assert result["status"] == "mixed" and result["has_direct"] is True
     assert "Эффективный системный прокси пуст" not in result["detail"]
+    assert "выключен или задан неверно" not in result["detail"]
     assert "Xray 10808 ESTABLISHED PID 200" in result["detail"]
 
 
