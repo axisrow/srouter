@@ -828,7 +828,9 @@ def _codex_app_chromium_proxy_check():
                 result["detail"] += ". SOCKS для Wi-Fi выключен. Включи его через srouter system-proxy repair"
                 return result
             result["detail"] += (". Эффективный системный прокси пуст. Проверь запуск "
-                                 "через ~/bin/codex-app-proxy после штатного перезапуска приложения")
+                                 "через ~/bin/codex-app-proxy после штатного перезапуска приложения; "
+                                 "для запусков из Dock — srouter wrappers codex-app install "
+                                 "(launcher подменит тайл, #490)")
             return result
     service = system_proxy_control.status()
     if service.get("status") != "ok":
