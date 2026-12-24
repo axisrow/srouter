@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 import health
+import system_proxy
+import system_proxy_control
 import proxy_registry
 import proxy_routes
 from test_health import _all_up_monkey
@@ -14,6 +16,7 @@ from test_health import _all_up_monkey
 
 RUST = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 CHROMIUM = "/Applications/ChatGPT.app/Contents/Frameworks/Helpers/ChatGPT Helper.app/Contents/MacOS/ChatGPT Helper"
+MAIN = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
 PROCESSES = f"100 1 {RUST}\n200 1 {CHROMIUM}\n"
 ARGS = (f"100 {RUST} app-server HTTP_PROXY=socks5h://user:fake-secret@127.0.0.1:10808/test?key=hidden\n"
         f"200 {CHROMIUM} --utility-sub-type=network.mojom.NetworkService\n")
@@ -73,6 +76,85 @@ def test_check_all_immediately_degrades_on_direct_syn(monkeypatch):
     assert len(failed) == 1
     assert "SYN_SENT" in failed[0]["detail"]
     assert "100" in failed[0]["detail"]
+
+
+# Форма живого снимка 2026-12-18 (issue #490): у одного NetworkService девять соединений
+# с Xray, один прямой TCP IPv6:443 и один подключённый прямой UDP. Адреса — документационные.
+_CHROMIUM_APP = (f"300 1 {MAIN}\n200 300 {CHROMIUM}\n")
+_CHROMIUM_ARGS = (f"300 {MAIN}\n"
+                  f"200 {CHROMIUM} --type=utility --utility-sub-type=network.mojom.NetworkService\n")
+_XRAY_POOL = "".join(
+    f"Helper 200 user {fd}u IPv4 TCP 127.0.0.1:{port}->127.0.0.1:10808 (ESTABLISHED)\n"
+    for fd, port in zip(range(23, 32), range(50200, 50209)))
+_DIRECT_V6 = "Helper 200 user 44u IPv6 TCP [2001:db8::a]:50495->[2001:db8::11]:443 (ESTABLISHED)\n"
+_DIRECT_UDP = "Helper 200 user 57u IPv4 UDP 192.168.3.170:55415->198.51.100.7:443\n"
+
+
+def _empty_snapshot_mocks(monkeypatch, *, enabled):
+    """Снапшот scutil: empty (VPN-окно #470) или живой (SOCKS на Xray). Seed в именном
+    сервисе остаётся включённым в обоих случаях — как на машине 2026-12-18. Форма
+    system_proxy_control.status — живая (system_proxy_control.py): target=True,
+    services per-service."""
+    monkeypatch.setattr(system_proxy, "status", lambda: {
+        "status": "ok", "any_enabled": enabled, "detail": "mock"})
+    socks = {"enabled": True, "server": "127.0.0.1", "port": 10808}
+    monkeypatch.setattr(system_proxy_control, "status", lambda *a, **k: {
+        "status": "ok", "service": "Wi-Fi", "interface": "en0",
+        "services": [{"service": "Wi-Fi", "socks": socks}],
+        "socks": socks, "target": True})
+
+
+def test_chromium_mixed_route_signals_despite_healthy_xray_pool(monkeypatch):
+    """#490: прямой сокет NetworkService даёт сигнал при живом пуле Xray-соединений.
+
+    Сценарий 2026-12-18: приложение из Dock без --proxy-server, в окне пустого
+    системного снапшота Chromium открыл новый сокет напрямую (IPv6:443), при этом
+    старые соединения через Xray остались ESTABLISHED. Исправные соединения не
+    маскируют обход: статус mixed, детализация показывает ОБА маршрута одного PID,
+    деталь называет пустой снапшот и путь починки через ~/bin/codex-app-proxy.
+    """
+    _sample(monkeypatch, _XRAY_POOL + _DIRECT_V6 + _DIRECT_UDP, _CHROMIUM_APP, _CHROMIUM_ARGS)
+    _empty_snapshot_mocks(monkeypatch, enabled=False)
+    result = health._codex_app_chromium_proxy_check()
+    assert result["status"] == "mixed" and result["has_direct"] is True
+    assert "Xray 10808 ESTABLISHED PID 200" in result["detail"]
+    assert "напрямую (direct) ESTABLISHED PID 200" in result["detail"]
+    assert "напрямую (direct) UDP PID 200" in result["detail"]
+    assert "Эффективный системный прокси пуст" in result["detail"]
+    assert "codex-app-proxy" in result["detail"]
+    assert "srouter wrappers codex-app install" in result["detail"]
+
+
+def test_chromium_direct_socket_still_signals_when_snapshot_recovers(monkeypatch):
+    """#490: старый прямой сокет после восстановления снапшота не «заживляется» обратно.
+
+    Отличить старый сокет от нового обхода по снимку нельзя, поэтому сигнал mixed
+    обязан оставаться и при живом SOCKS — исчезнуть он может только вместе с сокетом."""
+    _sample(monkeypatch, _XRAY_POOL + _DIRECT_V6, _CHROMIUM_APP, _CHROMIUM_ARGS)
+    _empty_snapshot_mocks(monkeypatch, enabled=True)
+    result = health._codex_app_chromium_proxy_check()
+    assert result["status"] == "mixed" and result["has_direct"] is True
+    assert "Эффективный системный прокси пуст" not in result["detail"]
+    assert "выключен или задан неверно" not in result["detail"]
+    assert "Xray 10808 ESTABLISHED PID 200" in result["detail"]
+
+
+def test_check_all_mixed_chromium_route_degrades(monkeypatch):
+    """#490: смешанный маршрут Chromium — driver: watchdog обязан уйти в degraded."""
+    probe = health._codex_app_chromium_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_chromium_proxy_check", probe)
+    monkeypatch.setattr(health, "cached_attribution", lambda *a, **k: None)
+    _sample(monkeypatch, _XRAY_POOL + _DIRECT_V6, _CHROMIUM_APP, _CHROMIUM_ARGS)
+    _empty_snapshot_mocks(monkeypatch, enabled=False)
+    result = health.check_all()
+    assert result["status"] == "degraded"
+    failed = [check for check in result["checks"]
+              if not check.get("info") and not check["ok"]
+              and check["name"] == health._CHATGPT_CHROMIUM_CHECK]
+    assert len(failed) == 1
+    assert "напрямую (direct)" in failed[0]["detail"]
+    assert "Эффективный системный прокси пуст" in failed[0]["detail"]
 
 
 @pytest.mark.usefixtures("offline_proxy_audit")
