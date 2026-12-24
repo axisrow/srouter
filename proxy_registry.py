@@ -342,6 +342,17 @@ def _row(spec, probe, checks, observed):
     row["mismatch"] = ((row["runtime"] in ("down", "warn") and not row["known_limitation"])
                        or (spec.evidence == "physical" and row["runtime"] == "mixed")
                        or row["delivery"] == "down")
+    if spec.id == "codex-server":
+        conflicts = [f"PID {process['pid']} ({', '.join(process['node_proxy_conflict'])})"
+                     for process in row["processes"] if process.get("node_proxy_conflict")]
+        if conflicts:
+            # Не подменяем физический маршрут: Xray может быть жив, а запуск Node-хуков — нет.
+            row["node_proxy_conflict"] = ("NODE_USE_ENV_PROXY=1 + SOCKS в " + ", ".join(conflicts)
+                + ": Node-хуки могут падать до исполнения. Для нового daemon используйте "
+                  "~/bin/codex-srouter app-server daemon start/restart (после завершения активных задач); "
+                  "не отключайте прокси глобально. Сетевой маршрут дочерних процессов проверяется отдельно.")
+            row["detail"] += " · " + row["node_proxy_conflict"]
+            row["mismatch"] = True
     return row
 
 
