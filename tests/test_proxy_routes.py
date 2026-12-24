@@ -461,3 +461,41 @@ def test_ao_reports_separate_codex_and_scm_settings_with_one_read(monkeypatch):
     assert calls == [("GET", "http://127.0.0.1:12345/api/v1/settings")]
     assert row["configured"] is False
     assert row["codex_proxy"] == "configured"
+
+
+@pytest.mark.parametrize("env, expected", [
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808", ["HTTP_PROXY"]),
+    ("NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://127.0.0.1:10808 https_proxy=socks5://127.0.0.1:10808", ["https_proxy"]),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808 http_proxy=", []),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808 http_proxy=http://127.0.0.1:10808", []),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://127.0.0.1:10808 ALL_PROXY=socks5h://127.0.0.1:10808", []),
+    ("NODE_USE_ENV_PROXY=0 HTTP_PROXY=socks5h://127.0.0.1:10808", []),
+    ("HTTP_PROXY=socks5h://127.0.0.1:10808", []),
+])
+def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
+    cli = "/usr/local/bin/codex"
+    args = f"100 {cli} app-server daemon {env}\n"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n", args)
+    observed = proxy_routes.snapshot()
+    row = next(r for r in proxy_registry.audit_rows(observed) if r["id"] == "codex-server")
+    assert row["runtime"] == "ok"  # Xray alive is not proof that Node starts.
+    assert row["processes"][0].get("node_proxy_conflict", []) == expected
+    assert bool(row.get("node_proxy_conflict")) == bool(expected)
+    assert row["mismatch"] == bool(expected)
+    if expected:
+        assert "PID 100" in row["detail"] and "codex-srouter app-server daemon" in row["detail"]
+        assert any("NODE_USE_ENV_PROXY=1" in w for w in proxy_registry._warnings([row], {"xray": True, "privoxy": True}, None))
+
+
+def test_doctor_warns_about_daemon_node_env_even_with_healthy_route(monkeypatch):
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} app-server daemon NODE_USE_ENV_PROXY=1 HTTPS_PROXY=socks5h://127.0.0.1:10808\n")
+    report = health.check_all()
+    assert report["status"] == "degraded"
+    check = next(c for c in report["checks"] if c["name"] == "Codex app-server: Node proxy env")
+    assert not check["ok"] and not check.get("info")
+    assert "PID 100" in check["detail"] and "HTTPS_PROXY" in check["detail"]
