@@ -1,25 +1,40 @@
 #!/bin/sh
 # srouter: codex CLI wrapper (managed)
 #
-# Codex CLI → напрямую SOCKS5 (xray), минуя privoxy (HTTP-CONNECT-прокси на порту brew-сервиса).
+# Codex CLI → напрямую в xray, минуя privoxy (HTTP-CONNECT-прокси на порту brew-сервиса).
 # privoxy портит WebSocket-стриминг Codex → "Reconnecting 1..5/5 → request timed out".
-# xray-native SOCKS5 держит WS стабильно. socks5h:// = DNS резолвится на стороне прокси
-# (важно за GFW — не утекает локальный DNS). Claude Code остаётся на privoxy (ему нужен HTTP).
+# Транспорт xray: ALL_PROXY = SOCKS5h (socks5h:// = DNS резолвится на стороне прокси — важно за GFW,
+# не утекает локальный DNS), HTTP(S)_PROXY = HTTP-плечо того же входа (#499, ниже). Claude Code
+# остаётся на privoxy (ему нужен HTTP).
 #
 # Issue #96: terminal-shell наследует HTTP_PROXY=privoxy из ~/.claude/settings.json
 # (Claude Code env), и это перебивает launchctl SOCKS5 → Codex молча идёт через privoxy → режёт WS.
 # Поэтому launcher сначала СБРАСЫВАЕТ все 8 прокси-переменных через /usr/bin/env -u, а затем
-# детерминированно выставляет SOCKS5. Это гарантирует SOCKS-маршрут независимо от того, кто и как
-# испортил окружение до нас. Одного -u недостаточно (даст direct) — всегда переустанавливаем.
-# Issue #499: NODE_USE_ENV_PROXY также снимается: Node 24/26 с этим флагом и SOCKS в
-# HTTP(S)_PROXY падает до исполнения локального хука. Запускать daemon/updater этим же
-# wrapper; уже работающий daemon не меняет env при новом клиенте. Не перезапускать
-# автоматически и не считать эту очистку доказательством маршрута сетевых Node-инструментов.
+# детерминированно выставляет контракт (#499, ниже). Это гарантирует маршрут через xray независимо
+# от того, кто и как испортил окружение до нас. Одного -u недостаточно (даст direct) — всегда
+# переустанавливаем.
+# Issue #499 — один контракт для каждого вызова (TUI, exec, app-server, daemon): HTTP(S)_PROXY =
+# HTTP-плечо того же входа xray (его socks-вход принимает и HTTP CONNECT), ALL_PROXY = SOCKS5h,
+# NODE_USE_ENV_PROXY=1 задан явно. Node 24+ с этим флагом падает до исполнения локального хука, если
+# в HTTP(S)_PROXY лежит SOCKS (UND_ERR_INVALID_ARG); без флага хуки идут, но сетевые Node-клиенты
+# дерева уходят direct. Хуки получают снимок env процесса app-server, а общий daemon наследует env
+# запуска, создавшего его супервизор (в т.ч. app-server daemon update из TUI: TUI зовёт свой binary
+# по абсолютному пути). Поэтому контракт не зависит от того, какой вызов создал дерево.
+# Доказано исходниками Codex rust-v0.179.0 и rust-v0.180.0: код app-server-daemon флаг не пишет —
+# супервизор и daemon наследуют env запустившего (backend/pid_start.rs; crate в обоих релизах
+# одинаков), единственный писатель флага — управляемый network-proxy (network-proxy/src/proxy.rs),
+# он ставит и свою метку CODEX_NETWORK_PROXY_ACTIVE. Наблюдение 2026-12-25, НЕ доказано: живой
+# супервизор нёс NODE_USE_ENV_PROXY=1 + SOCKS5h без сентинела обёртки и с ключами tool-shell Codex
+# desktop (CODEX_SHELL=1) — дерево создано мимо обёртки; команда запуска не восстановлена, источник
+# SOCKS5h в ней не установлен. HTTP-плечо делает флаг безвредным, откуда бы он ни пришёл, но только в
+# деревьях, созданных через обёртку; запуск мимо неё показывает srouter doctor (конфликт
+# NODE_USE_ENV_PROXY). Не перезапускать daemon автоматически и не считать этот контракт
+# доказательством маршрута сетевых Node-инструментов.
 # Общий daemon — ребёнок супервизора codex app-server daemon pid-update-loop (ppid 1) и наследует
-# его env; start при работающем демоне — no-op. Для пересоздания супервизора: codex-srouter
-# app-server daemon stop, затем start; проверка — srouter doctor: PID pid-update-loop остался
-# в списке конфликта NODE_USE_ENV_PROXY — супервизор держит прежний env.
-# Исключение — app-server: там флаг возвращается, и выбор прокси другой (см. блок app-server ниже).
+# его env; start при работающем демоне — no-op. После переустановки обёртки (srouter install) для
+# пересоздания супервизора: codex-srouter app-server daemon stop, затем start; проверка — srouter
+# doctor: PID pid-update-loop остался в списке конфликта NODE_USE_ENV_PROXY — супервизор держит
+# прежний env.
 #
 # Issue #144 (подход A): реальный codex НЕ вшивается install-тайм. Wrapper РАНТАЙМ-резолвит его по
 # PATH ВЫЗЫВАЮЩЕЙ оболочки, МИНУЯ сам себя (антирекурсия). Один wrapper ловит любую версию codex,
@@ -172,38 +187,16 @@ if [ -z "$_codex_bin" ]; then
   exit 127
 fi
 
-# app-server (и daemon start/restart/update/bootstrap) — общее дерево процессов с Node-хуками.
-# Живой факт #499: daemon и супервизор несут NODE_USE_ENV_PROXY=1, хотя обёртка его сняла (флаг
-# приходит из env потока десктопа), и Node падает до исполнения хука, если в HTTP(S)_PROXY SOCKS.
-# Поэтому для app-server HTTP(S)_PROXY — HTTP-плечо того же смешанного входа, ALL_PROXY остаётся
-# SOCKS5h, флаг задан явно: локальные хуки стартуют, сетевые Node-клиенты идут через прокси, а не
-# direct. Остальные команды — как раньше. Признак роли ищем до команды или полезной нагрузки.
-_app_server=
-for _arg in "$@"; do
-  case "$_arg" in
-    --|exec|resume) break ;;
-    app-server) _app_server=1; break ;;
-  esac
-done
-if [ -n "$_app_server" ]; then
-  exec /usr/bin/env \
-    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
-    -u http_proxy -u https_proxy -u all_proxy \
-    -u NO_PROXY -u no_proxy \
-    HTTP_PROXY="$HTTP_PROXY_URL" HTTPS_PROXY="$HTTP_PROXY_URL" ALL_PROXY="$PROXY" \
-    http_proxy="$HTTP_PROXY_URL" https_proxy="$HTTP_PROXY_URL" all_proxy="$PROXY" \
-    NO_PROXY="$LOOPBACK" no_proxy="$LOOPBACK" \
-    NODE_USE_ENV_PROXY=1 \
-    SROUTER_CODEX_WRAPPER_V1="$_CE_SENTINEL_VALUE" \
-    "$_codex_bin" "$@"
-fi
-
+# Контракт #499 (см. заголовок) один для любого вызова: HTTP(S)_PROXY — HTTP-плечо того же входа
+# xray, ALL_PROXY — SOCKS5h, флаг задан явно. Локальные хуки стартуют, сетевые Node-клиенты идут
+# через прокси, а не direct; Rust-клиент — через HTTP CONNECT того же входа.
 exec /usr/bin/env \
   -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
   -u http_proxy -u https_proxy -u all_proxy \
-  -u NO_PROXY -u no_proxy -u NODE_USE_ENV_PROXY \
-  HTTP_PROXY="$PROXY" HTTPS_PROXY="$PROXY" ALL_PROXY="$PROXY" \
-  http_proxy="$PROXY" https_proxy="$PROXY" all_proxy="$PROXY" \
+  -u NO_PROXY -u no_proxy \
+  HTTP_PROXY="$HTTP_PROXY_URL" HTTPS_PROXY="$HTTP_PROXY_URL" ALL_PROXY="$PROXY" \
+  http_proxy="$HTTP_PROXY_URL" https_proxy="$HTTP_PROXY_URL" all_proxy="$PROXY" \
   NO_PROXY="$LOOPBACK" no_proxy="$LOOPBACK" \
+  NODE_USE_ENV_PROXY=1 \
   SROUTER_CODEX_WRAPPER_V1="$_CE_SENTINEL_VALUE" \
   "$_codex_bin" "$@"

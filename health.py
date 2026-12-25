@@ -831,8 +831,9 @@ def check_all(*, active_claude=False, policy_path=None):
                 checks.append({"name": f"proxy-policy ({row['title']})", "ok": False,
                                "detail": "Прямой выход · " + ", ".join(bypass)})
             if row.get("node_proxy_conflict"):
-                checks.append({"name": "Codex app-server: Node proxy env", "ok": False,
-                               "detail": row["node_proxy_conflict"]})
+                checks.append({"name": f"Codex {'app-server' if row['id'] == 'codex-server' else 'CLI'}: "
+                                      "Node proxy env",
+                               "ok": False, "detail": row["node_proxy_conflict"]})
             if row["id"] in ("codex-server", "codex-ide", "desktop-helpers") and row["processes"]:
                 checks.append({"name": row["title"], "ok": row["runtime"] == "ok",
                                "info": row["runtime"] == "unknown", "detail": row["detail"]})

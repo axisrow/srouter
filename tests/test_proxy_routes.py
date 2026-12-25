@@ -495,13 +495,15 @@ def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
         assert "PID 100 daemon (" in row["detail"]
         # Супервизора в списке нет: daemon уже запущен, start — тот же no-op.
         assert "app-server daemon restart" in row["detail"] and "daemon start" not in row["detail"]
+        assert "переустановки обёртки" in row["detail"], "старая обёртка воспроизведёт тот же контракт"
         assert any("NODE_USE_ENV_PROXY=1" in w for w in proxy_registry._warnings([row], {"xray": True, "privoxy": True}, None))
 
 
 @pytest.mark.parametrize("argv, role, step", [
     # Запущен напрямую, без --managed-daemon: это daemon, а не клиентский app-server.
     ("app-server --listen unix://", "daemon", "app-server daemon restart"),
-    # Живой захват: потомок codex exec (клиент), общий daemon на него не влияет.
+    # Живой захват: клиентский app-server --stdio (его запускает внешний клиент), общий daemon на
+    # него не влияет. codex exec app-server не порождает (0.180.0: in-process) — в примере его нет.
     ("app-server --stdio", "app-server", "перезапустите клиент"),
 ])
 def test_codex_app_server_conflict_step_follows_process_role(monkeypatch, argv, role, step):
@@ -513,6 +515,60 @@ def test_codex_app_server_conflict_step_follows_process_role(monkeypatch, argv, 
     # Шаг чужой роли к этому PID не относится.
     assert ("daemon restart" in row["detail"]) == (role == "daemon")
     assert "daemon stop" not in row["detail"] and "~/bin/codex-srouter" in row["detail"]
+    assert "codex exec" not in row["detail"], "подсказка не приписывает codex exec дочерний app-server"
+    assert "переустановки обёртки" in row["detail"], "старая обёртка воспроизведёт тот же контракт"
+
+
+@pytest.mark.parametrize("argv, role", [
+    ("exec --json задача", "exec"),
+    ("--no-daemon", "tui --no-daemon"),
+    ("resume --no-daemon 1a2b", "tui --no-daemon"),
+    # Полезная нагрузка после -- не разбирается: роль exec, флаг в ней не считается.
+    ("exec -- app-server --no-daemon", "exec"),
+])
+def test_codex_cli_hook_trees_report_node_proxy_conflict(monkeypatch, argv, role):
+    """#499: exec и TUI --no-daemon исполняют app-server в своём процессе и держат Node-хуки — конфликт
+    ищется и в них (мимо обёртки они падают молча), в строке codex с шагом через ~/bin/codex-srouter."""
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} {argv} {DAEMON_ENV}\n")
+    observed = proxy_routes.snapshot()
+    process = observed.processes["100"]
+    assert (process["node_proxy_conflict"], process["daemon_role"]) == (["http_proxy", "https_proxy"], role)
+    rows = {row["id"]: row for row in proxy_registry.audit_rows(observed)}
+    detail = rows["codex"]["node_proxy_conflict"]
+    assert f"PID 100 {role} (http_proxy, https_proxy)" in detail and rows["codex"]["mismatch"]
+    assert "перезапустите клиент через ~/bin/codex-srouter" in detail and "переустановки обёртки" in detail
+    # Шаги общего daemon к клиентскому дереву не относятся, и наоборот.
+    assert "daemon stop" not in detail and "daemon restart" not in detail
+    assert not rows["codex-server"].get("node_proxy_conflict")
+
+
+@pytest.mark.parametrize("argv", ["resume 1a2b", "--dangerously-bypass-approvals-and-sandbox",
+                                  "resume 1a2b -- --no-daemon"])
+def test_codex_tui_on_shared_daemon_is_not_a_hook_tree(monkeypatch, argv):
+    """TUI с общим daemon сам Node-хуков не держит (они в daemon): конфликтный env не помечается."""
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} {argv} {DAEMON_ENV}\n")
+    observed = proxy_routes.snapshot()
+    assert "node_proxy_conflict" not in observed.processes["100"]
+
+
+def test_doctor_reports_cli_hook_tree_node_proxy_conflict(monkeypatch):
+    """#499: exec мимо обёртки — отдельный чек doctor с шагом через ~/bin/codex-srouter."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} exec --json задача {DAEMON_ENV}\n")
+    report = health.check_all()
+    assert report["status"] == "degraded"
+    check = next(c for c in report["checks"] if c["name"] == "Codex CLI: Node proxy env")
+    assert not check["ok"] and not check.get("info")
+    assert "PID 100 exec (http_proxy, https_proxy)" in check["detail"]
+    assert "перезапустите клиент через ~/bin/codex-srouter" in check["detail"]
 
 
 def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
@@ -539,6 +595,8 @@ def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
     assert "start/restart" not in check["detail"]
     # Пока супервизор держит env, restart одного демона в подсказке не предлагают.
     assert "daemon restart" not in check["detail"]
+    # Старая обёртка при пересоздании воспроизвела бы прежний контракт: сначала её переустановка.
+    assert check["detail"].index("переустановки обёртки") < check["detail"].index("app-server daemon stop")
     # Подсказка проверяемая: после перезапуска смотрим doctor.
     _, _, after_doctor = after_stop.partition("srouter doctor")
     assert "pid-update-loop" in after_doctor

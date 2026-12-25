@@ -30,7 +30,8 @@ from install_lib import (
     load_known_markers,
 )
 
-# Codex (CLI + App) работает стабильно только через SOCKS5 (xray 10808) минуя privoxy (портит WS).
+# Codex (CLI + App) идёт напрямую в xray (10808), минуя privoxy (портит WS): ALL_PROXY — SOCKS5,
+# HTTP(S)_PROXY — HTTP-плечо того же входа (#499).
 # srouter install ставит ~/bin/codex + ~/bin/codex-app-proxy + launchctl env (через LaunchAgent
 # plist, переживает ребут) + ~/bin в PATH; uninstall убирает. Канон — _install_ppp_hook
 # (best-effort, marker-gate, строка-статус).
@@ -51,8 +52,9 @@ except BaseException:
 # дубликат в claude_wrappers тихо разошёлся бы при эволюции z.ai-политики).
 CODEX_NO_PROXY = _GUI_NO_PROXY
 # NO_PROXY для CLI-wrapper (~/bin/codex-srouter) — ТОЛЬКО loopback, БЕЗ z.ai. CLI-codex идёт через
-# SOCKS5 (managed путь, xray→VPS) — его NO_PROXY = санитизация унаследованного privoxy-окружения
-# (#96 core), НЕ provider-direct. z.ai-прямой-доступ релевантен moonbridge (GUI launchctl-gui выше),
+# xray (managed путь, xray→VPS; ALL_PROXY — SOCKS5, HTTP(S)_PROXY — HTTP-плечо того же входа, #499) —
+# его NO_PROXY = санитизация унаследованного privoxy-окружения (#96 core), НЕ provider-direct.
+# z.ai-прямой-доступ релевантен moonbridge (GUI launchctl-gui выше),
 # а не CLI-codex. Две разные границы = две константы (канон route-scope-not-shared-validator).
 CODEX_NO_PROXY_LOOPBACK = "localhost,127.0.0.1,::1"
 
@@ -256,12 +258,12 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
         wrapper_path.chmod(0o755)
         if wrapper_path.name == CODEX_CLI_WRAPPER_NAME:
             # CLI-wrapper: best-effort layer (#144). Не fail-closed — честная граница = PF kill-switch.
-            note = (f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy). "
+            note = (f"Codex {wrapper_path.name}: установлен ({wrapper_path} — напрямую в xray, минуя privoxy). "
                     f"Best-effort (НЕ fail-closed): runtime-резолвит codex по PATH вызывающего. "
                     f"НЕ перехватывает прямой абсолютный путь к binary, `node codex.js` и вызов с "
                     f"другим PATH — настоящая fail-closed граница = PF kill-switch (isolate_firewall.py).")
         else:
-            note = f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy)."
+            note = f"Codex {wrapper_path.name}: установлен ({wrapper_path} — напрямую в xray, минуя privoxy)."
         return f"{note} ВНИМАНИЕ: {warn}" if warn else note
     except (OSError, ValueError, TypeError) as exc:
         # Файловые операции + PATH-манипуляции → OSError, ValueError, TypeError

@@ -123,6 +123,29 @@ def _node_socks_conflict(values):
     return conflicts
 
 
+def _codex_hook_tree_role(tokens, flags):
+    """Роль процесса codex в дереве с Node-хуками (#499) или None, если хуков в нём нет.
+
+    Хуки берут снимок env самого процесса app-server: общий daemon и клиентский app-server,
+    exec (app-server внутри процесса) и TUI --no-daemon (встроенный core). TUI с общим daemon
+    сам хуков не держит. Признак --no-daemon живёт здесь, а не в proxy_profiles.flags: тот
+    набор — ключ роли в реестре. Полезная нагрузка после -- не разбирается. Неявные уходы от
+    общего daemon (-c, --profile) не распознаются. Признак exec — токен в argv до -- (кавычки
+    теряются): TUI с позиционным промптом, содержащим слово exec, тоже получит роль exec;
+    лечение то же — перезапуск через обёртку.
+    """
+    if "app-server" in flags:
+        # У супервизора и daemon одинаковый component ("daemon").
+        return ("pid-update-loop" if "pid-update-loop" in tokens
+                else "daemon" if "daemon" in flags else "app-server")
+    if flags:
+        return None
+    head = tokens[:tokens.index("--")] if "--" in tokens else tokens
+    if "exec" in head:
+        return "exec"
+    return "tui --no-daemon" if "--no-daemon" in head else None
+
+
 def _endpoint(value):
     host, _, port = value.rpartition(":")
     try:
@@ -337,16 +360,15 @@ class Snapshot:
                 if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)
-                    if process["client"] == "codex" and "app-server" in flags:
-                        # CLI wrapper снимает флаг, но уже запущенный daemon/updater
-                        # (например после прямого запуска) не наследует env нового клиента.
-                        conflicts = _node_socks_conflict(values)
-                        if conflicts:
-                            process["node_proxy_conflict"] = conflicts
-                            # Роль различает супервизор, daemon и клиентский app-server:
-                            # у супервизора и daemon одинаковый component ("daemon").
-                            process["daemon_role"] = ("pid-update-loop" if "pid-update-loop" in tokens
-                                                      else "daemon" if "daemon" in flags else "app-server")
+                    if process["client"] == "codex":
+                        role = _codex_hook_tree_role(tokens, flags)
+                        if role:
+                            # Обёртка задаёт флаг вместе с HTTP-плечом; дерево, созданное мимо неё
+                            # (или до её переустановки), держит прежний env нового клиента.
+                            conflicts = _node_socks_conflict(values)
+                            if conflicts:
+                                process["node_proxy_conflict"] = conflicts
+                                process["daemon_role"] = role
                     if flags == {"--utility-sub-type=node.mojom.NodeService"}:
                         process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                     if process["client"] == "codex" and not flags:

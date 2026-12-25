@@ -1,6 +1,7 @@
 """Общие test-cases srouter codex SOCKS5-wrappers + launchctl env + PATH.
 
-Codex (CLI + App) работает стабильно только через SOCKS5 (xray 10808) минуя privoxy (портит WS).
+Codex (CLI + App) идёт напрямую в xray (10808), минуя privoxy (портит WS): ALL_PROXY — SOCKS5,
+HTTP(S)_PROXY — HTTP-плечо того же входа, NODE_USE_ENV_PROXY=1 (#499).
 srouter install ставит ~/bin/codex-srouter + ~/bin/codex-app-proxy + LaunchAgent env-plist + ~/bin в PATH;
 uninstall убирает. Канон — _install_ppp_hook/_remove_ppp_hook (best-effort, marker-gate «чужое не
 трогать», строка-статус).
@@ -317,16 +318,16 @@ def test_codex_function_beats_brew_in_path(monkeypatch, tmp_path):
     home = _mock_home(monkeypatch, tmp_path)
     env = _env(tmp_path)
     # brew-codex ПЕРВЫМ в PATH (как в проде через /etc/paths.d/homebrew). #144: wrapper runtime-резолвит
-    # его по PATH минуя себя, выставляя SOCKS5 → fake-codex пишет 'managed' ТОЛЬКО если HTTP_PROXY=socks5h
-    # (т.е. вызов прошёл через wrapper). Без функции zsh взял бы brew-binary напрямую, БЕЗ SOCKS5 env →
-    # 'direct'. Так мы отличаем «через wrapper» от «прямой binary» — это и есть доказательство победы
-    # функции над PATH-порядком при runtime-резолве (#144).
+    # его по PATH минуя себя, выставляя контракт обёртки (#499: ALL_PROXY=socks5h, HTTP(S)_PROXY=HTTP-плечо)
+    # → fake-codex пишет 'managed' ТОЛЬКО если ALL_PROXY=socks5h (т.е. вызов прошёл через wrapper). Без
+    # функции zsh взял бы brew-binary напрямую, БЕЗ контракта → 'direct'. Так мы отличаем «через wrapper»
+    # от «прямой binary» — это и есть доказательство победы функции над PATH-порядком при runtime-резолве (#144).
     result_file = tmp_path / "result.txt"
     brew_dir = tmp_path / "brewbin"
     brew_dir.mkdir()
     (brew_dir / "codex").write_text(
         f"#!/bin/sh\n"
-        f'if [ "$HTTP_PROXY" = "socks5h://127.0.0.1:10808" ]; then '
+        f'if [ "$ALL_PROXY" = "socks5h://127.0.0.1:10808" ]; then '
         f'printf managed > {result_file}; else printf direct > {result_file}; fi\n',
         encoding="utf-8")
     (brew_dir / "codex").chmod(0o755)
@@ -337,20 +338,29 @@ def test_codex_function_beats_brew_in_path(monkeypatch, tmp_path):
     if not zsh:
         import pytest
         pytest.skip("zsh недоступен — runtime-тест функции требует zsh")
+    # Наследуемый env — без прокси-ключей и сентинела: в воркере AO с ALL_PROXY=socks5h://127.0.0.1:10808
+    # дискриминатор заглушки совпал бы с ambient, и тест зеленел бы без перехвата функцией.
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:10808")  # ambient воркера AO
+    inherited = {key: value for key, value in os.environ.items()
+                 if key.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                                        "NODE_USE_ENV_PROXY", "SROUTER_CODEX_WRAPPER_V1")}
+    inherited.update({"PATH": f"{brew_dir}:{home}/bin:/usr/bin:/bin", "HOME": str(home)})
+    direct = subprocess.run([str(brew_dir / "codex")], env=inherited,
+                            capture_output=True, text=True, timeout=30)
+    assert direct.returncode == 0 and result_file.read_text(encoding="utf-8") == "direct", \
+        "без обёртки тот же env даёт direct — дискриминатор не вырожден"
     rc = subprocess.run(
         [zsh, "-c",
          f'source {home}/.zshrc; '
          f'whence -w codex; '
          f'codex --sentinel'],
-        env={**os.environ,
-             "PATH": f"{brew_dir}:{home}/bin:/usr/bin:/bin",
-             "HOME": str(home)},
+        env=inherited,
         capture_output=True, text=True, timeout=45)
     whence = rc.stdout.splitlines()[0] if rc.stdout.strip() else ""
     assert "function" in whence, f"codex должен быть функцией (не brew-binary): {whence!r}"
     assert result_file.exists(), f"вызов дошёл до codex (через функцию): stderr={rc.stderr!r}"
     assert result_file.read_text(encoding="utf-8") == "managed", \
-        "вызов прошёл через wrapper (SOCKS5 выставлен) — функция перехватила, brew-binary не позван напрямую"
+        "вызов прошёл через wrapper (контракт обёртки выставлен) — функция перехватила, brew-binary не позван напрямую"
 
 
 # ============================ issue #112 Часть 4: marker-migration (РЕШЕНИЕ 2, вариант A) ============================
