@@ -435,18 +435,24 @@ socks-вход принимает и HTTP CONNECT), `ALL_PROXY` — SOCKS5h, `NO
 исполнения скрипта, если в `HTTP(S)_PROXY` лежит SOCKS (`UND_ERR_INVALID_ARG`), а без флага локальные
 хуки идут, зато сетевые Node-клиенты дерева уходят direct. Хуки получают снимок env процесса app-server,
 а общий daemon наследует env запуска, создавшего его супервизор — в том числе `app-server daemon update`
-из TUI. Поэтому контракт не зависит от того, какой вызов создал дерево. Rust-клиент идёт через HTTP CONNECT
-того же входа xray; privoxy по-прежнему минуется.
+из TUI. Поэтому контракт не зависит от того, какой вызов создал дерево. Rust-клиент читает `HTTPS_PROXY`
+раньше `ALL_PROXY`, поэтому https-запросы идут через HTTP CONNECT того же входа xray; privoxy по-прежнему
+минуется. Настраиваемый порт `codex_cli` поэтому должен быть входом xray, принимающим HTTP CONNECT:
+HTTP-плечо выводится из той же настройки, отдельной настройки HTTP-прокси нет.
 
 **Что доказано исходниками Codex `rust-v0.179.0` и `rust-v0.180.0`.** Код `app-server-daemon` флаг не
 пишет: супервизор и daemon наследуют env запустившего процесса, сняв только
 `CODEX_DAEMON_TELEMETRY_HANDOFF` (`codex-rs/app-server-daemon/src/backend/pid_start.rs`; crate одинаков в
 обоих релизах). `codex exec` исполняет app-server в собственном процессе (`AppServerClient::InProcess`,
 `codex-rs/exec/src/lib.rs`), а хуки получают снимок env этого процесса (`codex-rs/hooks/src/registry.rs`,
-`Hooks::new`) — окружение обёртки и есть окружение хуков. Единственное место, где Codex ставит
-`NODE_USE_ENV_PROXY=1`, — управляемый network-proxy
-для дочерних процессов (`codex-rs/network-proxy/src/proxy.rs`, `apply_proxy_env_overrides`): HTTP-плечо в
-`HTTP(S)_PROXY`, SOCKS только в `ALL_PROXY` и своя метка `CODEX_NETWORK_PROXY_ACTIVE`.
+`Hooks::new`) — окружение обёртки и есть окружение хуков. Порядок выбора прокси Rust-клиентом из
+окружения задан в `codex-rs/http-client/src/outbound_proxy.rs`: `resolve_env_proxy_route` — https:
+`HTTPS_PROXY`, затем `ALL_PROXY`; wss: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`; при заданных обоих
+`HTTP_PROXY` и `HTTPS_PROXY` на macOS повторно используемый клиент уходит в поведение reqwest по
+умолчанию (`reusable_default_proxy`), где https-запросы также берутся из `HTTPS_PROXY`. Единственное
+место, где Codex ставит `NODE_USE_ENV_PROXY=1`, — управляемый network-proxy для дочерних процессов
+(`codex-rs/network-proxy/src/proxy.rs`, `apply_proxy_env_overrides`): HTTP-плечо в `HTTP(S)_PROXY`, SOCKS
+только в `ALL_PROXY` и своя метка `CODEX_NETWORK_PROXY_ACTIVE`.
 
 **Наблюдение 2026-12-25 — не доказано.** Живые супервизор `pid-update-loop` и daemon несли
 `NODE_USE_ENV_PROXY=1` вместе с SOCKS5h во всех шести переменных, без сентинела обёртки
@@ -456,8 +462,11 @@ socks-вход принимает и HTTP CONNECT), `ALL_PROXY` — SOCKS5h, `NO
 `srouter-managed-chatgpt-env-v1`, #468, или обёртка `~/bin/codex-app-proxy`), но команда запуска не
 восстановлена и источник SOCKS5h в том запуске не установлен. HTTP-плечо делает флаг безвредным, откуда бы
 он ни пришёл, но только в деревьях, созданных через обёртку. Дерево, созданное мимо неё с флагом и SOCKS,
-показывает `srouter doctor` («Codex app-server: Node proxy env»); для пересоздания супервизора —
-`~/bin/codex-srouter app-server daemon stop`, затем `start`.
+показывает `srouter doctor`: «Codex app-server: Node proxy env» для daemon и клиентского app-server,
+«Codex CLI: Node proxy env» для `exec` и TUI `--no-daemon`. TUI с общим daemon и неявные уходы от него
+(например `-c`) не помечаются. Лечение — сначала переустановить обёртку (`srouter install`), затем
+пересоздать супервизор: `~/bin/codex-srouter app-server daemon stop`, затем `start`; клиентские деревья —
+перезапустить с теми же аргументами.
 
 Не проверено живьём: Rust-часть CLI-деревьев (`exec`, TUI, CLI-демон) по HTTP CONNECT того же входа — до
 #499 они шли по SOCKS5h. У дерева ChatGPT.app такое же окружение (`HTTP_PROXY=http://127.0.0.1:10808`,
@@ -1311,8 +1320,10 @@ The reason: Node 24+ with this flag dies before running the script when `HTTP(S)
 (`UND_ERR_INVALID_ARG`), while without the flag local hooks run but the tree's network Node clients go
 direct. Hooks receive a snapshot of the app-server process environment, and the shared daemon inherits
 the environment of the launch that created its supervisor — including `app-server daemon update` from the
-TUI. So the contract does not depend on which call created the tree. The Rust client goes through HTTP
-CONNECT of the same xray listener; privoxy is still bypassed.
+TUI. So the contract does not depend on which call created the tree. The Rust client reads `HTTPS_PROXY`
+before `ALL_PROXY`, so https requests go through HTTP CONNECT of the same xray listener; privoxy is still
+bypassed. A custom `codex_cli` port must therefore be an xray listener that accepts HTTP CONNECT: the
+HTTP shoulder is derived from the same setting, there is no separate HTTP proxy setting.
 
 **Proven by the Codex sources `rust-v0.179.0` and `rust-v0.180.0`.** The `app-server-daemon` code does
 not write the flag: the supervisor and the daemon inherit the environment of the launching process, minus
@@ -1320,7 +1331,12 @@ not write the flag: the supervisor and the daemon inherit the environment of the
 identical in both releases). `codex exec` runs the app-server inside its own process
 (`AppServerClient::InProcess`, `codex-rs/exec/src/lib.rs`), and hooks get a snapshot of that process's
 environment (`codex-rs/hooks/src/registry.rs`, `Hooks::new`) — the wrapper's environment is the hooks'
-environment. The only place where Codex sets `NODE_USE_ENV_PROXY=1` is the managed network proxy for
+environment. The Rust client's proxy order from the environment is set in
+`codex-rs/http-client/src/outbound_proxy.rs`: `resolve_env_proxy_route` — https: `HTTPS_PROXY`, then
+`ALL_PROXY`; wss: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`; with both `HTTP_PROXY` and `HTTPS_PROXY` set
+on macOS the reusable client falls back to reqwest's default behavior (`reusable_default_proxy`), where
+https requests are also taken from `HTTPS_PROXY`. The only place where Codex sets `NODE_USE_ENV_PROXY=1`
+is the managed network proxy for
 child processes (`codex-rs/network-proxy/src/proxy.rs`, `apply_proxy_env_overrides`): the HTTP shoulder in
 `HTTP(S)_PROXY`, SOCKS in `ALL_PROXY` only, plus its own marker `CODEX_NETWORK_PROXY_ACTIVE`.
 
@@ -1333,8 +1349,11 @@ the flag in the desktop environment (the `srouter-managed-chatgpt-env-v1` block,
 `~/bin/codex-app-proxy` wrapper), but the launch command was not recovered and the source of the SOCKS5h
 values in that launch is not established. The HTTP shoulder makes the flag harmless wherever it
 came from, but only in trees created through the wrapper. A tree created bypassing it with the flag and
-SOCKS is reported by `srouter doctor` ("Codex app-server: Node proxy env"); to recreate the supervisor —
-`~/bin/codex-srouter app-server daemon stop`, then `start`.
+SOCKS is reported by `srouter doctor`: "Codex app-server: Node proxy env" for the daemon and a client
+app-server, "Codex CLI: Node proxy env" for `exec` and TUI `--no-daemon`. A TUI on the shared daemon and
+implicit departures from it (for example `-c`) are not marked. The fix is to reinstall the wrapper first
+(`srouter install`), then recreate the supervisor — `~/bin/codex-srouter app-server daemon stop`, then
+`start`; client trees are restarted with the same arguments.
 
 Not verified live: the Rust part of the CLI trees (`exec`, TUI, CLI daemon) over HTTP CONNECT of the same
 listener — before #499 they went over SOCKS5h. The ChatGPT.app tree has the same environment

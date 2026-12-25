@@ -35,6 +35,9 @@ _ACTIONS = ("enable", "disable")
 
 # Статусы health-проб, которые означают «трафик реально идёт мимо прокси» либо «не идёт».
 _RUNTIME_ALLOWED = ("ok", "down", "warn", "unknown", "mixed", "n/a")
+# Роли процессов codex с Node-хуками, которые лечатся перезапуском самого клиента (#499):
+# общий daemon на них не влияет. Супервизор и daemon — отдельные шаги в _row.
+_HOOK_TREE_CLIENTS = frozenset({"app-server", "exec", "tui --no-daemon"})
 
 
 class ConsumerSpec:
@@ -342,30 +345,34 @@ def _row(spec, probe, checks, observed):
     row["mismatch"] = ((row["runtime"] in ("down", "warn") and not row["known_limitation"])
                        or (spec.evidence == "physical" and row["runtime"] == "mixed")
                        or row["delivery"] == "down")
-    if spec.id == "codex-server":
+    if spec.id in ("codex", "codex-server"):
         conflicting = [process for process in row["processes"] if process.get("node_proxy_conflict")]
         if conflicting:
             conflicts = [f"PID {process['pid']} {process.get('daemon_role', 'app-server')}"
                          f" ({', '.join(process['node_proxy_conflict'])})" for process in conflicting]
             roles = {process.get("daemon_role", "app-server") for process in conflicting}
             # Шаг — по роли. Пока супервизор держит env, restart одного демона ничего не меняет.
+            # Старая обёртка при пересоздании воспроизвела бы прежний контракт: сначала её переустановка.
             steps = []
             if "pid-update-loop" in roles:
                 steps.append(
                     "Демон пересоздаётся супервизором pid-update-loop и наследует его env, а start при "
-                    "работающем демоне — no-op. После завершения активных задач пересоздайте супервизор: "
+                    "работающем демоне — no-op. После переустановки обёртки (srouter install) и завершения "
+                    "активных задач пересоздайте супервизор: "
                     "~/bin/codex-srouter app-server daemon stop, затем "
                     "~/bin/codex-srouter app-server daemon start. Проверка — srouter doctor: "
                     "PID pid-update-loop остался в этом списке — супервизор держит прежний env. ")
             elif "daemon" in roles:
                 steps.append(
-                    "Для daemon после завершения активных задач используйте "
-                    "~/bin/codex-srouter app-server daemon restart: start при работающем демоне — no-op. ")
-            if "app-server" in roles:
+                    "Для daemon после переустановки обёртки (srouter install) и завершения активных задач "
+                    "используйте ~/bin/codex-srouter app-server daemon restart: start при работающем демоне — no-op. ")
+            if roles & _HOOK_TREE_CLIENTS:
                 steps.append(
-                    "PID app-server — клиентский процесс (например, app-server --stdio, запущенный "
-                    "внешним клиентом): "
-                    "перезапустите клиент через ~/bin/codex-srouter, общий daemon на этот PID не влияет. ")
+                    "PID " + ", ".join(sorted(roles & _HOOK_TREE_CLIENTS))
+                    + " — клиентские процессы с Node-хуками (app-server --stdio внешнего клиента; exec и "
+                    "TUI --no-daemon с app-server внутри процесса): после переустановки обёртки (srouter install) "
+                    "перезапустите клиент через ~/bin/codex-srouter с теми же аргументами, "
+                    "общий daemon на эти PID не влияет. ")
             # Не подменяем физический маршрут: Xray может быть жив, а запуск Node-хуков — нет.
             row["node_proxy_conflict"] = ("NODE_USE_ENV_PROXY=1 + SOCKS в " + ", ".join(conflicts)
                 + ": Node-хуки могут падать до исполнения. " + "".join(steps)

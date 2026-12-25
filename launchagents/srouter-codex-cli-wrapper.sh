@@ -3,8 +3,9 @@
 #
 # Codex CLI → напрямую в xray, минуя privoxy (HTTP-CONNECT-прокси на порту brew-сервиса).
 # privoxy портит WebSocket-стриминг Codex → "Reconnecting 1..5/5 → request timed out".
-# xray-native SOCKS5 держит WS стабильно. socks5h:// = DNS резолвится на стороне прокси
-# (важно за GFW — не утекает локальный DNS). Claude Code остаётся на privoxy (ему нужен HTTP).
+# Транспорт xray: ALL_PROXY = SOCKS5h (socks5h:// = DNS резолвится на стороне прокси — важно за GFW,
+# не утекает локальный DNS), HTTP(S)_PROXY = HTTP-плечо того же входа (#499, ниже). Claude Code
+# остаётся на privoxy (ему нужен HTTP).
 #
 # Issue #96: terminal-shell наследует HTTP_PROXY=privoxy из ~/.claude/settings.json
 # (Claude Code env), и это перебивает launchctl SOCKS5 → Codex молча идёт через privoxy → режёт WS.
@@ -30,9 +31,10 @@
 # NODE_USE_ENV_PROXY). Не перезапускать daemon автоматически и не считать этот контракт
 # доказательством маршрута сетевых Node-инструментов.
 # Общий daemon — ребёнок супервизора codex app-server daemon pid-update-loop (ppid 1) и наследует
-# его env; start при работающем демоне — no-op. Для пересоздания супервизора: codex-srouter
-# app-server daemon stop, затем start; проверка — srouter doctor: PID pid-update-loop остался
-# в списке конфликта NODE_USE_ENV_PROXY — супервизор держит прежний env.
+# его env; start при работающем демоне — no-op. После переустановки обёртки (srouter install) для
+# пересоздания супервизора: codex-srouter app-server daemon stop, затем start; проверка — srouter
+# doctor: PID pid-update-loop остался в списке конфликта NODE_USE_ENV_PROXY — супервизор держит
+# прежний env.
 #
 # Issue #144 (подход A): реальный codex НЕ вшивается install-тайм. Wrapper РАНТАЙМ-резолвит его по
 # PATH ВЫЗЫВАЮЩЕЙ оболочки, МИНУЯ сам себя (антирекурсия). Один wrapper ловит любую версию codex,

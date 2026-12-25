@@ -1,6 +1,7 @@
 """Общие test-cases srouter codex SOCKS5-wrappers + launchctl env + PATH.
 
-Codex (CLI + App) работает стабильно только через SOCKS5 (xray 10808) минуя privoxy (портит WS).
+Codex (CLI + App) идёт напрямую в xray (10808), минуя privoxy (портит WS): ALL_PROXY — SOCKS5,
+HTTP(S)_PROXY — HTTP-плечо того же входа, NODE_USE_ENV_PROXY=1 (#499).
 srouter install ставит ~/bin/codex-srouter + ~/bin/codex-app-proxy + LaunchAgent env-plist + ~/bin в PATH;
 uninstall убирает. Канон — _install_ppp_hook/_remove_ppp_hook (best-effort, marker-gate «чужое не
 трогать», строка-статус).
@@ -77,6 +78,8 @@ def test_install_creates_wrappers(monkeypatch, tmp_path):
     note = srouter._install_codex_wrappers(env)
 
     assert "установ" in note.lower(), f"install должен éxito: {note}"
+    assert "минуя privoxy" in note and "SOCKS5 минуя" not in note, \
+        f"статус install описывает текущий транспорт (HTTP-плечо + SOCKS5h, #499): {note}"
     for name, marker in markers.items():
         w = bin_dir / name
         assert w.exists(), f"~/bin/{name} создан"
@@ -617,6 +620,11 @@ def _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body, proxy_url="soc
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is not installed")
+    # Флаг NODE_USE_ENV_PROXY Node читает с 24: на младшем сетевой тест уходил бы direct, а не в skip.
+    major = subprocess.run([node, "-p", "process.versions.node.split('.')[0]"],
+                           capture_output=True, text=True, timeout=30).stdout.strip()
+    if not major.isdigit() or int(major) < 24:
+        pytest.skip(f"Node {major or '?'} не читает NODE_USE_ENV_PROXY (нужно 24+)")
     home = _mock_home(monkeypatch, tmp_path)
     stub = tmp_path / "real" / "codex"
     stub.parent.mkdir()

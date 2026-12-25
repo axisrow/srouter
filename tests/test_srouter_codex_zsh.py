@@ -337,14 +337,23 @@ def test_codex_function_beats_brew_in_path(monkeypatch, tmp_path):
     if not zsh:
         import pytest
         pytest.skip("zsh недоступен — runtime-тест функции требует zsh")
+    # Наследуемый env — без прокси-ключей и сентинела: в воркере AO с ALL_PROXY=socks5h://127.0.0.1:10808
+    # дискриминатор заглушки совпал бы с ambient, и тест зеленел бы без перехвата функцией.
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:10808")  # ambient воркера AO
+    inherited = {key: value for key, value in os.environ.items()
+                 if key.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                                        "NODE_USE_ENV_PROXY", "SROUTER_CODEX_WRAPPER_V1")}
+    inherited.update({"PATH": f"{brew_dir}:{home}/bin:/usr/bin:/bin", "HOME": str(home)})
+    direct = subprocess.run([str(brew_dir / "codex")], env=inherited,
+                            capture_output=True, text=True, timeout=30)
+    assert direct.returncode == 0 and result_file.read_text(encoding="utf-8") == "direct", \
+        "без обёртки тот же env даёт direct — дискриминатор не вырожден"
     rc = subprocess.run(
         [zsh, "-c",
          f'source {home}/.zshrc; '
          f'whence -w codex; '
          f'codex --sentinel'],
-        env={**os.environ,
-             "PATH": f"{brew_dir}:{home}/bin:/usr/bin:/bin",
-             "HOME": str(home)},
+        env=inherited,
         capture_output=True, text=True, timeout=45)
     whence = rc.stdout.splitlines()[0] if rc.stdout.strip() else ""
     assert "function" in whence, f"codex должен быть функцией (не brew-binary): {whence!r}"
