@@ -343,10 +343,10 @@ class Snapshot:
                         conflicts = _node_socks_conflict(values)
                         if conflicts:
                             process["node_proxy_conflict"] = conflicts
-                            # Супервизор и его daemon неразличимы по component (оба "daemon").
-                            process["daemon_role"] = next(
-                                (token for token in ("pid-update-loop", "--managed-daemon") if token in tokens),
-                                "app-server")
+                            # Роль различает супервизор, daemon и клиентский app-server:
+                            # у супервизора и daemon одинаковый component ("daemon").
+                            process["daemon_role"] = ("pid-update-loop" if "pid-update-loop" in tokens
+                                                      else "daemon" if "daemon" in flags else "app-server")
                     if flags == {"--utility-sub-type=node.mojom.NodeService"}:
                         process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                     if process["client"] == "codex" and not flags:

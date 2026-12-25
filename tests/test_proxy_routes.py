@@ -492,10 +492,27 @@ def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
     assert bool(row.get("node_proxy_conflict")) == bool(expected)
     assert row["mismatch"] == bool(expected)
     if expected:
-        assert "PID 100 --managed-daemon" in row["detail"]
-        # Супервизора в списке нет — достаточно прежнего пути.
-        assert "app-server daemon start/restart" in row["detail"]
+        assert "PID 100 daemon (" in row["detail"]
+        # Супервизора в списке нет: daemon уже запущен, start — тот же no-op.
+        assert "app-server daemon restart" in row["detail"] and "daemon start" not in row["detail"]
         assert any("NODE_USE_ENV_PROXY=1" in w for w in proxy_registry._warnings([row], {"xray": True, "privoxy": True}, None))
+
+
+@pytest.mark.parametrize("argv, role, step", [
+    # Запущен напрямую, без --managed-daemon: это daemon, а не клиентский app-server.
+    ("app-server --listen unix://", "daemon", "app-server daemon restart"),
+    # Живой захват: потомок codex exec (клиент), общий daemon на него не влияет.
+    ("app-server --stdio", "app-server", "перезапустите клиент"),
+])
+def test_codex_app_server_conflict_step_follows_process_role(monkeypatch, argv, role, step):
+    cli = "/usr/local/bin/codex"
+    args = f"100 {cli} {argv} {DAEMON_ENV}\n"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n", args)
+    row = next(r for r in proxy_registry.audit_rows(proxy_routes.snapshot()) if r["id"] == "codex-server")
+    assert f"PID 100 {role} (http_proxy, https_proxy)" in row["detail"] and step in row["detail"]
+    # Шаг чужой роли к этому PID не относится.
+    assert ("daemon restart" in row["detail"]) == (role == "daemon")
+    assert "daemon stop" not in row["detail"] and "~/bin/codex-srouter" in row["detail"]
 
 
 def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
@@ -509,7 +526,7 @@ def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
             f"74037 {cli} app-server daemon pid-update-loop {DAEMON_ENV}\n")
     _sample(monkeypatch, SOCKS.replace("200 user", "42606 user"), processes, args)
     row = next(r for r in proxy_registry.audit_rows(proxy_routes.snapshot()) if r["id"] == "codex-server")
-    assert "PID 42606 --managed-daemon (http_proxy, https_proxy)" in row["detail"]
+    assert "PID 42606 daemon (http_proxy, https_proxy)" in row["detail"]
     assert "PID 74037 pid-update-loop (http_proxy, https_proxy)" in row["detail"]
     report = health.check_all()
     assert report["status"] == "degraded"
@@ -520,6 +537,8 @@ def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
     _, _, after_stop = check["detail"].partition("app-server daemon stop")
     assert after_stop.startswith(", затем ~/bin/codex-srouter app-server daemon start")
     assert "start/restart" not in check["detail"]
+    # Пока супервизор держит env, restart одного демона в подсказке не предлагают.
+    assert "daemon restart" not in check["detail"]
     # Подсказка проверяемая: после перезапуска смотрим doctor.
     _, _, after_doctor = after_stop.partition("srouter doctor")
     assert "pid-update-loop" in after_doctor
