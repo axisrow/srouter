@@ -343,14 +343,24 @@ def _row(spec, probe, checks, observed):
                        or (spec.evidence == "physical" and row["runtime"] == "mixed")
                        or row["delivery"] == "down")
     if spec.id == "codex-server":
-        conflicts = [f"PID {process['pid']} ({', '.join(process['node_proxy_conflict'])})"
-                     for process in row["processes"] if process.get("node_proxy_conflict")]
-        if conflicts:
+        conflicting = [process for process in row["processes"] if process.get("node_proxy_conflict")]
+        if conflicting:
+            conflicts = [f"PID {process['pid']} {process.get('daemon_role', 'app-server')}"
+                         f" ({', '.join(process['node_proxy_conflict'])})" for process in conflicting]
+            if any(process.get("daemon_role") == "pid-update-loop" for process in conflicting):
+                # daemon пересоздаётся супервизором с его env; путь и его проверка — в подсказке.
+                remedy = ("Демон пересоздаётся супервизором pid-update-loop и наследует его env, а start при "
+                          "работающем демоне — no-op. После завершения активных задач пересоздайте супервизор: "
+                          "~/bin/codex-srouter app-server daemon stop, затем "
+                          "~/bin/codex-srouter app-server daemon start. Проверка — srouter doctor: "
+                          "PID pid-update-loop остался в этом списке — супервизор держит прежний env. ")
+            else:
+                remedy = ("Для нового daemon используйте ~/bin/codex-srouter app-server daemon start/restart "
+                          "(после завершения активных задач); ")
             # Не подменяем физический маршрут: Xray может быть жив, а запуск Node-хуков — нет.
             row["node_proxy_conflict"] = ("NODE_USE_ENV_PROXY=1 + SOCKS в " + ", ".join(conflicts)
-                + ": Node-хуки могут падать до исполнения. Для нового daemon используйте "
-                  "~/bin/codex-srouter app-server daemon start/restart (после завершения активных задач); "
-                  "не отключайте прокси глобально. Сетевой маршрут дочерних процессов проверяется отдельно.")
+                + ": Node-хуки могут падать до исполнения. " + remedy
+                + "Не отключайте прокси глобально. Сетевой маршрут дочерних процессов проверяется отдельно.")
             row["detail"] += " · " + row["node_proxy_conflict"]
             row["mismatch"] = True
     return row

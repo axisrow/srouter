@@ -463,7 +463,16 @@ def test_ao_reports_separate_codex_and_scm_settings_with_one_read(monkeypatch):
     assert row["codex_proxy"] == "configured"
 
 
+# Живой захват #500 (ps; из env оставлены только прокси-ключи): общий daemon — ребёнок
+# супервизора pid-update-loop (ppid 1), env обоих одинаковый и конфликтный.
+DAEMON_ARGV = "app-server --listen unix:// --analytics-default-enabled --managed-daemon"
+DAEMON_ENV = ("ALL_PROXY=socks5h://127.0.0.1:10808 HTTPS_PROXY=socks5h://127.0.0.1:10808 "
+              "HTTP_PROXY=socks5h://127.0.0.1:10808 NODE_USE_ENV_PROXY=1 all_proxy=socks5h://127.0.0.1:10808 "
+              "http_proxy=socks5h://127.0.0.1:10808 https_proxy=socks5h://127.0.0.1:10808")
+
+
 @pytest.mark.parametrize("env, expected", [
+    (DAEMON_ENV, ["http_proxy", "https_proxy"]),
     ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808", ["HTTP_PROXY"]),
     ("NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://127.0.0.1:10808 https_proxy=socks5://127.0.0.1:10808", ["https_proxy"]),
     ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808 http_proxy=", []),
@@ -474,7 +483,7 @@ def test_ao_reports_separate_codex_and_scm_settings_with_one_read(monkeypatch):
 ])
 def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
     cli = "/usr/local/bin/codex"
-    args = f"100 {cli} app-server daemon {env}\n"
+    args = f"100 {cli} {DAEMON_ARGV} {env}\n"
     _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n", args)
     observed = proxy_routes.snapshot()
     row = next(r for r in proxy_registry.audit_rows(observed) if r["id"] == "codex-server")
@@ -483,19 +492,34 @@ def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
     assert bool(row.get("node_proxy_conflict")) == bool(expected)
     assert row["mismatch"] == bool(expected)
     if expected:
-        assert "PID 100" in row["detail"] and "codex-srouter app-server daemon" in row["detail"]
+        assert "PID 100 --managed-daemon" in row["detail"]
+        # Супервизора в списке нет — достаточно прежнего пути.
+        assert "app-server daemon start/restart" in row["detail"]
         assert any("NODE_USE_ENV_PROXY=1" in w for w in proxy_registry._warnings([row], {"xray": True, "privoxy": True}, None))
 
 
-def test_doctor_warns_about_daemon_node_env_even_with_healthy_route(monkeypatch):
+def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
+    """#500: daemon — ребёнок супервизора pid-update-loop; doctor называет оба PID и путь."""
     probe = health._codex_app_proxy_check
     _all_up_monkey(monkeypatch)
     monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
     cli = "/usr/local/bin/codex"
-    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
-            f"100 {cli} app-server daemon NODE_USE_ENV_PROXY=1 HTTPS_PROXY=socks5h://127.0.0.1:10808\n")
+    processes = f"42606 74037 {cli}\n74037 1 {cli}\n"
+    args = (f"42606 {cli} {DAEMON_ARGV} {DAEMON_ENV}\n"
+            f"74037 {cli} app-server daemon pid-update-loop {DAEMON_ENV}\n")
+    _sample(monkeypatch, SOCKS.replace("200 user", "42606 user"), processes, args)
+    row = next(r for r in proxy_registry.audit_rows(proxy_routes.snapshot()) if r["id"] == "codex-server")
+    assert "PID 42606 --managed-daemon (http_proxy, https_proxy)" in row["detail"]
+    assert "PID 74037 pid-update-loop (http_proxy, https_proxy)" in row["detail"]
     report = health.check_all()
     assert report["status"] == "degraded"
     check = next(c for c in report["checks"] if c["name"] == "Codex app-server: Node proxy env")
     assert not check["ok"] and not check.get("info")
-    assert "PID 100" in check["detail"] and "HTTPS_PROXY" in check["detail"]
+    assert check["detail"] == row["node_proxy_conflict"]
+    # Путь — stop, затем start (пересоздаёт супервизор), а не start/restart одного демона.
+    _, _, after_stop = check["detail"].partition("app-server daemon stop")
+    assert after_stop.startswith(", затем ~/bin/codex-srouter app-server daemon start")
+    assert "start/restart" not in check["detail"]
+    # Подсказка проверяемая: после перезапуска смотрим doctor.
+    _, _, after_doctor = after_stop.partition("srouter doctor")
+    assert "pid-update-loop" in after_doctor

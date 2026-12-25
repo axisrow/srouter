@@ -15,6 +15,10 @@
 # HTTP(S)_PROXY падает до исполнения локального хука. Запускать daemon/updater этим же
 # wrapper; уже работающий daemon не меняет env при новом клиенте. Не перезапускать
 # автоматически и не считать эту очистку доказательством маршрута сетевых Node-инструментов.
+# Общий daemon — ребёнок супервизора codex app-server daemon pid-update-loop (ppid 1) и наследует
+# его env; start при работающем демоне — no-op. Для пересоздания супервизора: codex-srouter
+# app-server daemon stop, затем start; проверка — srouter doctor: PID pid-update-loop остался
+# в списке конфликта NODE_USE_ENV_PROXY — супервизор держит прежний env.
 #
 # Issue #144 (подход A): реальный codex НЕ вшивается install-тайм. Wrapper РАНТАЙМ-резолвит его по
 # PATH ВЫЗЫВАЮЩЕЙ оболочки, МИНУЯ сам себя (антирекурсия). Один wrapper ловит любую версию codex,

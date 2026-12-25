@@ -28,6 +28,7 @@ _PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in (
 _TOOLS = {"git": "git", "git-remote-http": "git", "git-remote-https": "git",
           "gh": "gh", "go": "go", "ssh": "ssh", "ao": "ao"}
 _PROXY_SETTING = re.compile(r"(?:^|\s)(--proxy-server|(?:https?|all)_proxy)=(\S+)", re.I)
+_NODE_ENV_PROXY = re.compile(r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)")
 EXPECTED = {
     "git": "xray", "claude": "privoxy", "vscode": "xray", "cursor": "xray",
     "codex": "xray", "codex-server": "xray", "codex-ide": "xray", "desktop": "xray",
@@ -111,7 +112,7 @@ def _node_socks_conflict(values):
     Node предпочитает lower-case, даже если значение пустое. ALL_PROXY (SOCKS)
     сам по себе допустим. Возвращаем только имена конфликтующих ключей, не env.
     """
-    if not re.search(r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values):
+    if not _NODE_ENV_PROXY.search(values):
         return []
     entries = dict(re.findall(r"(?:^|\s)(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy)=(\S*)", values))
     conflicts = []
@@ -332,8 +333,7 @@ class Snapshot:
                     process["settings"][key] = safe_proxy(value)
                 if process["client"] == "tools":
                     # node_repl и его node-потомки читают прокси окружения только с этим флагом (#492).
-                    process["node_env_proxy"] = bool(re.search(
-                        r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
+                    process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                 if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)
@@ -343,9 +343,12 @@ class Snapshot:
                         conflicts = _node_socks_conflict(values)
                         if conflicts:
                             process["node_proxy_conflict"] = conflicts
+                            # Супервизор и его daemon неразличимы по component (оба "daemon").
+                            process["daemon_role"] = next(
+                                (token for token in ("pid-update-loop", "--managed-daemon") if token in tokens),
+                                "app-server")
                     if flags == {"--utility-sub-type=node.mojom.NodeService"}:
-                        process["node_env_proxy"] = bool(re.search(
-                            r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
+                        process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                     if process["client"] == "codex" and not flags:
                         for token in tokens:
                             if token == "--":
