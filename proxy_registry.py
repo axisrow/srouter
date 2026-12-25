@@ -342,6 +342,35 @@ def _row(spec, probe, checks, observed):
     row["mismatch"] = ((row["runtime"] in ("down", "warn") and not row["known_limitation"])
                        or (spec.evidence == "physical" and row["runtime"] == "mixed")
                        or row["delivery"] == "down")
+    if spec.id == "codex-server":
+        conflicting = [process for process in row["processes"] if process.get("node_proxy_conflict")]
+        if conflicting:
+            conflicts = [f"PID {process['pid']} {process.get('daemon_role', 'app-server')}"
+                         f" ({', '.join(process['node_proxy_conflict'])})" for process in conflicting]
+            roles = {process.get("daemon_role", "app-server") for process in conflicting}
+            # Шаг — по роли. Пока супервизор держит env, restart одного демона ничего не меняет.
+            steps = []
+            if "pid-update-loop" in roles:
+                steps.append(
+                    "Демон пересоздаётся супервизором pid-update-loop и наследует его env, а start при "
+                    "работающем демоне — no-op. После завершения активных задач пересоздайте супервизор: "
+                    "~/bin/codex-srouter app-server daemon stop, затем "
+                    "~/bin/codex-srouter app-server daemon start. Проверка — srouter doctor: "
+                    "PID pid-update-loop остался в этом списке — супервизор держит прежний env. ")
+            elif "daemon" in roles:
+                steps.append(
+                    "Для daemon после завершения активных задач используйте "
+                    "~/bin/codex-srouter app-server daemon restart: start при работающем демоне — no-op. ")
+            if "app-server" in roles:
+                steps.append(
+                    "PID app-server — клиентский процесс (например, codex exec → codex app-server): "
+                    "перезапустите клиент через ~/bin/codex-srouter, общий daemon на этот PID не влияет. ")
+            # Не подменяем физический маршрут: Xray может быть жив, а запуск Node-хуков — нет.
+            row["node_proxy_conflict"] = ("NODE_USE_ENV_PROXY=1 + SOCKS в " + ", ".join(conflicts)
+                + ": Node-хуки могут падать до исполнения. " + "".join(steps)
+                + "Не отключайте прокси глобально. Сетевой маршрут дочерних процессов проверяется отдельно.")
+            row["detail"] += " · " + row["node_proxy_conflict"]
+            row["mismatch"] = True
     return row
 
 

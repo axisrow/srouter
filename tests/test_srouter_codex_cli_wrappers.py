@@ -587,3 +587,38 @@ def test_cli_wrapper_loopback_only_no_zai():
         f"CLI-wrapper NO_PROXY loopback-only, БЕЗ z.ai: {srouter.CODEX_NO_PROXY_LOOPBACK}"
     assert "z.ai" in srouter.CODEX_NO_PROXY, \
         f"launchctl-gui NO_PROXY содержит z.ai (moonbridge): {srouter.CODEX_NO_PROXY}"
+
+
+def test_daemon_wrapper_starts_local_node_hook_with_inherited_proxy_flag(monkeypatch, tmp_path):
+    """#499: exercise the installed launcher, including the Node pre-execution path.
+
+    No Codex service, network or real HOME: a fake native Codex launches a local Node hook.
+    """
+    import shutil
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is not installed")
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    real = tmp_path / "real"
+    real.mkdir()
+    stub = real / "codex"
+    stub.write_text('#!/bin/sh\n'
+                    'test "$*" = "app-server daemon start" || exit 55\n'
+                    'test "$HTTPS_PROXY" = "socks5h://127.0.0.1:10808" || exit 56\n'
+                    'test "$https_proxy" = "$HTTPS_PROXY" || exit 57\n'
+                    'test "$ALL_PROXY" = "$HTTPS_PROXY" || exit 58\n'
+                    'test "$NO_PROXY" = "localhost,127.0.0.1,::1" || exit 59\n'
+                    'test -z "${NODE_USE_ENV_PROXY-}" || exit 60\n'
+                    'exec "$TEST_NODE" -e \'console.log("node OK")\'\n')
+    stub.chmod(0o755)
+    monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: str(stub))
+    assert "установлен" in srouter._install_codex_wrappers(env)
+    inherited = {**os.environ, "PATH": f"{real}:/usr/bin:/bin", "TEST_NODE": node,
+                 "NODE_USE_ENV_PROXY": "1", "HTTP_PROXY": "socks5h://127.0.0.1:9",
+                 "HTTPS_PROXY": "socks5h://127.0.0.1:9", "http_proxy": "socks5h://127.0.0.1:9",
+                 "https_proxy": "socks5h://127.0.0.1:9"}
+    result = subprocess.run([str(home / "bin" / "codex-srouter"), "app-server", "daemon", "start"],
+                            env=inherited, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "node OK"

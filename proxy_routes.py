@@ -28,6 +28,7 @@ _PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in (
 _TOOLS = {"git": "git", "git-remote-http": "git", "git-remote-https": "git",
           "gh": "gh", "go": "go", "ssh": "ssh", "ao": "ao"}
 _PROXY_SETTING = re.compile(r"(?:^|\s)(--proxy-server|(?:https?|all)_proxy)=(\S+)", re.I)
+_NODE_ENV_PROXY = re.compile(r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)")
 EXPECTED = {
     "git": "xray", "claude": "privoxy", "vscode": "xray", "cursor": "xray",
     "codex": "xray", "codex-server": "xray", "codex-ide": "xray", "desktop": "xray",
@@ -103,6 +104,23 @@ def safe_proxy(value):
         return f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
     except (ValueError, TypeError, AttributeError):
         return "other"
+
+
+def _node_socks_conflict(values):
+    """#499: Node 24/26 с NODE_USE_ENV_PROXY=1 отвергает SOCKS в HTTP(S)_PROXY.
+
+    Node предпочитает lower-case, даже если значение пустое. ALL_PROXY (SOCKS)
+    сам по себе допустим. Возвращаем только имена конфликтующих ключей, не env.
+    """
+    if not _NODE_ENV_PROXY.search(values):
+        return []
+    entries = dict(re.findall(r"(?:^|\s)(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy)=(\S*)", values))
+    conflicts = []
+    for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+        effective = key.lower() if key.lower() in entries else key
+        if entries.get(effective, "").lower().startswith(("socks://", "socks5://", "socks5h://")):
+            conflicts.append(effective)
+    return conflicts
 
 
 def _endpoint(value):
@@ -315,14 +333,22 @@ class Snapshot:
                     process["settings"][key] = safe_proxy(value)
                 if process["client"] == "tools":
                     # node_repl и его node-потомки читают прокси окружения только с этим флагом (#492).
-                    process["node_env_proxy"] = bool(re.search(
-                        r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
+                    process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                 if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)
+                    if process["client"] == "codex" and "app-server" in flags:
+                        # CLI wrapper снимает флаг, но уже запущенный daemon/updater
+                        # (например после прямого запуска) не наследует env нового клиента.
+                        conflicts = _node_socks_conflict(values)
+                        if conflicts:
+                            process["node_proxy_conflict"] = conflicts
+                            # Роль различает супервизор, daemon и клиентский app-server:
+                            # у супервизора и daemon одинаковый component ("daemon").
+                            process["daemon_role"] = ("pid-update-loop" if "pid-update-loop" in tokens
+                                                      else "daemon" if "daemon" in flags else "app-server")
                     if flags == {"--utility-sub-type=node.mojom.NodeService"}:
-                        process["node_env_proxy"] = bool(re.search(
-                            r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
+                        process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                     if process["client"] == "codex" and not flags:
                         for token in tokens:
                             if token == "--":
