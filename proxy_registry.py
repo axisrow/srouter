@@ -363,7 +363,8 @@ def _row(spec, probe, checks, observed):
                     "~/bin/codex-srouter app-server daemon restart: start при работающем демоне — no-op. ")
             if "app-server" in roles:
                 steps.append(
-                    "PID app-server — клиентский процесс (например, codex exec → codex app-server): "
+                    "PID app-server — клиентский процесс (например, app-server --stdio, запущенный "
+                    "внешним клиентом): "
                     "перезапустите клиент через ~/bin/codex-srouter, общий daemon на этот PID не влияет. ")
             # Не подменяем физический маршрут: Xray может быть жив, а запуск Node-хуков — нет.
             row["node_proxy_conflict"] = ("NODE_USE_ENV_PROXY=1 + SOCKS в " + ", ".join(conflicts)

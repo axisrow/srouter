@@ -317,16 +317,16 @@ def test_codex_function_beats_brew_in_path(monkeypatch, tmp_path):
     home = _mock_home(monkeypatch, tmp_path)
     env = _env(tmp_path)
     # brew-codex ПЕРВЫМ в PATH (как в проде через /etc/paths.d/homebrew). #144: wrapper runtime-резолвит
-    # его по PATH минуя себя, выставляя SOCKS5 → fake-codex пишет 'managed' ТОЛЬКО если HTTP_PROXY=socks5h
-    # (т.е. вызов прошёл через wrapper). Без функции zsh взял бы brew-binary напрямую, БЕЗ SOCKS5 env →
-    # 'direct'. Так мы отличаем «через wrapper» от «прямой binary» — это и есть доказательство победы
-    # функции над PATH-порядком при runtime-резолве (#144).
+    # его по PATH минуя себя, выставляя контракт обёртки (#499: ALL_PROXY=socks5h, HTTP(S)_PROXY=HTTP-плечо)
+    # → fake-codex пишет 'managed' ТОЛЬКО если ALL_PROXY=socks5h (т.е. вызов прошёл через wrapper). Без
+    # функции zsh взял бы brew-binary напрямую, БЕЗ контракта → 'direct'. Так мы отличаем «через wrapper»
+    # от «прямой binary» — это и есть доказательство победы функции над PATH-порядком при runtime-резолве (#144).
     result_file = tmp_path / "result.txt"
     brew_dir = tmp_path / "brewbin"
     brew_dir.mkdir()
     (brew_dir / "codex").write_text(
         f"#!/bin/sh\n"
-        f'if [ "$HTTP_PROXY" = "socks5h://127.0.0.1:10808" ]; then '
+        f'if [ "$ALL_PROXY" = "socks5h://127.0.0.1:10808" ]; then '
         f'printf managed > {result_file}; else printf direct > {result_file}; fi\n',
         encoding="utf-8")
     (brew_dir / "codex").chmod(0o755)
@@ -350,7 +350,7 @@ def test_codex_function_beats_brew_in_path(monkeypatch, tmp_path):
     assert "function" in whence, f"codex должен быть функцией (не brew-binary): {whence!r}"
     assert result_file.exists(), f"вызов дошёл до codex (через функцию): stderr={rc.stderr!r}"
     assert result_file.read_text(encoding="utf-8") == "managed", \
-        "вызов прошёл через wrapper (SOCKS5 выставлен) — функция перехватила, brew-binary не позван напрямую"
+        "вызов прошёл через wrapper (контракт обёртки выставлен) — функция перехватила, brew-binary не позван напрямую"
 
 
 # ============================ issue #112 Часть 4: marker-migration (РЕШЕНИЕ 2, вариант A) ============================

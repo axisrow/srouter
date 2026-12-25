@@ -338,8 +338,8 @@ class Snapshot:
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)
                     if process["client"] == "codex" and "app-server" in flags:
-                        # CLI wrapper снимает флаг, но уже запущенный daemon/updater
-                        # (например после прямого запуска) не наследует env нового клиента.
+                        # Обёртка задаёт флаг вместе с HTTP-плечом; дерево, созданное мимо неё
+                        # (или до её переустановки), держит прежний env нового клиента.
                         conflicts = _node_socks_conflict(values)
                         if conflicts:
                             process["node_proxy_conflict"] = conflicts

@@ -501,7 +501,8 @@ def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
 @pytest.mark.parametrize("argv, role, step", [
     # Запущен напрямую, без --managed-daemon: это daemon, а не клиентский app-server.
     ("app-server --listen unix://", "daemon", "app-server daemon restart"),
-    # Живой захват: потомок codex exec (клиент), общий daemon на него не влияет.
+    # Живой захват: клиентский app-server --stdio (его запускает внешний клиент), общий daemon на
+    # него не влияет. codex exec app-server не порождает (0.180.0: in-process) — в примере его нет.
     ("app-server --stdio", "app-server", "перезапустите клиент"),
 ])
 def test_codex_app_server_conflict_step_follows_process_role(monkeypatch, argv, role, step):
@@ -513,6 +514,7 @@ def test_codex_app_server_conflict_step_follows_process_role(monkeypatch, argv, 
     # Шаг чужой роли к этому PID не относится.
     assert ("daemon restart" in row["detail"]) == (role == "daemon")
     assert "daemon stop" not in row["detail"] and "~/bin/codex-srouter" in row["detail"]
+    assert "codex exec" not in row["detail"], "подсказка не приписывает codex exec дочерний app-server"
 
 
 def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
