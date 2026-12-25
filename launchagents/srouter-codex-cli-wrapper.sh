@@ -19,6 +19,7 @@
 # его env; start при работающем демоне — no-op. Для пересоздания супервизора: codex-srouter
 # app-server daemon stop, затем start; проверка — srouter doctor: PID pid-update-loop остался
 # в списке конфликта NODE_USE_ENV_PROXY — супервизор держит прежний env.
+# Исключение — app-server: там флаг возвращается, и выбор прокси другой (см. блок app-server ниже).
 #
 # Issue #144 (подход A): реальный codex НЕ вшивается install-тайм. Wrapper РАНТАЙМ-резолвит его по
 # PATH ВЫЗЫВАЮЩЕЙ оболочки, МИНУЯ сам себя (антирекурсия). Один wrapper ловит любую версию codex,
@@ -48,6 +49,7 @@
 # по абсолютному пути (тогда порядок brew в PATH не важен).
 # Первый комментарий — маркер srouter (uninstall удаляет только своё, чужой wrapper не трогает).
 PROXY="__SROUTER_CODEX_PROXY_URL__"
+HTTP_PROXY_URL="__SROUTER_CODEX_APP_HTTP_PROXY_URL__"
 LOOPBACK="__SROUTER_CODEX_NO_PROXY__"
 
 # Свой fingerprint для антирекурсии: realpath (ловит symlink на wrapper) + inode:device (ловит
@@ -168,6 +170,32 @@ IFS="$_save_IFS"
 if [ -z "$_codex_bin" ]; then
   printf 'srouter codex wrapper: реальный codex не найден в PATH (минуя wrapper). Установи codex.\n' >&2
   exit 127
+fi
+
+# app-server (и daemon start/restart/update/bootstrap) — общее дерево процессов с Node-хуками.
+# Живой факт #499: daemon и супервизор несут NODE_USE_ENV_PROXY=1, хотя обёртка его сняла (флаг
+# приходит из env потока десктопа), и Node падает до исполнения хука, если в HTTP(S)_PROXY SOCKS.
+# Поэтому для app-server HTTP(S)_PROXY — HTTP-плечо того же смешанного входа, ALL_PROXY остаётся
+# SOCKS5h, флаг задан явно: локальные хуки стартуют, сетевые Node-клиенты идут через прокси, а не
+# direct. Остальные команды — как раньше. Признак роли ищем до команды или полезной нагрузки.
+_app_server=
+for _arg in "$@"; do
+  case "$_arg" in
+    --|exec|resume) break ;;
+    app-server) _app_server=1; break ;;
+  esac
+done
+if [ -n "$_app_server" ]; then
+  exec /usr/bin/env \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    -u http_proxy -u https_proxy -u all_proxy \
+    -u NO_PROXY -u no_proxy \
+    HTTP_PROXY="$HTTP_PROXY_URL" HTTPS_PROXY="$HTTP_PROXY_URL" ALL_PROXY="$PROXY" \
+    http_proxy="$HTTP_PROXY_URL" https_proxy="$HTTP_PROXY_URL" all_proxy="$PROXY" \
+    NO_PROXY="$LOOPBACK" no_proxy="$LOOPBACK" \
+    NODE_USE_ENV_PROXY=1 \
+    SROUTER_CODEX_WRAPPER_V1="$_CE_SENTINEL_VALUE" \
+    "$_codex_bin" "$@"
 fi
 
 exec /usr/bin/env \

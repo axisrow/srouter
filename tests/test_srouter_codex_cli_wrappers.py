@@ -589,36 +589,95 @@ def test_cli_wrapper_loopback_only_no_zai():
         f"launchctl-gui NO_PROXY содержит z.ai (moonbridge): {srouter.CODEX_NO_PROXY}"
 
 
-def test_daemon_wrapper_starts_local_node_hook_with_inherited_proxy_flag(monkeypatch, tmp_path):
-    """#499: exercise the installed launcher, including the Node pre-execution path.
+# Три хука Ponytail (session_start, user_prompt_submit, subagent_start) — локальные Node-скрипты
+# одной формы: `node -e … hooks/<script>.js`. Заглушки повторяют форму, не трогая плагин.
+PONYTAIL_HOOKS = ("hooks/ponytail-activate.js", "hooks/ponytail-mode-tracker.js",
+                  "hooks/ponytail-subagent.js")
+_HOOK_STUB = '\'process.stdin.resume();process.stdin.on("end",()=>console.log(process.argv[1]))\''
+# Живой факт #499: daemon и супервизор несут NODE_USE_ENV_PROXY=1, хотя обёртка его сняла.
+_CARRIED_FLAG = 'NODE_USE_ENV_PROXY=1; export NODE_USE_ENV_PROXY\n'
 
-    No Codex service, network or real HOME: a fake native Codex launches a local Node hook.
-    """
+
+def _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body, proxy_url="socks5h://127.0.0.1:10808"):
+    """Обёртка во временный HOME + заглушка codex (body — её тело на sh). Нет сети, модели и Codex."""
     import shutil
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is not installed")
     home = _mock_home(monkeypatch, tmp_path)
-    env = _env(tmp_path)
-    real = tmp_path / "real"
-    real.mkdir()
-    stub = real / "codex"
-    stub.write_text('#!/bin/sh\n'
-                    'test "$*" = "app-server daemon start" || exit 55\n'
-                    'test "$HTTPS_PROXY" = "socks5h://127.0.0.1:10808" || exit 56\n'
-                    'test "$https_proxy" = "$HTTPS_PROXY" || exit 57\n'
-                    'test "$ALL_PROXY" = "$HTTPS_PROXY" || exit 58\n'
-                    'test "$NO_PROXY" = "localhost,127.0.0.1,::1" || exit 59\n'
-                    'test -z "${NODE_USE_ENV_PROXY-}" || exit 60\n'
-                    'exec "$TEST_NODE" -e \'console.log("node OK")\'\n')
+    stub = tmp_path / "real" / "codex"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     stub.chmod(0o755)
     monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: str(stub))
-    assert "установлен" in srouter._install_codex_wrappers(env)
-    inherited = {**os.environ, "PATH": f"{real}:/usr/bin:/bin", "TEST_NODE": node,
-                 "NODE_USE_ENV_PROXY": "1", "HTTP_PROXY": "socks5h://127.0.0.1:9",
-                 "HTTPS_PROXY": "socks5h://127.0.0.1:9", "http_proxy": "socks5h://127.0.0.1:9",
+    monkeypatch.setattr(codex_wrappers, "_client_proxy", lambda env, client, default: (proxy_url, ""))
+    assert "установлен" in srouter._install_codex_wrappers(_env(tmp_path))
+    inherited = {**os.environ, "PATH": f"{stub.parent}:/usr/bin:/bin", "TEST_NODE": node,
+                 "NODE_USE_ENV_PROXY": "1", "HTTPS_PROXY": "socks5h://127.0.0.1:9",
                  "https_proxy": "socks5h://127.0.0.1:9"}
-    result = subprocess.run([str(home / "bin" / "codex-srouter"), "app-server", "daemon", "start"],
-                            env=inherited, capture_output=True, text=True, timeout=30)
+    return home / "bin" / "codex-srouter", inherited
+
+
+@pytest.mark.parametrize("argv", [("app-server", "daemon", "start"), ("app-server", "daemon", "update")])
+def test_app_server_tree_runs_three_local_hooks_with_carried_proxy_flag(monkeypatch, tmp_path, argv):
+    """#499: Codex возвращает NODE_USE_ENV_PROXY=1 в дерево app-server, а Node с флагом падает до
+    исполнения скрипта, если в HTTP(S)_PROXY лежит SOCKS. ALL_PROXY остаётся SOCKS5h."""
+    command = " ".join(argv)
+    hooks = " ".join(PONYTAIL_HOOKS)
+    body = (f'test "$*" = "{command}" || exit 55\n'
+            + _CARRIED_FLAG
+            + 'test "$ALL_PROXY" = "socks5h://127.0.0.1:10808" || exit 57\n'
+            + f'for hook in {hooks}; do\n'
+            + f'  "$TEST_NODE" -e {_HOOK_STUB} "$hook" </dev/null || exit 56\n'
+            + 'done\n')
+    wrapper, inherited = _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body)
+    result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "node OK"
+    assert result.stdout.split() == list(PONYTAIL_HOOKS)
+
+
+def test_app_server_node_network_client_only_goes_through_proxy(monkeypatch, tmp_path):
+    """#499: сетевой Node-клиент дерева app-server не уходит direct: запрос видит только прокси,
+    недоступный прокси — ошибка, а не прямой выход. Прокси-заглушка вместо живого xray."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(502)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    fetch = ('\'fetch(process.argv[1]).then(r=>console.log("status",r.status))'
+             '.catch(e=>console.log("err",e.cause?e.cause.code||e.cause.message:e.message))\'')
+    target = "http://192.0.2.1/"  # TEST-NET-1: напрямую недостижим, ответить может только прокси
+    body = ('test "$*" = "app-server daemon start" || exit 55\n'
+            + _CARRIED_FLAG
+            + f'exec "$TEST_NODE" -e {fetch} {target}\n')
+    wrapper, inherited = _install_wrapper_with_fake_codex(
+        monkeypatch, tmp_path, body, proxy_url=f"socks5h://127.0.0.1:{server.server_address[1]}")
+    argv = [str(wrapper), "app-server", "daemon", "start"]
+    result = subprocess.run(argv, env=inherited, capture_output=True, text=True, timeout=45)
+    assert (result.returncode, result.stdout.strip(), seen) == (0, "status 502", [target]), result.stderr
+    server.shutdown()
+    server.server_close()
+    result = subprocess.run(argv, env=inherited, capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0 and result.stdout.strip() == "err ECONNREFUSED", result.stderr
+
+
+def test_cli_wrapper_keeps_socks5h_outside_app_server(monkeypatch, tmp_path):
+    """TUI/exec без Node-хуков: прежний контракт — SOCKS5h во всех шести переменных, флаг снят."""
+    socks = "socks5h://127.0.0.1:10808"
+    body = "".join(f'test "${var}" = "{socks}" || exit 57\n' for var in
+                   ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"))
+    body += 'test -z "${NODE_USE_ENV_PROXY-}" || exit 58\n'
+    wrapper, inherited = _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body)
+    result = subprocess.run([str(wrapper), "exec", "--help"], env=inherited,
+                            capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0, result.stderr
