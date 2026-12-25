@@ -1,6 +1,7 @@
 """Общие test-cases srouter codex SOCKS5-wrappers + launchctl env + PATH.
 
-Codex (CLI + App) работает стабильно только через SOCKS5 (xray 10808) минуя privoxy (портит WS).
+Codex (CLI + App) идёт напрямую в xray (10808), минуя privoxy (портит WS): ALL_PROXY — SOCKS5,
+HTTP(S)_PROXY — HTTP-плечо того же входа, NODE_USE_ENV_PROXY=1 (#499).
 srouter install ставит ~/bin/codex-srouter + ~/bin/codex-app-proxy + LaunchAgent env-plist + ~/bin в PATH;
 uninstall убирает. Канон — _install_ppp_hook/_remove_ppp_hook (best-effort, marker-gate «чужое не
 трогать», строка-статус).

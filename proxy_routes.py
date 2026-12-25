@@ -130,7 +130,9 @@ def _codex_hook_tree_role(tokens, flags):
     exec (app-server внутри процесса) и TUI --no-daemon (встроенный core). TUI с общим daemon
     сам хуков не держит. Признак --no-daemon живёт здесь, а не в proxy_profiles.flags: тот
     набор — ключ роли в реестре. Полезная нагрузка после -- не разбирается. Неявные уходы от
-    общего daemon (-c, --profile) не распознаются.
+    общего daemon (-c, --profile) не распознаются. Признак exec — токен в argv до -- (кавычки
+    теряются): TUI с позиционным промптом, содержащим слово exec, тоже получит роль exec;
+    лечение то же — перезапуск через обёртку.
     """
     if "app-server" in flags:
         # У супервизора и daemon одинаковый component ("daemon").

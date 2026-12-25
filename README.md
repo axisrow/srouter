@@ -472,7 +472,9 @@ HTTP-плечо выводится из той же настройки, отде
 #499 они шли по SOCKS5h. У дерева ChatGPT.app такое же окружение (`HTTP_PROXY=http://127.0.0.1:10808`,
 флаг), сам HTTP CONNECT входа отвечает (проверено `curl -x`), стриминг Codex по нему из CLI не проверялся.
 Эффект наступает после переустановки обёртки и пересоздания супервизора: работающий daemon не меняет env
-от нового клиента.
+от нового клиента. При приёмке маршрут CLI-дерева подтверждайте по сокетам PID (`srouter doctor`:
+соединения с Xray 10808, не с privoxy 8118), а не по значениям env: при включённом фиче-флаге Codex
+`RespectSystemProxy` (`core/src/config/mod.rs`) Rust-клиент читает системный прокси macOS раньше env.
 
 Всё ставит/убирает `srouter install`/`uninstall` (marker-gate: чужой wrapper/плагин не трогает).
 Проверка wrappers: `which codex` → `/opt/homebrew/bin/codex` (real binary); `which codex-srouter` →
@@ -1360,7 +1362,9 @@ listener — before #499 they went over SOCKS5h. The ChatGPT.app tree has the sa
 (`HTTP_PROXY=http://127.0.0.1:10808`, the flag), the listener's HTTP CONNECT answers (checked with
 `curl -x`), Codex streaming over it from the CLI was not checked. The effect comes after reinstalling the
 wrapper and recreating the supervisor: a running daemon does not change its environment because of a new
-client.
+client. During acceptance confirm the route of a CLI tree by PID sockets (`srouter doctor`: connections
+to Xray 10808, not privoxy 8118), not by env values: with the Codex feature `RespectSystemProxy` enabled
+(`core/src/config/mod.rs`) the Rust client reads the macOS system proxy before the environment.
 
 All installed/removed by `srouter install`/`uninstall` (marker-gate: a foreign wrapper/plugin is left
 untouched). Verify wrappers: `which codex` → `/opt/homebrew/bin/codex` (real binary);
