@@ -574,13 +574,17 @@ def _print_node_repl_status(report, processes):
         print(f"  процессы: снимок неполный ({processes['error'] or 'частичный снимок'})")
     for title, group in (("нативный MCP", "native"), ("дочерний JS", "js")):
         if not processes[group]:
-            print(f"  процессы · {title}: не запущены")
+            state_text = "неизвестно" if processes["error"] or processes["partial"] else "не запущены"
+            print(f"  процессы · {title}: {state_text}")
         for row in processes[group]:
-            print(f"  процессы · {title} PID {row['pid']}: env {', '.join(row['proxy']) or 'без прокси-переменных'};"
-                  f" {'NODE_USE_ENV_PROXY=1' if row['node_env_proxy'] else 'NODE_USE_ENV_PROXY не задан'};"
-                  f" сокеты: {', '.join(row['sockets']) or 'нет'}")
+            env = "неизвестно"
+            if row["node_env_proxy"] is not None:
+                flag = "NODE_USE_ENV_PROXY=1" if row["node_env_proxy"] else "NODE_USE_ENV_PROXY не задан"
+                env = f"{', '.join(row['proxy']) or 'без прокси-переменных'}; {flag}"
+            empty = "неизвестно" if processes["error"] or processes["partial"] else "нет"
+            print(f"  процессы · {title} PID {row['pid']}: env {env}; сокеты: {', '.join(row['sockets']) or empty}")
     if state == "managed-on":
-        print("  ничего делать не нужно; после обновления или перезапуска Codex проверь снова: "
+        print("  после обновления или перезапуска Codex проверь снова: "
               "srouter node-repl-proxy status")
     elif state != "unknown":
         if report["server"] is False:
@@ -605,7 +609,12 @@ def cmd_node_repl_proxy(args) -> int:
     action = getattr(args, "node_repl_action", "status")
     if action == "status":
         report = node_repl_proxy.status(**paths)
-        _print_node_repl_status(report, node_repl_proxy.live())
+        import proxy_routes
+        snapshot = proxy_routes.snapshot()
+        _print_node_repl_status(report, node_repl_proxy.live(snapshot))
+        check = node_repl_proxy.helper_check(snapshot, report)
+        if check:
+            print("  нативный MCP · " + check["detail"])
         return {"managed-on": 0, "unknown": 2}.get(report["state"], 1)
     if action == "restore":
         result = node_repl_proxy.restore(force=bool(getattr(args, "force", False)), **paths)
