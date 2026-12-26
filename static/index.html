@@ -230,6 +230,7 @@
       <i class="bi bi-activity me-2"></i>
       <span data-i18n="metrics_title">Tunnel quality (trend)</span>
       <span class="badge bg-secondary ops" id="metrics-badge">—</span>
+      <span class="badge text-bg-warning ops" id="speed-badge" hidden></span>
     </div>
     <div class="card-body">
       <div id="metrics-panel"></div>
@@ -396,6 +397,11 @@
         hot_routes_empty: "no cached domains yet", hot_routes_count: "count",
         hot_routes_help: "Observe-only: the cache stays local and is not uploaded.",
         metrics_title: "Tunnel quality (trend)",
+        speed_badge: "Slow download",
+        speed_title: "Synthetic downloads · active {0} · threshold {1}",
+        speed_sample: "{0}s ago · median {1} Mbps · body {2} Mbps",
+        speed_note: "Local DNS / TCP / path + TLS / TTFB / body (ms). One destination, no route or app traffic verification.",
+        speed_suggest: "Faster probe: check {0} manually.", speed_stale: "stale", speed_slow: "slow",
         tab_overview: "Overview", tab_proxy: "Proxy", tab_history: "History", tab_diag: "Diagnostics",
         incidents_title: "Incidents — 30 days",
         speedtest_title: "Speed tests (manual)", speedtest_none: "No measurements yet — run: srouter speedtest",
@@ -546,6 +552,11 @@
         hot_routes_empty: "в кэше пока нет доменов", hot_routes_count: "счётчик",
         hot_routes_help: "Только наблюдение: кэш остаётся локальным и не загружается наружу.",
         metrics_title: "Качество туннеля (тренд)",
+        speed_badge: "Медленная загрузка",
+        speed_title: "Синтетические загрузки · активный узел {0} · порог {1}",
+        speed_sample: "{0} с назад · медиана {1} Мбит/с · тело {2} Мбит/с",
+        speed_note: "Локальный DNS / TCP / путь + TLS / TTFB / тело (мс). Одна цель, маршрут и трафик приложений не проверены.",
+        speed_suggest: "Проба быстрее у {0}. Проверьте узел вручную.", speed_stale: "устарело", speed_slow: "медленно",
         tab_overview: "Обзор", tab_proxy: "Прокси", tab_history: "История", tab_diag: "Диагностика",
         incidents_title: "Инциденты — 30 дней",
         speedtest_title: "Замеры скорости (вручную)", speedtest_none: "Замеров пока нет — запусти: srouter speedtest",
@@ -696,6 +707,11 @@
         hot_routes_empty: "缓存中暂无域名", hot_routes_count: "计数",
         hot_routes_help: "仅观察：缓存保留在本机，不会上传。",
         metrics_title: "隧道质量（趋势）",
+        speed_badge: "下载缓慢",
+        speed_title: "合成下载 · 当前节点 {0} · 阈值 {1}",
+        speed_sample: "{0} 秒前 · 中位数 {1} Mbps · 正文 {2} Mbps",
+        speed_note: "本地 DNS / TCP / 路径 + TLS / TTFB / 正文（毫秒）。单一目标，未验证路由和应用流量。",
+        speed_suggest: "探测更快，请手动检查 {0}。", speed_stale: "过期", speed_slow: "缓慢",
         tab_overview: "概览", tab_proxy: "代理", tab_history: "历史", tab_diag: "诊断",
         incidents_title: "事件 — 30 天",
         speedtest_title: "测速（手动）", speedtest_none: "暂无测速记录 — 运行: srouter speedtest",
@@ -1932,11 +1948,40 @@
       return t('metrics_baseline_none');
     }
 
+    function throughputHtml(data) {
+      if (!data || !data.rows) return '';
+      function fmt(v) { return v == null ? '—' : Number(v.toPrecision(3)); }
+      var html = '<hr class="my-2"><strong>' +
+        esc(t('speed_title', data.active || '—', data.floor ? data.floor + ' Mbps' : t('off'))) + '</strong>';
+      data.rows.forEach(function (row) {
+        var s = row.last;
+        var flag = row.stale ? t('speed_stale') : row.degraded ? t('speed_slow') : '';
+        var phases = [s.dns_ms, s.connect_ms, s.tls_ms, s.ttfb_ms, s.body_ms]
+          .map(function (v) { return v == null ? '—' : v; }).join('/');
+        html += '<div class="mt-2"><b>' + esc(row.label) + '</b> ' +
+          '<strong class="text-warning-emphasis">' + esc(flag) + '</strong> · ' +
+          esc(row.trend.map(fmt).join(' → ')) + ' Mbps · ' +
+          esc(t('speed_sample', row.age_sec, fmt(row.median_mbps), fmt(s.body_mbps))) +
+          '<div class="sub mono">HTTP ' + esc(s.code) + ' ' + esc(s.status) + ' · ' +
+          esc(s.bytes == null ? '—' : s.bytes) + '/' + esc(data.expected) + ' B · ' +
+          esc(phases) + ' ms</div></div>';
+      });
+      if (data.recommendation) html += '<b>' + esc(t('speed_suggest', data.recommendation)) + '</b>';
+      return html + '<div class="sub text-secondary">' + esc(t('speed_note')) + '</div>';
+    }
+
     function renderMetricsPanel() {
       var box = document.getElementById('metrics-panel');
       if (!box) return;
       var badge = document.getElementById('metrics-badge');
       var d = METRICS_DATA;
+      var speedBadge = document.getElementById('speed-badge');
+      if (speedBadge) {
+        speedBadge.hidden = !(d && d.throughput && (d.throughput.rows || []).some(function (r) {
+          return r.label === 'HTTP' && r.degraded;
+        }));
+        speedBadge.textContent = t('speed_badge');
+      }
       if (!d) {
         box.innerHTML = '<div class="text-secondary ops">' + esc(t('no_data')) + '</div>';
         if (badge) { badge.className = 'badge ops bg-secondary'; badge.textContent = '—'; }
@@ -1947,9 +1992,10 @@
         if (badge) { badge.className = 'badge ops bg-secondary'; badge.textContent = t('off'); }
         return;
       }
+      var speed = throughputHtml(d.throughput);
       var latest = d.latest;
       if (!latest) {
-        box.innerHTML = '<div class="text-secondary ops">' + esc(t('metrics_no_data')) + '</div>';
+        box.innerHTML = '<div class="text-secondary ops">' + esc(t('metrics_no_data')) + '</div>' + speed;
         if (badge) {
           badge.className = 'badge ops bg-secondary';
           badge.textContent = t('metrics_trend_insufficient');
@@ -1997,7 +2043,7 @@
 
       box.innerHTML =
         '<div class="node-metrics">' + rows + '</div>' +
-        spark + note + trendLine + attributionHtml(d.attribution) +
+        spark + note + trendLine + attributionHtml(d.attribution) + speed +
         '<hr class="my-2">' + errorsHtml +
         metricsTargetsSectionHtml(d.targets || []);
 

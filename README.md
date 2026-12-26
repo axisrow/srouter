@@ -1109,11 +1109,28 @@ SROUTER_PRIVOXY_DEBUG=2 srouter privoxy protect --strict   # debug 2 = connectio
 
 # Tunnel quality trend (observe-only): the watchdog already curls the tunnel every ~20s;
 # it records that same request's timing split (connect / path+TLS / server response /
-# total) to ~/Library/Logs/srouter-watchdog.metrics.jsonl once a minute — ZERO extra network
-# traffic. The dashboard "Tunnel quality (trend)" panel compares the 15-min median against a
+# total) to ~/Library/Logs/srouter-watchdog.metrics.jsonl once a minute.
+# The dashboard "Tunnel quality (trend)" panel compares the 15-min median against a
 # "same hour, past days" baseline and shows degradation without acting on it (automation
 # ladder: observe first). Config (srouter.local.json -> probes): metrics_enabled (default
 # true), metrics_interval_sec (60), metrics_retention_days (7).
+# Synthetic download (#522): doctor and the same panel show the last five watchdog
+# bulk samples per path, oldest first. Mbps = downloaded bits / total seconds / 1e6.
+# The separate body estimate starts at first response byte. Only complete HTTP 200/206
+# samples enter the median. DNS is local, TCP ends at the first hop, tunnel+TLS can
+# include proxy negotiation, remote DNS and transit. TTFB includes server wait.
+# These samples do not measure app traffic or identify a route or bottleneck.
+#
+# probes.metrics_bulk_bytes (16 KiB–1 MiB, default 262144) must match metrics_bulk_target
+# response size or an accepted byte range. Existing HTTP bridge probe: 15 s timeout,
+# ~15 MiB/hour at defaults. Set metrics_min_mbps (e.g. 2 or 5) to enable speed alerts.
+# Two poor transfers in three including the latest trigger a warning, two consecutive
+# complete samples at >=120% recover. Only HTTP bridge transitions send notifications.
+# metrics_compare_inlets=true adds production SOCKS and enabled node probe ports.
+# metrics_compare_direct=true explicitly allows the same target outside the proxy.
+# Both default off. Together they rotate one extra download per >=5 min (~3 MiB/hour
+# at default size). Compare ages: probes are sequential. A manual suggestion requires
+# slow bridge AND slow active probe, plus two good samples on an alternative node.
 # The passive 5xx-rate row needs the privoxy access log (debug 1, see the note above);
 # without it the row just shows "disabled".
 
