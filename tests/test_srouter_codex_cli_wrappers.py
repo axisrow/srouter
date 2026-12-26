@@ -709,3 +709,25 @@ def test_cli_wrapper_contract_is_the_same_for_every_call(monkeypatch, tmp_path, 
     inherited["NODE_USE_ENV_PROXY"] = "0"
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr
+
+
+def test_repair_desktop_without_cli(monkeypatch, tmp_path, capsys):
+    import codex_app_launcher
+    import srouter_cli
+
+    home = _mock_home(monkeypatch, tmp_path)
+    bundle = tmp_path / "ChatGPT.app"
+    monkeypatch.setattr(codex_app_launcher, "_app_candidates", lambda: [bundle])
+    monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: "")
+    monkeypatch.setattr(srouter_cli, "_env_from_args", lambda args: _env(tmp_path))
+    monkeypatch.setattr(srouter_cli, "_install_claude_app_wrapper", lambda env: "")
+    wrapper = home / "bin/codex-app-proxy"
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    bundle.mkdir()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not _cli_wrapper_path().exists()
+    assert os.access(wrapper, os.X_OK), capsys.readouterr().out
+    assert "__SROUTER_" not in wrapper.read_text()
+    assert "srouter wrappers chatgpt-env install" in wrapper.read_text()
+    assert "маршрут не проверен" in wrapper.read_text()
