@@ -184,3 +184,20 @@ def test_component_reconciliation_keeps_original_package_metadata(tmp_path):
     applied = install_config._applied_component_entry(previous, item, 'managed', '', now=env.now)
     reconciled = install_config._applied_component_entry(applied, item, 'managed', '', now=env.now)
     assert reconciled['brew_paths_restore'] == previous['brew_paths_restore']
+
+
+def test_cleanup_after_interruption_before_dns_lease(tmp_path):
+    env, brew = installed(tmp_path)
+    plan = {"network": {"channels": {"wifi_service": "Wi-Fi"}},
+            "components": [{"name": "dnsmasq", "managed": True}]}
+
+    def runner(cmd, timeout):
+        if "-getdnsservers" in cmd:
+            return {"rc": 0, "out": "192.0.2.53.\n"}
+        assert "-setdnsservers" not in cmd
+        assert "-setsocksfirewallproxy" not in cmd
+        return brew(cmd, timeout)
+
+    assert install_cleanup._restore_dns(plan, runner)["rc"] == 0
+    assert install_cleanup.remove_installed_dependencies(env, runner)["ok"]
+    assert brew.packages == {"preexisting"}

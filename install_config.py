@@ -888,8 +888,12 @@ def _read_dns_servers(service, runner):
     try:
         if not servers:
             return None
-        for server in servers:
-            ipaddress.ip_address(server)
+        for index, server in enumerate(servers):
+            # networksetup may print a single terminal dot on an IPv4 address.
+            if server.endswith("."):
+                servers[index] = str(ipaddress.IPv4Address(server[:-1]))
+            else:
+                ipaddress.ip_address(server)
     except ValueError:
         return None
     return servers
@@ -911,7 +915,9 @@ def _apply_dns(env, plan, runner):
     if previous is not None:
         if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
             return {"rc": 1, "out": "", "err": "dns_backup_invalid", "timeout": False}
-        if current not in (previous["servers"], ["127.0.0.1"]):
+        if current == ["127.0.0.1"]:
+            return {"rc": 0, "out": "", "err": "", "timeout": False}
+        if current != previous["servers"]:
             return {"rc": 1, "out": "", "err": "dns_changed_externally", "timeout": False}
     else:
         # Симметрично legacy-ветке _restore_dns (dns_original_unknown): единственный-DNS-127.0.0.1
@@ -1239,6 +1245,14 @@ def apply_install(env=None, *, confirm=False, choices=None, runner=run, port_che
     needs_brew = any(mode == "managed" for mode in modes.values())
     if needs_brew and not plan.get("homebrew", {}).get("available"):
         return {"ok": False, "blocked": ["homebrew_missing"], "actions": [], "plan": plan}
+
+    service = plan.get("network", {}).get("channels", {}).get("wifi_service")
+    if service and modes.get("dnsmasq") == "managed":
+        current = _read_dns_servers(service, runner)
+        if current is None:
+            return {"ok": False, "blocked": ["dns_read_failed"], "actions": [], "plan": plan}
+        if current == ["127.0.0.1"] and not _state.get("network", {}).get("dns_restore", {}).get(service):
+            return {"ok": False, "blocked": ["dns_original_unknown"], "actions": [], "plan": plan}
 
     # issue #293 (структурный фикс): discovery-факт (network.channels) фиксируется ПЕРВЫМ — до любых
     # мутаций. Все preflight-гейты выше уже прошли: дальше apply собирается мутировать мир, и знание,
