@@ -198,13 +198,9 @@ def _vless_outbound(node, tag, *, state_path=None):
         "tag": tag,
         "protocol": "vless",
         "settings": {
-            "vnext": [
-                {
-                    "address": address,
-                    "port": _safe_port(node.get("port"), default=443),
-                    "users": [user],
-                }
-            ]
+            "address": address,
+            "port": _safe_port(node.get("port"), default=443),
+            **user,
         },
         "streamSettings": {
             "network": "tcp",
