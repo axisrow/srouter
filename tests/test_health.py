@@ -6129,6 +6129,8 @@ def test_metrics_probe_options_defaults(monkeypatch):
     assert opts == {"enabled": True, "interval_sec": 60, "retention_days": 7,
                     "metrics_targets": defaults["metrics_targets"],
                     "metrics_direct_targets": defaults["metrics_direct_targets"],
+                    "bulk_bytes": 262144,
+                    "throughput": {"floor": 0, "compare": False, "direct": False},
                     "metrics_bulk_target": defaults["metrics_bulk_target"]}
 
 
@@ -6141,6 +6143,8 @@ def test_metrics_probe_options_respects_config(monkeypatch):
     assert opts == {"enabled": False, "interval_sec": 300, "retention_days": 3,
                     "metrics_targets": defaults["metrics_targets"],
                     "metrics_direct_targets": defaults["metrics_direct_targets"],
+                    "bulk_bytes": 262144,
+                    "throughput": {"floor": 0, "compare": False, "direct": False},
                     "metrics_bulk_target": defaults["metrics_bulk_target"]}
 
 
@@ -6186,7 +6190,7 @@ def _metrics_env(monkeypatch, tmp_path, probes=None):
     # тесты перекрывают эти моки своими setattr.
     monkeypatch.setattr(health, "_direct_up",
                         lambda extra_targets=None: (True, "HTTP 200", []))
-    monkeypatch.setattr(health, "_bulk_probe", lambda url=None: None)
+    monkeypatch.setattr(health, "_bulk_probe", lambda **kw: None)
     # legacy-блок lifecycle не нужен: _record_watchdog_lifecycle закрыт autouse-фикстурой
     _ = local_state
 

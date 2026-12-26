@@ -206,3 +206,13 @@ def test_metrics_targets_kind_column_class_vs_direct():
     assert "класс" in html
     assert html.count(">github.com<") == 2, "одна цель, два класса — два ряда"
     assert ">direct<" in html and ">tunnel<" in html
+
+
+def test_throughput_panel_separates_http_success_and_slow_download():
+    data = {"expected": 16384, "floor": 2, "rows": [{
+        "label": "probe <fixture>", "trend": [None, .52], "degraded": True,
+        "last": {"status": "ok", "code": "200", "bytes": 16384},
+    }]}
+    html = _call("throughputHtml", [json.dumps(data)])
+    assert "HTTP 200 ok" in html and "speed_slow" in html
+    assert "— → 0.52 Mbps" in html and "probe &lt;fixture&gt;" in html

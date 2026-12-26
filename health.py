@@ -36,6 +36,7 @@ import urllib.parse  # _bulk_target_or: строгий отбор URL bulk-це�
 import local_state  # noqa: F401 — re-export для monkeypatch health.local_state.* (health_probes/health_endpoint)
 import diag_netprobe  # атрибуция деградации (leg_snapshots/diagnose_degradation) — top-level безопасен
 import metrics_store
+import throughput
 import system_proxy_control
 import privoxy_system
 import proxy_routes
@@ -1041,7 +1042,7 @@ def _metrics_probe_options(state_path=None):
         if raw_value is not None:
             try:
                 return max(lo, min(hi, int(raw_value)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
         try:
             return max(lo, min(hi, int(default)))
@@ -1060,6 +1061,8 @@ def _metrics_probe_options(state_path=None):
         # #396: классы проб — direct (мимо прокси) и bulk (объёмная передача).
         "metrics_direct_targets": local_state.normalize_http_targets(
             raw.get("metrics_direct_targets"), defaults.get("metrics_direct_targets", [])),
+        "throughput": throughput.options(raw),
+        "bulk_bytes": _int_or("metrics_bulk_bytes", 262144, 16384, 1048576),
         "metrics_bulk_target": _bulk_target_or(
             raw.get("metrics_bulk_target"), defaults.get("metrics_bulk_target")),
     }
@@ -1110,7 +1113,7 @@ def _state_float(state, key):
 def _record_watchdog_metrics(result):
     """Дописать heartbeat-метрики туннеля в metrics_store JSONL (observe-only).
 
-    Ноль дополнительного сетевого трафика: timing берётся из curl-пробы, которую
+    Помимо direct/bulk, timing берётся из curl-пробы, которую
     check_all() и так выполнил в этом прогоне. Пишем не чаще probes.metrics_interval_sec
     (default 60с при watchdog-тике ~20с); ретеншн-ротация — не чаще раза в час.
     Best-effort, как _record_watchdog_lifecycle: сбой записи не роняет watchdog.
@@ -1170,7 +1173,8 @@ def _record_watchdog_metrics(result):
                 fut_d = pool.submit(
                     _direct_up, extra_targets=opts.get("metrics_direct_targets") or None)
                 fut_b = pool.submit(
-                    _bulk_probe, url=opts.get("metrics_bulk_target") or None)
+                    _bulk_probe, url=opts.get("metrics_bulk_target") or None,
+                    expected_bytes=opts["bulk_bytes"])
                 try:
                     _, _, direct_timings = fut_d.result()
                 except (OSError, ValueError, TypeError) as exc:
@@ -1203,8 +1207,20 @@ def _record_watchdog_metrics(result):
             _rotate_watchdog_journals()
             state["last_rotate"] = now
 
+        message = None
+        if bulk_timing:
+            try:
+                message = throughput.record(
+                    state, bulk_timing, now=now, net=net, opts=opts,
+                    active=local_state.active_node().get("name"),
+                    nodes=local_state.enabled_nodes() if opts["throughput"]["compare"] else [],
+                    socks_port=XRAY_PORT, probe=_bulk_probe)
+            except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                state.pop("throughput", None)
+                _log.debug("throughput window reset: %s", exc)
         state["last_write"] = now
-        _write_watchdog_state(WATCHDOG_METRICS_STATE, state)
+        if _write_watchdog_state(WATCHDOG_METRICS_STATE, state) and message:
+            _notify(message)
         # #396 вердикт «что тормозит» — на том же write-тике: события уже в журнале,
         # снапшот читает хвост и кладёт verdict в sidecar (Flask читает cached_attribution).
         _attribution_snapshot(now=now)
@@ -1396,6 +1412,14 @@ def _rotate_watchdog_journals():
                                      ts_of_line=ts_of_line, log_name=log_path.name)
 
 
+def cached_throughput():
+    try:
+        data = _read_watchdog_state(WATCHDOG_METRICS_STATE).get("throughput")
+        return throughput.report(data, time.time())
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError):
+        return {}
+
+
 def _print_report(result):
     """Человекочитаемый отчёт check_all (для doctor). Вывод в stdout."""
     print(f"srouter health: {result['status'].upper()}\n")
@@ -1410,6 +1434,8 @@ def _print_report(result):
             mark = "⚠️" if c.get("info") else "❌"
         detail = f" ({c['detail']})" if c.get("detail") else ""
         print(f"  {mark} {c['name']}{detail}")
+    for line in throughput.lines(cached_throughput()):
+        print("  " + line)
     if result.get("routes"):
         import proxy_registry
         print("\nМаршруты клиентов (ожидается → наблюдается · выход Xray · доставка)")
