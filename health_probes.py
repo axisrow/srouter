@@ -1385,7 +1385,7 @@ def _network_interface_up():
     """
     iface = _health_facade._route_default_interface()
     if iface:
-        return {"up": True, "detail": f"сеть активна: default route через {iface}"}
+        return {"up": True, "iface": iface, "detail": f"сеть активна: default route через {iface}"}
     inet_iface = _inet_interface()
     if inet_iface:
         return {"up": True, "detail": f"сеть активна: интерфейс {inet_iface} с IP (default route отсутствует)"}

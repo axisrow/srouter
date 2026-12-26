@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- __SROUTER_WATCHDOG-KEEPER_MARKER__ -->
 <!-- Keeper watchdog'а (#445, инцидент 02.11): раз в 300с проверяет heartbeat самого
-     watchdog'а (mtime /tmp/srouter-watchdog.last) и пушит «Упало: watchdog» при
+     watchdog'а (mtime ~/Library/Logs/srouter-watchdog.last) и пушит «Упало: watchdog» при
      доказанной смерти (протухший heartbeat + sleep-guard; диагноз по launchd-снапшоту:
      не загружена / crash-loop импорта / тиков нет). Восстановление — «Восстановлено:
      watchdog» только после прозвучавшего «Упало» (канон пар #315/#380), cooldown
