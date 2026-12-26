@@ -50,6 +50,37 @@ For apply/restart flows, use two-phase state: write pending intent, generate/app
 помеченное маркером даже при утерянном state; fail-closed арбитражи #112/#124 (no-marker leftover,
 ambiguous backups, dead backup-pointers) сохранены для действительно чужого.
 
+### Установка и восстановление из активной сессии
+
+- Не устраивай выбор «Terminal или весь Mac». Переиспользуй известные поля, недостающий
+  порт уточни один раз, не угадывай. Не запрашивай пароль в чате, не открывай отдельный
+  Terminal для секрета и не читай Passwords. Если есть только удалённый SOCKS5, сообщи,
+  что штатному генератору нужен узел VLESS/Reality. Не начинай установку с заглушкой.
+- До изменений проверь `./install.sh plan`, `srouter system-proxy status`, VPN и зависимости
+  текущей связи. Покажи область изменений (службы, DNS, автозапуск, приложения, правила).
+  Используй одно подтверждение плана `srouter install`, без автоматического -y.
+  Нестандартные режимы только по запросу. При чужом процессе, неясном владельце или
+  конфликте с VPN/ручным прокси остановись до apply, даже если CLI предлагает перезапись.
+- После uninstall или при отсутствии Xray на ожидаемом локальном входе (обычно
+  127.0.0.1:10808) назови недостающий компонент. Предложи штатный `srouter install`
+  с согласия владельца. Не предлагай самодельный relay, второй процесс или подмену
+  системного SOCKS удалённым адресом. Не меняй сетевые настройки в ожидании согласия.
+- Сверь endpoint с активным узлом и конфигом Xray, маркер файла, PID слушателя из
+  `lsof` и PID управляемой службы. Открытого порта или config_managed недостаточно.
+  С разрешения на пробы проверь `srouter doctor` и успешный синтетический запрос
+  через этот вход к разрешённой цели из списка туннеля с проверкой ожидаемого выхода.
+  Только после этого и отдельного согласия на системный SOCKS допустим
+  `srouter system-proxy repair`. Проверь status повторно. При отмене не продолжай.
+  Для отката согласуй `srouter system-proxy restore` по сохранённому состоянию и,
+  если нужно, `srouter uninstall` без удаления данных. Сверь исходные настройки.
+- Не завершай и не перезапускай клиент или транспорт текущей сессии, в том числе
+  скриптом, таймером или рестартом службы при установке. Передай пользователю итог,
+  путь к backup, откат и незавершённые проверки. Новые параметры применяются при запуске.
+  Пользователь сам закрывает ChatGPT (⌘Q) и запускает установленный `~/bin/codex-app-proxy`.
+  Не обещай продолжение после разрыва без проверенного независимого канала.
+  После возврата проверь здоровье и фактический маршрут нового запроса клиента.
+  Если нет доказательств, явно оставь проверку открытой.
+
 ## Testing Guidelines
 
 Tests live under `tests/` (pytest-style, `test_*.py`). Run `pytest` from the repo root; `tests/conftest.py` adds the repo root to `sys.path` so root-level modules import without installing the package. Existing coverage spans local-state helpers, probe helpers, route validation, two-phase apply behavior, and the launchd/uninstall flow. Prefer adding tests there for non-trivial changes.
@@ -73,7 +104,7 @@ Never commit `srouter.local.json`, `srouter_config.py`, `.env*`, real diagnostic
 - xray managed rules (domain-only rule `_srouter_managed` + ip-only rule `_srouter_managed_ips` → reality-out, catch-all direct) are mutated only via `srouter routing` (transactional `routing_apply`). Two rules, not one: xray combines matchers within a single rule with AND, so `ip[]` next to `domain[]` never matches raw IPs (2026-10-19 Telegram incident); legacy configs with `ip[]` inside the managed rule are migrated by the first apply.
 - LaunchAgent `com.srouter.codenv` does NOT seed proxy vars (pre-2026-10-07 it seeded privoxy 8118, fail-closed "no direct egress" — deliberately retired): it only periodically `unsetenv`s residual proxy keys in the launchctl gui domain.
 - CC sessions carry no global `HTTPS_PROXY` (empty strings in `~/.claude/settings.json` + NO_PROXY loopback/z.ai/yandex).
-- Explicit tunnel consumers: git per-host config, `codex-srouter` wrapper (one contract for every call — TUI, `exec`, `app-server`, daemon: `HTTP(S)_PROXY` = HTTP shoulder of the same xray listener, `ALL_PROXY` = socks5h, `NODE_USE_ENV_PROXY=1`; the daemon tree inherits the env of the launch that created its supervisor, so a launch bypassing the wrapper keeps the desktop stream's flag — #499), `curl -x socks5h://127.0.0.1:10808`, ChatGPT.app/Codex.app via `~/bin/codex-app-proxy` (`--proxy-server=socks5://127.0.0.1:10808`; Dock-запуск флаг не передаёт — `srouter wrappers codex-app install` ставит launcher .app-bundle в `~/Applications` и подменяет Dock-тайл, uninstall возвращает исходный; при NE-VPN primary scutil-снапшот пуст и Chromium без флага уходит direct — контракт 2026-11-05: только 10808, никогда direct).
+- Explicit tunnel consumers: git per-host config, `codex-srouter` wrapper (one contract for every call — TUI, `exec`, `app-server`, daemon: `HTTP(S)_PROXY` = HTTP shoulder of the same xray listener, `ALL_PROXY` = socks5h, `NODE_USE_ENV_PROXY=1`; the daemon tree inherits the env of the launch that created its supervisor, so a launch bypassing the wrapper keeps the desktop stream's flag — #499), `curl -x socks5h://127.0.0.1:10808`, ChatGPT.app/Codex.app via `~/bin/codex-app-proxy` (`--proxy-server=socks5://127.0.0.1:10808`; Dock-запуск флаг не передаёт, создание legacy launcher отключено. Проверь флаг через `srouter wrappers codex-app status`. При NE-VPN primary scutil-снапшот пуст и Chromium без флага уходит direct — контракт 2026-11-05: только 10808, никогда direct).
 - Contract test: `tests/test_codex_env_contract.py` (stub launchctl: zero setenv + all six unsetenv).
 - **MCP `node_repl`** (profile `tool-node_repl`, #492): the parent's proxy env never reaches MCP servers — the route lives only in `[mcp_servers.node_repl.env]` of `~/.codex/config.toml` (values from `clients.chatgpt_app`), managed by `srouter node-repl-proxy status|restore|rollback` (manual action only, no auto-restore). ChatGPT.app replaces that table at launch (`config/batchWrite` replace): re-check with `status` after an app update. It is checked separately from `desktop-node` and from the global environment; the `js` tool worker does not inherit the keys.
 

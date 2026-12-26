@@ -370,3 +370,50 @@ def test_install_honors_srouter_state_path_env(monkeypatch, tmp_path):
     assert srouter.cmd_install(_args(yes=True)) == 0
     env_data = json.loads(settings.read_text(encoding="utf-8"))["env"]
     assert env_data["HTTPS_PROXY"] == "http://127.0.0.1:23460"
+
+
+def test_assisted_install_one_confirmation_then_manual_handoff(monkeypatch, capsys):
+    import install_lib
+
+    _stub_cmd_install_internals(monkeypatch)
+    monkeypatch.setattr(srouter_cli, "format_plan", install_lib.format_plan)
+    monkeypatch.setattr(srouter_cli, "build_plan", lambda **kw: {
+        "components": {"xray": {"port": 10808, "listening": False}}})
+    prompts = []
+
+    def confirm(prompt):
+        plan = capsys.readouterr().out
+        assert "DNS, автозапуск и отдельные приложения" in plan
+        assert "Xray не отвечает на 127.0.0.1:10808" in plan
+        assert "Оставьте системный SOCKS без изменений" in plan
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    assert srouter.main(["install"]) == 0
+    assert prompts == ["Применить установку стека? [y/N]: "]
+    summary = capsys.readouterr().out
+    assert "ассистент не должен закрывать" in summary
+    assert "сами выйдите из ChatGPT" in summary
+    assert "~/bin/codex-app-proxy" in summary
+    assert "srouter doctor и маршрут запроса" in summary
+
+
+def test_assisted_install_foreign_listener_cancel(monkeypatch, capsys):
+    import install_lib
+    from unittest.mock import Mock
+
+    _stub_cmd_install_internals(monkeypatch)
+    monkeypatch.setattr(srouter_cli, "format_plan", install_lib.format_plan)
+    monkeypatch.setattr(srouter_cli, "build_plan", lambda **kw: {
+        "components": {"xray": {"conflict": True, "conflicts": ["foreign_port"],
+                                "listening": True, "port": 10808}}})
+    apply = Mock()
+    monkeypatch.setattr(srouter_cli, "apply_install", apply)
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert srouter.main(["install"]) == 1
+    apply.assert_not_called()
+    report = capsys.readouterr().out
+    assert "Не продолжайте до проверки владельца" in report
+    assert "Xray не отвечает" not in report
+    assert "сами выйдите" not in report
