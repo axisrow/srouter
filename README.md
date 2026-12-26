@@ -541,8 +541,16 @@ query/fragment; для `claude_*` socks-схема запрещена (#127/#130
 канонический блок на месте (соседние правки и бэкап сохраняются; ручные правки и
 дубли — отказ). Команда `wrappers codex-app install` больше не создаёт дубликат приложения.
 Важно: при запуске из Dock Chromium-оболочка следует СИСТЕМНОМУ macOS SOCKS активного
-network service (`srouter doctor`/`system-proxy repair` чинят выключенный endpoint);
-флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+network service.
+Флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+
+Перед изменением SOCKS команда `srouter system-proxy repair` проверяет управляемый
+Xray, KeepAlive, PID слушателя и HTTPS через SOCKS к контрольной цели из правила active.
+Если правило нельзя подтвердить (например, чужой конфиг), команда отказывает.
+После входа и пробуждения запуском управляет launchd. Watchdog и `srouter doctor`
+проверяют сохранённые настройки и маршрут. При сбое SOCKS остаётся включённым,
+чтобы не открыть прямой доступ. Проверьте `srouter system-proxy status`.
+Для возврата к сохранённым настройкам выполните `srouter system-proxy restore`.
 
 ## Интеграции
 
@@ -1437,8 +1445,7 @@ rewrites a recognized canonical block in place (neighboring edits and the backup
 survive; manual edits and duplicates refuse). The legacy command
 `wrappers codex-app install` no longer creates a second application.
 Note: on a Dock launch the Chromium shell follows the SYSTEM macOS SOCKS of the
-active network service (`srouter doctor`/`system-proxy repair` fix a disabled
-endpoint); the `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
+active network service. The `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
 wrapper.
 
 ## Rollback
