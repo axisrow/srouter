@@ -63,11 +63,16 @@ def read_xray_active_address(config_path=XRAY_CONFIG_PATH, tag="active"):
     for ob in data.get("outbounds") or []:
         if not isinstance(ob, dict) or ob.get("tag") != tag:
             continue
-        vnext = (ob.get("settings") or {}).get("vnext") or []
-        if vnext and isinstance(vnext[0], dict):
-            addr = vnext[0].get("address")
-            if isinstance(addr, str) and local_state._is_valid_host(addr):
-                return {"status": "ok", "address": addr}
+        settings = ob.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        addr = settings.get("address")
+        if "address" not in settings:  # Старые конфиги до перехода на плоские settings.
+            vnext = settings.get("vnext")
+            if isinstance(vnext, list) and vnext and isinstance(vnext[0], dict):
+                addr = vnext[0].get("address")
+        if isinstance(addr, str) and local_state._is_valid_host(addr):
+            return {"status": "ok", "address": addr}
     # active-outbound есть, но без валидного address; ИЛИ active-outbound'а нет вовсе
     return {"status": "no_active", "address": ""}
 

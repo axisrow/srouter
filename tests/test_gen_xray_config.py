@@ -34,12 +34,15 @@ def test_generate_config_from_example_contains_active_direct_and_probe_socks():
     assert outbounds["direct"]["protocol"] == "freedom"
 
     active = outbounds["active"]
-    vnext = active["settings"]["vnext"][0]
     assert active["protocol"] == "vless"
-    assert vnext["address"] == "203.0.113.10"
-    assert vnext["port"] == 443
-    assert vnext["users"][0]["id"] == "00000000-0000-4000-8000-000000000000"
-    assert vnext["users"][0]["flow"] == "xtls-rprx-vision"
+    assert active["settings"] == {
+        "address": "203.0.113.10",
+        "port": 443,
+        "id": "00000000-0000-4000-8000-000000000000",
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+    }
+    assert outbounds["probe-out-sg-1"]["settings"] == active["settings"]
     assert active["streamSettings"]["realitySettings"]["publicKey"] == "PLACEHOLDER"
     assert cfg["srouter"]["active_reality_dest"] == "www.163.com:443"
 
