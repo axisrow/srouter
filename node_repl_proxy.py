@@ -689,3 +689,30 @@ def live(snapshot=None) -> dict:
             result[group].append({"pid": pid, "proxy": sorted(set(process["settings"].values())),
                                   "node_env_proxy": process.get("node_env_proxy"), "sockets": sockets})
     return result
+
+
+def helper_check(snapshot, report):
+    """Сравниваем только видимые адреса и флаг Node. Сокеты и JS — отдельные наблюдения."""
+    details = []
+    stale = False
+    for pid, proc in snapshot.processes.items():
+        if proc.get("profile") != "tool-node_repl":
+            continue
+        if proc.get("node_env_proxy") is None or report["state"] == "unknown":
+            verdict = "окружение неизвестно"
+        elif not proc["node_env_proxy"] or any(
+            proc["settings"].get(key) != proxy_routes.safe_proxy(
+                report["socks"] if key.lower() == "all_proxy" else report["proxy"])
+            for key in KEYS if key not in NO_PROXY_KEYS and key != "NODE_USE_ENV_PROXY"
+        ):
+            stale = True
+            verdict = "требуется перезапуск или перезагрузка существующего MCP после проверки настроек"
+        else:
+            verdict = "прокси настроен по видимым адресам и флагу Node"
+        details.append(f"PID {pid}: {verdict}")
+    if snapshot.error or snapshot.partial:
+        details.append("неполный снимок, состояние остальных процессов неизвестно")
+    if details:
+        details.insert(0, f"config.toml: {report['state']}")
+        details.append("сквозной маршрут не подтверждён")
+        return {"name": "node_repl MCP", "ok": False, "info": not stale, "detail": ". ".join(details)}
