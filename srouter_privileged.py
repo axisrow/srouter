@@ -76,6 +76,9 @@ def make_privileged_runner(underlying_run=run, *, osascript_timeout: int = 60):
     am_root = os.geteuid() == 0
 
     def runner(cmd, timeout):
+        session = privileged_ops.terminal_admin.get()
+        if session is not None and (cmd[:1] == [privileged_ops.SUDO] or _is_privileged_cmd(cmd)):
+            return session(cmd, timeout)
         if not _is_privileged_cmd(cmd) or am_root:
             return underlying_run(cmd, timeout)
         return underlying_run(_to_osascript(cmd), osascript_timeout)
@@ -85,4 +88,49 @@ def make_privileged_runner(underlying_run=run, *, osascript_timeout: int = 60):
     # команды и так идут напрямую без диалогов. Тестовые fake-раннеры флага не имеют
     # → сохраняют прежний per-cmd контракт.
     runner.batch_capable = not am_root  # pyright: ignore[reportFunctionMemberAccess]
+    runner.terminal_auth = not am_root and sys.platform == "darwin"  # pyright: ignore[reportFunctionMemberAccess]
     return runner
+
+class AuthorizationExpired(RuntimeError):
+    pass
+
+
+def confirmed_operation(runner, operation, *, execute=run):
+    """Reuse the Terminal ticket only within the confirmed install/uninstall."""
+    if not getattr(runner, "terminal_auth", False) or not sys.stdin.isatty():
+        return operation()
+    sudo = privileged_ops.SUDO
+
+    def authorized(cmd, timeout):
+        if cmd[:1] == [sudo]:
+            if cmd == [sudo, "-k"]:
+                # A helper explicitly requires fresh authentication. Never bypass it.
+                raise AuthorizationExpired
+            cmd = cmd[3:] if cmd[1:3] == ["-n", "--"] else cmd[1:]
+        result = execute([sudo, "-n", "--", *cmd], timeout)
+        if result.get("rc") != 0 and execute([sudo, "-n", "-v"], 5).get("rc") != 0:
+            raise AuthorizationExpired
+        return result
+
+    print("srouter: подтверждение прав администратора в Terminal…", flush=True)
+    try:
+        if execute([sudo, "-v"], 120).get("rc") != 0:
+            print("sudo: авторизация не получена, операция отменена.", file=sys.stderr)
+            return 2
+        if execute([sudo, "-n", "-v"], 5).get("rc") != 0:
+            raise AuthorizationExpired
+        token = privileged_ops.terminal_admin.set(authorized)
+        batch = runner.batch_capable
+        try:
+            runner.batch_capable = False
+            print("srouter: выполняется подтверждённый план…", flush=True)
+            return operation()
+        finally:
+            runner.batch_capable = batch
+            privileged_ops.terminal_admin.reset(token)
+    except AuthorizationExpired:
+        print("sudo: нужна новая авторизация. Операция остановлена, сохраните данные отката. "
+              "Для защищённых компонентов используйте отдельную команду privoxy.", file=sys.stderr)
+        return 2
+    finally:
+        execute([sudo, "-k"], 5)

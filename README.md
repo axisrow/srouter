@@ -159,8 +159,10 @@ srouter следит за связностью активного интерфе
 ## Установка (локальная часть, macOS)
 
 > Нужен Homebrew. Часть действий (DNS на :53, маршруты) требует пароль администратора.
-> Два пути: **sudo** (один пароль, потом ноль диалогов) или **osascript** (GUI-диалог при каждом
-> привилегированном действии). Выбирайте под свои условия.
+> Запускайте install и uninstall от своего пользователя в Terminal. После подтверждения
+> плана srouter один раз вызывает sudo -v, затем использует sudo -n и в конце sudo -k.
+> При истечении прав повторите команду. Если Privoxy требует свежую авторизацию,
+> выполните его отдельную команду до удаления. Без TTY остаётся GUI-режим.
 
 ```bash
 # 1. Поставить команду srouter (в активный python3 — в нём же лежит flask как зависимость):
@@ -173,9 +175,6 @@ cp srouter_config.example.py srouter_config.py
 #    → открыть srouter_config.py и заполнить GATEWAY / VPN_SERVER / VPN_EXIT_IP.
 
 # 3. Полная установка стека одной командой:
-#    Сценарий A — sudo (один ввод пароля, потом ноль osascript-диалогов; для серверов/dev):
-sudo srouter install --python $(which python3) -y
-#    Сценарий B — osascript (GUI-диалог при каждом привилегированном действии; для user-mac):
 srouter install
 #   • ставит brew-сервисы xray/privoxy/dnsmasq и пишет их конфиги;
 #   • настраивает DNS, устанавливает LaunchAgent дашборда и watchdog;
@@ -1046,8 +1045,10 @@ on the dashboard's recommendation.
 ## Install (local, macOS)
 
 > Requires Homebrew. Some steps (DNS on :53, routes) need an administrator password.
-> Two paths: **sudo** (one password, then zero dialogs) or **osascript** (GUI prompt on each
-> privileged action). Choose what fits your setup.
+> Run install and uninstall as your own user in Terminal. After confirmation,
+> srouter runs sudo -v once, uses sudo -n, then clears the ticket with sudo -k.
+> Retry if authorization expires. Handle Privoxy features requiring fresh authorization
+> separately before uninstall. Without a TTY, the GUI path remains in use.
 
 ```bash
 # 1. Install the srouter command (into the active python3 — it holds flask as a dependency):
@@ -1060,9 +1061,6 @@ cp srouter_config.example.py srouter_config.py
 #    → open srouter_config.py and fill GATEWAY / VPN_SERVER / VPN_EXIT_IP.
 
 # 3. Install the full stack with one command:
-#    Scenario A — sudo (one password entry, then zero osascript dialogs; for servers/dev):
-sudo srouter install --python $(which python3) -y
-#    Scenario B — osascript (GUI dialog on each privileged action; for user mac):
 srouter install
 #   • installs brew services xray/privoxy/dnsmasq and writes their configs;
 #   • sets DNS, installs the dashboard LaunchAgent and watchdog;

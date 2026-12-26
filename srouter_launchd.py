@@ -190,7 +190,9 @@ def _install_ppp_hook(env, runner) -> str:
                         f"/usr/bin/install -m 755 -o root -g wheel {shlex.quote(str(source))} {stage} && "
                         f"/bin/mv -fh {stage} {PPP_HOOK_PATH}")
             applescript = f'do shell script "{_applescript_text(full_cmd)}" with administrator privileges'
-            r = runner([OSASCRIPT, "-e", applescript], 30)
+            r = (runner(privileged_ops.build_osascript(["/bin/sh", "-c", full_cmd]), 30)
+                 if privileged_ops.terminal_admin.get() is not None
+                 else runner([OSASCRIPT, "-e", applescript], 30))
         if r.get("rc") == -128 or "-128" in (r.get("err") or ""):
             return "PPP-hook: отменено (диалог пароля)."
         if r.get("timeout") or r.get("rc") != 0:
@@ -221,7 +223,9 @@ def _remove_ppp_hook(runner, env=None) -> str:
             return "PPP-hook: чужой скрипт в /etc/ppp/ip-up — не трогаем."
         rm_cmd = f"/bin/rm -f {PPP_HOOK_PATH}"
         applescript = f'do shell script "{_applescript_text(rm_cmd)}" with administrator privileges'
-        r = runner([OSASCRIPT, "-e", applescript], 15)
+        r = (runner(privileged_ops.build_osascript(["/bin/sh", "-c", rm_cmd]), 15)
+                 if privileged_ops.terminal_admin.get() is not None
+                 else runner([OSASCRIPT, "-e", applescript], 15))
         if r.get("rc") == -128 or "-128" in (r.get("err") or ""):
             return "PPP-hook: удаление отменено (диалог пароля)."
         return "PPP-hook: удалён." if not r.get("timeout") and r.get("rc") == 0 else f"PPP-hook: не удалён ({(r.get('err') or '')[:60]})."

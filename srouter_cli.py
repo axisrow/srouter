@@ -457,6 +457,11 @@ def cmd_install(args) -> int:
         print("install отменён.")
         return 1
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_install(args, env, choices, runner), execute=run)
+
+
+def _apply_confirmed_install(args, env, choices, runner):
     # record-режим истории install_restore — из PRE-apply state (после apply сам этап уже
     # создал бы install_files, и legacy-различие стёрлось бы; см. should_record_install_files).
     record = should_record_install_files(env)
@@ -666,6 +671,12 @@ def cmd_uninstall(args, *, runner=None) -> int:
         print("uninstall отменён.")
         return 1
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_uninstall(
+        args, env, state_path, runner, purge, remove_deps), execute=run)
+
+
+def _apply_confirmed_uninstall(args, env, state_path, runner, purge, remove_deps):
     stopped = stop_uninstall_agents(env, runner)
     if not stopped.get("ok"):
         print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
@@ -686,7 +697,7 @@ def cmd_uninstall(args, *, runner=None) -> int:
         except OSError:
             pass
     if physical_protected or protected_state:
-        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=run,
+        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=runner,
                                              require_tty=not getattr(args, "yes", False))
         if not protected.get("ok"):
             print(f"uninstall остановлен: защищённый privoxy не восстановлен ({protected.get('error', 'unknown')})",
