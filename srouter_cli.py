@@ -406,6 +406,27 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
             f"Дашборд: http://127.0.0.1:8787  (srouter status — проверить)")
 
 
+def _runtime_ready(env):
+    import shutil
+    import subprocess
+    import install_runtime
+
+    python = getattr(env, "python_bin", sys.executable)
+    try:
+        # Keep the venv symlink intact. launchd cannot rely on the shell PATH.
+        env.python_bin = os.path.abspath(shutil.which(python) or python)
+        result = subprocess.run([env.python_bin, "-I", install_runtime.__file__],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            return True
+        reason = result.stderr.strip() or f"exit {result.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc)
+    print(f"install: {python}: {reason}. Нужны Python 3.11+ и flask. "
+          "Создайте venv по README и укажите --python .venv/bin/python", file=sys.stderr)
+    return False
+
+
 def cmd_install(args) -> int:
     """Полная установка стека: brew-сервисы + конфиги + DNS + LaunchAgent.
 
@@ -415,6 +436,9 @@ def cmd_install(args) -> int:
     """
     env = _env_from_args(args)
     runner = make_privileged_runner(run)
+
+    if not _runtime_ready(env):
+        return 2
 
     # 1) Discovery (ничего не пишет).
     try:

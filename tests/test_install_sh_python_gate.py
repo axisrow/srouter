@@ -7,6 +7,7 @@ flask → CrashLoop демона. Гейт: для apply выбранный pyth
 иначе fail-closed с диагнозом, а не тихий запуск с последующим краш-лупом.
 """
 import subprocess
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -40,3 +41,34 @@ def test_install_sh_apply_passes_gate_and_execs(tmp_path):
     install_lib.py не исполняется, тест без побочных эффектов."""
     r = _run_install_sh(tmp_path, stub_rc=0)
     assert r.returncode == 0
+
+
+def test_apple_python_reason(monkeypatch):
+    import install_runtime
+    monkeypatch.setattr(sys, "version_info", (3, 9, 6))
+    monkeypatch.setattr(sys, "version", "3.9.6")
+    error = install_runtime.check()
+    assert "3.9.6" in error and "3.11+" in error
+
+
+def test_missing_flask_before_apply(tmp_path):
+    import venv
+    import shutil
+    for name in ("install.sh", "install_runtime.py"):
+        shutil.copy(REPO / name, tmp_path)
+    venv.EnvBuilder(with_pip=False).create(tmp_path)
+    python = str(tmp_path / "bin/python")
+    result = subprocess.run(["bash", str(tmp_path / "install.sh"), "apply", "--yes"],
+                            env={"PATH": "/usr/bin:/bin", "SROUTER_PYTHON": python},
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert "No module named 'flask'" in result.stderr and python in result.stderr
+
+
+def test_cli_checks_selected_python_before_discovery(tmp_path, monkeypatch, capsys):
+    import srouter_cli
+    import pytest
+    monkeypatch.setattr(srouter_cli, "build_plan", lambda **kw: pytest.fail("unexpected discovery"))
+    python = _stub_python(tmp_path, 1)
+    assert srouter_cli.main(["install", "-y", "--python", python]) == 2
+    assert python in capsys.readouterr().err

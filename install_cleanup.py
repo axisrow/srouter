@@ -928,6 +928,8 @@ def main(argv=None, *, runner=run):
         # делегации uninstall-apply в srouter_cli.cmd_uninstall ниже.
         import srouter_cli
         cli = srouter_cli
+        if not cli._runtime_ready(env):
+            return 2
         post_install_record = cli.should_record_install_files(env)
     result = apply_install(env=env, confirm=args.yes, choices=choices,
                             install_launchagent=install_launchagent, runner=runner)
