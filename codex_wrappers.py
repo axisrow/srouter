@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
+import codex_app_launcher
 import health
 import install_restore
 import local_state
@@ -241,11 +242,12 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
                     return (f"Codex {wrapper_path.name}: существует без srouter-маркера — не трогаем "
                             f"(удали вручную, если это твой старый wrapper).")
                 # legacy-маркер найден → мигрируем (продолжаем к рендеру, atomic write обновит файл).
-        codex_bin = _codex_bin_path()
-        if not codex_bin:
+        client = _WRAPPER_CLIENTS.get(template_name)
+        if not (client == "chatgpt_app" and codex_app_launcher._find_app()) and not _codex_bin_path():
+            if client == "chatgpt_app":
+                return f"Codex {wrapper_path.name}: ChatGPT.app/Codex.app и codex не найдены."
             return f"Codex {wrapper_path.name}: codex binary не найден — wrapper не установлен (установи codex)."
         template = (env.root / "launchagents" / template_name).read_text(encoding="utf-8")
-        client = _WRAPPER_CLIENTS.get(template_name)
         warn = ""
         if client is not None:
             proxy_url, warn = _client_proxy(env, client, _CODEX_PROXY_URL)

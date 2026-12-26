@@ -70,7 +70,7 @@ fi
 
 {
   print -r -- ""
-  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE via $CHROMIUM_PROXY_URL (Chromium + app-server)"
+  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE with --proxy-server=$CHROMIUM_PROXY_URL"
 } >>"$LOG"
 
 /usr/bin/open -a "$APP_BUNDLE" \
@@ -80,5 +80,6 @@ fi
   --env "NO_PROXY=$LOOPBACK" --env "no_proxy=$LOOPBACK" \
   --args "--proxy-server=$CHROMIUM_PROXY_URL" "$@"
 
-print -r -- "Started $APP_BUNDLE through $CHROMIUM_PROXY_URL (Chromium и app-server)"
+print -r -- "open принял запрос запуска $APP_BUNDLE, маршрут не проверен. После загрузки чата проверь сокеты Chromium, NodeService и Rust: srouter doctor и srouter proxy-policy observed."
+print -r -- "Для Dock: srouter wrappers chatgpt-env install (zsh, NodeService). При VPN проверь srouter system-proxy status и SOCKS только активной службы VPN."
 print -r -- "Log: $LOG"

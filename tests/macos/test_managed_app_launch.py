@@ -96,7 +96,7 @@ def test_managed_launch_passes_with_listener(tmp_path, family, bind_host, url_ho
     result = launch("--test-flag")
     sock.close()
     assert result.returncode == 0, result.stderr
-    assert "Started" in result.stdout
+    assert "маршрут не проверен" in result.stdout
     args = marker.read_text().splitlines()
     assert f"--proxy-server=socks5://{url_host}:{port}" in args
     assert f"HTTPS_PROXY=http://{url_host}:{port}" in args
