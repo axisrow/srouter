@@ -78,6 +78,7 @@ py-modules = [
     "proxy_config_contract",
     "health",
     "health_probes",
+    "health_paths",
     "health_claude",
     "health_codex",
     "health_codenv",
