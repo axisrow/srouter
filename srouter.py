@@ -8,7 +8,7 @@
   status             — состояние демона.
 
 Привилегии — автодетект: под sudo (os.geteuid()==0) привилегированные шаги идут напрямую;
-иначе networksetup/route/sudo-brew-dnsmasq оборачиваются в osascript-мост с GUI-паролем macOS
+install и uninstall в Terminal используют разовый sudo -v и sudo -n, вне Terminal — osascript
 (канон: dashboard.py _sudo_route_ip).
 
 CLI — тонкий слой над install_lib.apply_install/apply_uninstall; рендеринг plist и логика
