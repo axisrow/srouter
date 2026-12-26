@@ -381,6 +381,7 @@ def test_cli_candidates_are_read_only(tmp_path, capsys):
 
 def test_observed_targets_are_component_scoped_and_mask_direct_ips():
     class Snapshot:
+        roles_confirmed = True
         processes = {
             "1": {"profile": "desktop-node", "component": "NodeService"},
             "2": {"profile": "codex", "component": "CLI"},

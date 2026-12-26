@@ -1208,7 +1208,7 @@ def cmd_proxy_policy(args) -> int:
         snap = proxy_routes.snapshot()
         report["observed"] = proxy_policy.observed(snap)
         report["observation_error"] = snap.error
-        report["partial"] = bool(snap.partial)
+        report["partial"] = snap.partial or any(p.get("role_unconfirmed") for p in snap.processes.values())
         report["roles_confirmed"] = bool(snap.roles_confirmed)
         observation_error = snap.error
     print(json.dumps(report, ensure_ascii=False, indent=2))
