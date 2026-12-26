@@ -1219,8 +1219,15 @@ def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
     state = getattr(args, "state", None)
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
-    health._print_report(result)
-    health._print_degradation_legend()
+    if getattr(args, "json", False):
+        # Не экспортируем сырые stderr curl, окружение и снимки процессов.
+        fields = ("id", "name", "ok", "info", "detail")
+        print(json.dumps({"status": result["status"], "checks": [
+            {key: c[key] for key in fields if key in c} for c in result["checks"]
+        ]}, ensure_ascii=False))
+    else:
+        health._print_report(result)
+        health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
 
 
@@ -2106,6 +2113,8 @@ def build_parser() -> argparse.ArgumentParser:
     ]:
         p = sub.add_parser(name, help=help_text)
         add_env_flags(p)
+        if name == "doctor":
+            p.add_argument("--json", action="store_true", help="Вывести статус и проверки как JSON.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "

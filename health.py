@@ -303,7 +303,7 @@ def _dashboard_check():
     диагноз, канон no-diagnosis-without-evidence). Не бросает (hot_routes._read_tail
     fail-soft).
     """
-    chk = {"name": f"dashboard ({DASHBOARD_PORT})", "ok": _port_up(DASHBOARD_PORT)}
+    chk = {"name": f"dashboard ({DASHBOARD_PORT})", "ok": _port_up(DASHBOARD_PORT), "info": True}
     if chk["ok"]:
         return chk
     text = "\n".join(hot_routes._read_tail(DASHBOARD_ERR_LOG, max_lines=40, max_bytes=8192))
@@ -411,13 +411,17 @@ def check_all(*, active_claude=False, policy_path=None):
     checks.append({"name": f"privoxy ({PRIVOXY_PORT})", "ok": _port_up(PRIVOXY_PORT)})
     xray_up = _port_up(XRAY_PORT)
     checks.append({"name": f"xray ({XRAY_PORT})", "ok": xray_up})
-    checks.append(_dashboard_check())
+    dashboard = _dashboard_check()
+    if not dashboard["ok"]:
+        dashboard.setdefault("detail", "панель недоступна")
+    checks.append(dashboard)
     # #445: жив ли сам монитор — doctor/health видят молчание watchdog'а как симптом
     # (driver только на доказанной смерти; на здоровых машинах info — агрегацию не трогает).
     checks.append(_watchdog_liveness_check())
     checks.append(_watchdog_keeper_liveness_check())
-    tun_ok, tun_detail, tun_vendor_outage, tun_timings = _tunnel_up(
-        extra_targets=_metrics_probe_options()["metrics_targets"])
+    options = _metrics_probe_options(policy_path) if policy_path else _metrics_probe_options()
+    targets = options["metrics_targets"]
+    tun_ok, tun_detail, tun_vendor_outage, tun_timings = _tunnel_up(extra_targets=targets)
     # #207: vendor outage (оба вендора HTTP 5xx = канал жив, вендоры лежат) структурно помечаем
     # в check["category"] (как vps_check["info"] / lp_check["info"] ниже) — _print_report читает
     # поле, а не парсит detail-строку. Каскад #201: ...→сеть→VPS→туннель→vendor outage. При vendor
@@ -439,6 +443,10 @@ def check_all(*, active_claude=False, policy_path=None):
         # Только для не-vendor провалов: vendor outage (#207) — событие вендора, не флап канала.
         _apply_tunnel_window_gate(tun_check)
     checks.append(tun_check)
+    if active_claude:
+        import health_paths
+        checks.extend(health_paths.service_checks(targets, TUNNEL_TARGETS, tun_timings, _PROXY))
+        checks.extend(health_paths.path_checks(policy_path, _XRAY_CONFIG_PATH, list(TUNNEL_TARGETS) + targets))
     # #203: активный сетевой интерфейс/маршрут — ПЕРВЫЙ чек каскада (нет сети → VPS → локальный
     # прокси → ...). Эпик #201 ситуация 1: doctor не различал «нет сети» (Wi-Fi/eth выкл, нет
     # default route) от «VPS мёртв» — TCP-probe VPS при мёртвой сети тоже timeout → ложный диагноз.
@@ -1449,7 +1457,7 @@ def _print_report(result):
             print("      рестарт xray пересоздаёт Reality-сессии: лечит первое, при DPI-окне")
             print("      бесполезен (окно закрывается само)")
             print("    нет probe-порта → жёстко блокированный домен из routing.active через 8118:")
-            print("      ответ/204 = туннель и managed-правило живы, мёртв только SNI/поток")
+            print("      ответ/204 подтверждает доставку, выход проверяйте по access-логу Xray")
             print("  Ловушка: api.ip.sb НЕ в whitelist — через 8118/10808 идёт direct и отвечает")
             print("    локальным IP: это НЕ индикатор туннеля (exit-IP — только probe-порт или")
             print("    whitelisted-домен)")
