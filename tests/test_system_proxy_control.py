@@ -21,6 +21,12 @@ SERVICE_ORDER = """An asterisk (*) denotes that a network service is disabled.
 """
 
 
+@pytest.fixture(autouse=True)
+def ready_xray(monkeypatch):
+    # Transaction tests mock the managed service. Real gate covered in test_owned_route.
+    monkeypatch.setattr(system_proxy_control, "_route_error", lambda *a, **k: "")
+
+
 class ProxyRunner:
     def __init__(self, *, enabled=False, server="127.0.0.1", port=10808,
                  authenticated=False, fail_on=None):

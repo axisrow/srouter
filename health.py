@@ -411,6 +411,9 @@ def check_all(*, active_claude=False, policy_path=None):
     checks.append({"name": f"privoxy ({PRIVOXY_PORT})", "ok": _port_up(PRIVOXY_PORT)})
     xray_up = _port_up(XRAY_PORT)
     checks.append({"name": f"xray ({XRAY_PORT})", "ok": xray_up})
+    owned = system_proxy_control.owned_route_check()
+    if owned:
+        checks.append(owned)
     checks.append(_dashboard_check())
     # #445: жив ли сам монитор — doctor/health видят молчание watchdog'а как симптом
     # (driver только на доказанной смерти; на здоровых машинах info — агрегацию не трогает).
