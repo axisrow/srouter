@@ -825,6 +825,12 @@ def check_all(*, active_claude=False, policy_path=None):
         if active is not None:
             measured["transport"] = active
         routes = proxy_registry.audit_rows(observed, probe=active_claude, checks=measured, policy_path=policy_path)
+        if observed.error or observed.partial or any(
+                p.get("profile") == "tool-node_repl" for p in observed.processes.values()):
+            import node_repl_proxy
+            check = node_repl_proxy.helper_check(observed, node_repl_proxy.status(state_path=policy_path))
+            if check:
+                checks.append(check)
         for row in routes:
             bypass = row.get("policy", {}).get("bypass")
             if bypass and not (row["id"] in proxy_policy.CLIENTS and row["runtime"] in ("down", "mixed")):
