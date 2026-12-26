@@ -3737,6 +3737,8 @@ def test_watchdog_pushes_on_degraded_to_down(monkeypatch, tmp_path):
     notified = []
     monkeypatch.setattr(health, "_notify", lambda msg, sound="Glass": notified.append((msg, sound)))
     health.cmd_watchdog()
+    assert not notified
+    health.cmd_watchdog()
     assert len(notified) == 1, "degraded→down должен пушить"
     assert "Упало" in notified[0][0]
 
@@ -3749,6 +3751,8 @@ def test_watchdog_pushes_on_ok_to_down(monkeypatch, tmp_path):
     monkeypatch.setattr(health, "check_all", lambda **kw: {"status": "down", "checks": [{"name": "privoxy", "ok": False}]})
     notified = []
     monkeypatch.setattr(health, "_notify", lambda msg, sound="Glass": notified.append((msg, sound)))
+    health.cmd_watchdog()
+    assert not notified
     health.cmd_watchdog()
     assert len(notified) == 1
 
@@ -3773,6 +3777,8 @@ def test_watchdog_recovery_push_on_down_to_ok(monkeypatch, tmp_path):
     monkeypatch.setattr(health, "check_all", lambda **kw: {"status": "ok", "checks": []})
     notified = []
     monkeypatch.setattr(health, "_notify", lambda msg, sound="Glass": notified.append((msg, sound)))
+    health.cmd_watchdog()
+    assert not notified
     health.cmd_watchdog()
     assert len(notified) == 1
     assert "Восстановлено" in notified[0][0]
@@ -4307,17 +4313,15 @@ def test_watchdog_last_degraded_push_clamped(monkeypatch, tmp_path):
 
 
 def test_watchdog_down_to_degraded_shrinking_set_not_degradation(monkeypatch, tmp_path):
-    """P3 (review): down{туннель,privoxy}→degraded{privoxy} — статус УЛУЧШИЛСЯ, набор
-    сократился: лейбл «состав ... изменился», не «стек деградировал» (ложное ухудшение)."""
-    notified, _, _ = _wd315_watchdog_harness(
+    """Частичное восстановление видно в аудите, без отдельного пуша."""
+    notified, log, _ = _wd315_watchdog_harness(
         monkeypatch, tmp_path, "degraded", ["privoxy"],
         prev_state={"status": "down", "failed": ["privoxy", "туннель"],
                     "notified_failed": ["privoxy", "туннель"], "last_degraded_push": 0.0},
         env={_COOLDOWN_ENV: "0"})
     health.cmd_watchdog()
-    assert len(notified) == 1
-    assert "Деградация" in notified[0][0], "не-ok→не-ok — смена состава, не «упал»"
-    assert "−туннель" in notified[0][0], "сократившийся набор виден как «−»"
+    assert notified == []
+    assert json.loads(log.read_text())["diff"]["removed"] == ["туннель"]
 
 
 def test_degraded_cooldown_env_parsing_branches(monkeypatch):
@@ -4375,18 +4379,15 @@ def test_watchdog_set_change_push_contains_diff_added(monkeypatch, tmp_path):
 
 
 def test_watchdog_set_change_push_contains_diff_removed(monkeypatch, tmp_path):
-    """#353 п.1: degraded{a,туннель}→degraded{a} — пуш несёт «−туннель»."""
-    notified, _, _ = _wd315_watchdog_harness(
+    """Частичное восстановление видно в аудите, без отдельного пуша."""
+    notified, log, _ = _wd315_watchdog_harness(
         monkeypatch, tmp_path, "degraded", ["claude-proxy"],
         prev_state={"status": "degraded", "failed": ["claude-proxy", "туннель"],
                     "notified_failed": ["claude-proxy", "туннель"], "last_degraded_push": 0.0},
         env={_COOLDOWN_ENV: "0"})
     health.cmd_watchdog()
-    assert len(notified) == 1
-    # точное равенство (review P2): формат под баннер — delta + текущий состав
-    assert notified[0][0] == "Деградация 1/1: −туннель; деградируют: claude-proxy", \
-        "ушедший драйвер с «−», текущий состав именами, счётчик в лейбле"
-    assert "+" not in notified[0][0], "ничего не добавилось — плюс-части быть не должно"
+    assert notified == []
+    assert json.loads(log.read_text())["diff"]["removed"] == ["туннель"]
 
 
 def test_watchdog_set_change_push_contains_diff_both(monkeypatch, tmp_path):
@@ -6779,7 +6780,7 @@ def test_watchdog_tunnel_gate_suppresses_until_threshold_then_pushes(monkeypatch
     assert "12/14" in notified[0][0], f"цифры окна в пуше: {notified[0][0]!r}"
 
 
-def test_watchdog_no_push_when_tunnel_below_threshold(monkeypatch, tmp_path):
+def test_watchdog_no_push_when_tunnel_below_threshold(monkeypatch, tmp_path, offline_proxy_audit):
     """#362 п.2: туннель ниже порога флапа — не входит в состав деградации, пары
     «+туннель»/«−туннель» каждые 15 минут молчат."""
     monkeypatch.setenv("SROUTER_WATCHDOG_DEGRADED_CONFIRM", "1")

@@ -119,14 +119,14 @@ def test_verdict_down_cooldown_suppresses_repeat():
     assert v["down_notified"] is True
 
 
-def test_verdict_down_push_after_cooldown():
+def test_verdict_same_episode_silent_after_cooldown():
     v = health._watchdog_keeper_verdict(
         now=6000.0, heartbeat_mtime=1000.0, snapshot=_snap(runs=125),
         prev=_prev(prev_run_ts=5500.0, down_notified=True, last_down_push=4900.0), **V)
-    assert v["action"] == "down"
-    assert "Упало: watchdog" in v["msg"]
+    assert v["action"] == "down-suppressed"
+    assert v["msg"] is None
     assert v["down_notified"] is True
-    assert v["last_down_push"] == 6000.0
+    assert v["last_down_push"] == 4900.0
 
 
 # ============================ cmd_watchdog_keeper ============================
@@ -341,11 +341,17 @@ def test_keeper_liveness_info_when_machine_slept(monkeypatch, tmp_path):
     assert chk["ok"] is True and chk.get("info") is True
 
 
-def test_check_all_contains_watchdog_liveness(monkeypatch, tmp_path):
+def test_check_all_contains_watchdog_liveness(monkeypatch, tmp_path, offline_proxy_audit):
     """Чеки watchdog живы в check_all (doctor/health видят молчание журнала как симптом)."""
     monkeypatch.setattr(health, "WATCHDOG_STATE", tmp_path / "absent-hb.json")
     monkeypatch.setattr(health, "WATCHDOG_PLIST", tmp_path / "absent.plist")
     monkeypatch.setattr(health, "WATCHDOG_KEEPER_PLIST", tmp_path / "absent.plist")
+    from test_health import _all_up_monkey
+    liveness = health._watchdog_liveness_check
+    keeper = health._watchdog_keeper_liveness_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_watchdog_liveness_check", liveness)
+    monkeypatch.setattr(health, "_watchdog_keeper_liveness_check", keeper)
     result = health.check_all()
     ids = {c.get("id") for c in result["checks"]}
     assert "watchdog" in ids

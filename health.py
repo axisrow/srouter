@@ -7,7 +7,7 @@
 Три потребителя:
   - `srouter doctor` (CLI) — разовый прогон, человекочитаемый отчёт.
   - `GET /health` (эндпоинт) — лёгкий, 200 ok / 503 degraded/down.
-  - watchdog (launchd, раз в 90с) — фоновый пинг; нотификация при переходе ok→down.
+  - watchdog (launchd, раз в 20с) — фоновый пинг; нотификация при переходе ok→down.
 
 Не бросает, всегда dict со status (probe-канон).
 
@@ -73,14 +73,12 @@ _log = logging.getLogger("srouter.health")
 OSASCRIPT = "/usr/bin/osascript"
 LAUNCHCTL = "/bin/launchctl"
 
-# State watchdog'а (переход ok→down, чтобы не спамить). /tmp не переживает ребут — приемлемо:
-# после ребута fresh state, первый прогон без нотификации если уже down.
-WATCHDOG_STATE = Path("/tmp/srouter-watchdog.last")
+# #509: эпизод переживает перезагрузку. Keeper читает mtime того же файла.
+WATCHDOG_STATE = Path.home() / "Library" / "Logs" / "srouter-watchdog.last"
 WATCHDOG_NOTIFY_LOG = Path.home() / "Library" / "Logs" / "srouter-watchdog.notify.log"
 WATCHDOG_LIFECYCLE_STATE = Path("/tmp/srouter-watchdog.launchd.json")
 WATCHDOG_LIFECYCLE_LOG = Path.home() / "Library" / "Logs" / "srouter-watchdog.lifecycle.jsonl"
-# Heartbeat-метрики туннеля (observe-only): {last_write, last_rotate} в /tmp — как
-# WATCHDOG_STATE, не переживает ребут и не должен (interval-троттлинг внутренний).
+# Heartbeat-метрики туннеля (observe-only): {last_write, last_rotate} в /tmp — не переживает ребут и не должен (interval-троттлинг внутренний).
 WATCHDOG_METRICS_STATE = Path("/tmp/srouter-watchdog.metrics.last.json")
 # Audit-JSONL истории статуса (#315 п.2): событие при каждом изменении {status, failed} —
 # ретроспективный анализ осцилляций ok↔degraded (диагностика #315 была слепа без него).
@@ -111,7 +109,7 @@ WATCHDOG_LABEL = "com.srouter.watchdog"
 _CHATGPT_CHROMIUM_CHECK = "codex-app-proxy (ChatGPT.app Chromium system-proxy)"
 _CHATGPT_WORKSPACE_CHECK = "ChatGPT.app (account/read)"
 WATCHDOG_KEEPER_LABEL = "com.srouter.watchdog-keeper"
-WATCHDOG_KEEPER_STATE = Path("/tmp/srouter-watchdog.keeper.json")
+WATCHDOG_KEEPER_STATE = WATCHDOG_STATE.with_name("srouter-watchdog.keeper.json")
 WATCHDOG_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{WATCHDOG_LABEL}.plist"
 WATCHDOG_KEEPER_PLIST = (Path.home() / "Library" / "LaunchAgents"
                          / f"{WATCHDOG_KEEPER_LABEL}.plist")
@@ -329,7 +327,7 @@ def _watchdog_liveness_check():
     doctor/health видят протухший heartbeat как симптом. Дешёвая happy-путь (exists+stat);
     subprocess (launchctl print) — только на failure-path (паттерн _dashboard_check).
     ok=False DRIVER только на ДОКАЗАННОЙ смерти: heartbeat протух сверх порога либо джоба
-    выгружена из launchd. Остальное — info (машина без watchdog'а; /tmp очищен при живых
+    выгружена из launchd. Остальное — info (машина без watchdog'а; файл удалён при живых
     тиках — первый тик перепишет) — не роняет вердикт (канон #329 «легитимная
     конфигурация», machine-independence тестов).
     """
@@ -346,7 +344,7 @@ def _watchdog_liveness_check():
                     "detail": "watchdog-плит есть, но джоба не загружена в launchd — "
                               "машина слепа; ремонт: srouter install"}
         return {"id": "watchdog", "name": "watchdog (heartbeat)", "ok": True, "info": True,
-                "detail": "heartbeat-файла нет (первый тик ≤20с или /tmp очищен — "
+                "detail": "heartbeat-файла нет (первый тик ≤20с или файл удалён — "
                           "джоба тикает, runs=" + str(snap.get("runs")) + ")"}
     if age > stale:
         return {"id": "watchdog", "name": "watchdog (heartbeat)", "ok": False,
@@ -392,7 +390,7 @@ def _watchdog_keeper_liveness_check():
 def _vpn_socks_note():
     """#470: сохранённый SOCKS именных служб (networksetup) vs эффективный снимок scutil при
     default route через VPN. Пусто — расхождения нет либо проверка неприменима (не VPN, службы
-    не посеяны, networksetup не ответил); иначе текст подсказки. Doctor-only: route +
+    не посеяны, networksetup не ответил); иначе текст подсказки. Doctor и watchdog при VPN: route +
     networksetup + scutil — реальные subprocess, мокается в check_all-тестах (гвард #271)."""
     configured = system_proxy_control.status(runner=sys_probe.run)
     return system_proxy_control.vpn_socks_note(configured, runner=sys_probe.run)
@@ -864,7 +862,9 @@ def check_all(*, active_claude=False, policy_path=None):
     # следствие «нет сети», не «VPS мёртв»). «Нет сети» уже driver через net_check выше.
     if net["up"] and dns["up"] and not tun_ok and vps["status"] == "down":
         status = "down"
-    return {"status": status, "checks": checks, "routes": routes, "proxy_policy": policy}
+    return {"status": status, "checks": checks, "routes": routes, "proxy_policy": policy,
+            "default_route": ("vpn" if system_proxy_control._is_vpn_iface(net.get("iface", "")) else
+                              "other" if net.get("iface") else "unknown")}
 
 
 def _notify(msg, sound="Glass"):
@@ -874,19 +874,24 @@ def _notify(msg, sound="Glass"):
     osascript — best-effort (не роняет watchdog при сбое).
     """
     from datetime import datetime
+    sent = False
+    try:
+        # Динамический текст передаём как данные, вне исходного кода AppleScript.
+        result = sys_probe.run([OSASCRIPT, "-e", "on run argv", "-e",
+                                'display notification (item 1 of argv) with title "srouter" '
+                                'sound name (item 2 of argv)', "-e", "end run", msg, sound],
+                               timeout=5)
+        sent = result.get("rc") == 0 and not result.get("timeout")
+    except (OSError, subprocess.SubprocessError):
+        _log.warning("osascript notify failed")
     try:
         WATCHDOG_NOTIFY_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(WATCHDOG_NOTIFY_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().isoformat()} [{sound}] {msg}\n")
+            outcome = "accepted" if sent else "failed"
+            f.write(f"{datetime.now().isoformat()} [{sound}] {outcome} {msg}\n")
     except OSError as exc:
         _log.warning("watchdog notify-log write failed: %s — audit trail неполон", exc)
-    try:
-        sys_probe.run([OSASCRIPT, "-e",
-                       f'display notification "{msg}" with title "srouter" sound name "{sound}"'],
-                      timeout=5)
-    except (OSError, subprocess.SubprocessError) as exc:  # noqa: BLE001 — best-effort нотификация,
-        # не роняет watchdog при сбое osascript (top-level defensive fallback #109).
-        _log.debug("osascript notify failed: %s — нотификация пропущена, watchdog продолжает", exc)
+    return sent
 
 
 def _launchd_int(output, key):
@@ -1695,7 +1700,7 @@ def _read_watchdog_prev_state():
     """
     try:
         raw = WATCHDOG_STATE.read_text().strip() if WATCHDOG_STATE.exists() else ""
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         _log.debug("watchdog state read failed: %s — считаем fresh (пустой prev)", exc)
         return None
     if not raw:
@@ -1746,6 +1751,11 @@ def _read_watchdog_prev_state():
         return {
             "status": status if isinstance(status, str) else "",
             "failed": _canon_names(parsed.get("failed")),
+            "transition": parsed.get("transition"),
+            "down_reserved": parsed.get("down_reserved") is True,
+            "recovery_streak": parsed.get("recovery_streak") if type(parsed.get("recovery_streak")) is int else 0,
+            "pending_status": parsed.get("pending_status"),
+            "announced": parsed.get("announced", down_push_sent or bool(_canon_names(parsed.get("notified_failed")))) is True,
             # gated — вырезанный флап-гейтом состав (диагноз 2026-10-04): живёт через
             # эпизод, recovery-событие несёт previous.gated. Legacy без ключа → None.
             "gated": _canon_names(parsed.get("gated")),
@@ -1835,14 +1845,72 @@ def _append_watchdog_status_event(previous, current, reasons=None, segment=None)
         _log.warning("watchdog status-log write failed: %s — событие не записано", exc)
 
 
+# Только фиксированные идентификаторы. Не экспортируем detail, имена служб,
+# адреса, настройки, PID или произвольные поля диагностического журнала.
+_COMPONENTS = {
+    "privoxy": "privoxy", "xray": "xray", "dashboard": "dashboard", "туннель": "tunnel",
+    "сеть": "network", "DNS": "dns", "upstream VPS": "vps", "локальный прокси": "local-proxy",
+    "watchdog": "watchdog", "watchdog-keeper": "watchdog-keeper", "endpoint": "endpoint",
+    "claude-proxy": "claude-proxy", "proxy-env": "proxy-env", "codex-proxy": "codex-proxy",
+    "codex-app-proxy": "codex-app-proxy", "ChatGPT.app": "chatgpt", "proxy-policy": "policy",
+    "Claude Code transport": "claude-transport", "git github-proxy": "git", "gui-wrappers": "wrappers",
+    "codenv LaunchAgent": "codenv", "desktop proxy": "desktop",
+}
+_STATUSES = ("ok", "degraded", "down", "unknown")
+_PATHS = ("direct", "xray", "privoxy")
+
+
+def health_transition(result, now, previous=None):
+    """Последний переход + время последнего замера, независимо от гейтов пушей."""
+    previous = previous if isinstance(previous, dict) else {}
+    failed = {_COMPONENTS.get(_short_check_name(c["name"]), "other")
+              for c in result["checks"] if not c["ok"] and not c.get("info")}
+    routes = {}
+    for row in result.get("routes", []):
+        paths = {s["path"] for p in row.get("processes", []) for s in p["sockets"]
+                 if s.get("state") in ("ESTABLISHED", "UDP") and s.get("path") in _PATHS}
+        if paths and row["id"] in proxy_routes.EXPECTED:
+            routes[row["id"]] = sorted(paths)
+    status = result["status"] if result["status"] in _STATUSES else "unknown"
+    event = {"status": status, "failed": sorted(failed), "observed_paths": routes,
+             "default_route": result.get("default_route", "unknown"),
+             "vpn_warning": bool(result.get("vpn_warning") or any(
+                 c["name"] == "macOS SOCKS (VPN)" for c in result["checks"]))}
+    changed = any(previous.get(k) != v for k, v in event.items())
+    before = previous.get("status" if changed else "previous")
+    return dict(event, checked_at=now, fresh=True,
+                changed_at=now if changed else previous.get("changed_at", now),
+                previous=before if before in _STATUSES else "unknown")
+
+
+def cached_health_transition():
+    """Без запуска проб. Битый, будущий или протухший heartbeat не означает OK."""
+    event = _read_watchdog_state(WATCHDOG_STATE).get("transition")
+    unknown = {"status": "unknown", "fresh": False}
+    if not isinstance(event, dict):
+        return unknown
+    checked, changed = event.get("checked_at"), event.get("changed_at")
+    paths, failed = event.get("observed_paths"), event.get("failed")
+    if not (type(checked) in (float, int) and type(changed) in (float, int)
+            and 0 < changed <= checked <= time.time()
+            and event.get("status") in _STATUSES and event.get("previous") in _STATUSES
+            and event.get("default_route") in ("unknown", "vpn", "other")
+            and isinstance(event.get("vpn_warning"), bool)
+            and isinstance(failed, list) and all(f == "other" or f in _COMPONENTS.values() for f in failed)
+            and isinstance(paths, dict) and all(k in proxy_routes.EXPECTED and isinstance(v, list)
+                                               and all(p in _PATHS for p in v) for k, v in paths.items())):
+        return unknown
+    if time.time() - checked > _watchdog_heartbeat_stale_sec():
+        return dict(unknown, checked_at=checked)
+    return dict(fresh=True, **{k: event[k] for k in ("status", "previous", "changed_at", "checked_at",
+                                                    "default_route", "vpn_warning", "observed_paths", "failed")})
+
+
 def cmd_watchdog():
     """Один прогон watchdog'а (запускается launchd раз в ~20с).
 
-    Нотификация при ПЕРЕХОДЕ состояния, не при каждом прогоне (не спамим). #315-симметрия:
-    «упал» = →down (Basso); «восстановлен» = down→ok (Glass; degraded→ok молчит — не падение);
-    «деградировал» = ok/fresh→degraded и «состав изменился» = смена набора упавших драйверов при
-    том же не-ok статусе (Ping) — с cooldown SROUTER_WATCHDOG_DEGRADED_COOLDOWN (дефолт 900с).
-    История статусов пишется в WATCHDOG_STATUS_LOG (#315 п.2). State — JSON в WATCHDOG_STATE (/tmp).
+    Подтверждаем сбой и восстановление серией проб. Внутри эпизода сообщаем
+    только о новых драйверах и первой эскалации до DOWN. Аудит без задержки.
 
     Split-route НЕ делается тут — это ответственность ppp-hook (/etc/ppp/ip-up, мгновенно при VPN
     up, от root без osascript). Watchdog только детектит падение туннеля и нотифицирует. Если
@@ -1854,11 +1922,11 @@ def cmd_watchdog():
     # Межпроцессный lock (Codex P1-2/P1-3, round 2): launchd-тик + ручной прогон могут
     # идти параллельно — без lock оба читают один prev (дубли пушей/аудита, потеря state,
     # double-write metrics). Занят → тик пропускаем: следующий через ~20с, потеря недопустима.
-    # LOCK_NB: watchdog не должен висеть на чужом прогоне. Сам lock — best-effort: не
-    # открылся (нет каталога и т.п.) → гоним без лока, watchdog не падает из-за форензики.
+    # Без блокировки нельзя гарантировать однократное уведомление.
     lock_file = None
     try:
         lock_path = Path(str(WATCHDOG_STATE) + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_file = open(lock_path, "w")
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1871,7 +1939,8 @@ def cmd_watchdog():
         if lock_file is not None:
             lock_file.close()
             lock_file = None
-        _log.warning("watchdog: lock-файл недоступен (%s) — прогон без лока", exc)
+        _log.warning("watchdog: lock-файл недоступен (%s) — тик пропущен", exc)
+        return 1
     try:
         return _cmd_watchdog_locked(result)
     finally:
@@ -1928,7 +1997,7 @@ def _cmd_watchdog_locked(result):
     # апгрейде допустимо; дальше дедуп симметричен по именам)
     prev_gated = (prev.get("gated")
                   if isinstance(prev, dict) and isinstance(prev.get("gated"), list) else [])
-    # notified_failed — последний УВЕДОМЛЁННЫЙ состав (Codex P1-1): не продвигается при
+    # notified_failed — уже объявленные сбои эпизода. Не продвигается при
     # подавленном cooldown'ом событии, иначе подавленная смена состава терялась бы навсегда.
     notified_failed = prev["notified_failed"] if prev else None
     # #358 п.2: гистерезис — кандидат нового состава и сколько проб подряд он держится.
@@ -1936,7 +2005,7 @@ def _cmd_watchdog_locked(result):
     pending_streak = prev["pending_streak"] if prev else 0
     # #358 п.1: причины деградации добавившихся — detail пробы (info-чеки не в failed,
     # но гвард дешёвый и явный). O(1) по состоянию, новых проб нет.
-    reasons = {c["name"]: c["detail"] for c in result["checks"]
+    reasons = {c["name"]: proxy_routes.safe_detail(c["detail"]) for c in result["checks"]
                if not c["ok"] and not c.get("info") and isinstance(c.get("detail"), str)
                and c["detail"]}
     # Атрибуция «почему тормозит» — только когда туннель в notify-составе (driver,
@@ -1965,15 +2034,22 @@ def _cmd_watchdog_locked(result):
             {"status": cur, "failed": failed, "gated": gated},
             reasons=reasons, segment=segment_note)
 
-    # Exact-state transitions (#109 + #133 C1 + #315 симметрия):
-    # - «упал»: переход ok/degraded/fresh → down (громко, без троттлинга).
-    # - «восстановлен»: ТОЛЬКО down → ok (#315 п.1: degraded→ok — не восстановление,
-    #   иначе осцилляция ok↔degraded порождает «восстановлен» без единого «упал» —
-    #   воспринимается как флап прокси, хотя down-переходов не было).
-    # - «деградировал» (#315 п.1): ok/fresh → degraded — событие с cooldown (п.1),
-    #   против спама MIXED-осцилляции.
-    # - «состав изменился» (#315 п.3): не-ok статус, а уведомлённый состав отличается
-    #   от фактического — включая подавленный cooldown'ом (P1-1) — событие с cooldown.
+    # #509: notified_failed — объединение объявленных драйверов до устойчивого OK.
+    # Уход и возврат части того же сбоя видны в аудите, но не создают новую пару.
+    old = prev or {}
+    announced = old.get("announced", old.get("down_push_sent", False))
+    now = time.time()
+    down_reserved = old.get("down_reserved", False)
+    last_event = old.get("transition")
+    if isinstance(last_event, dict):
+        age = now - _state_float(last_event, "checked_at")
+        if not 0 <= age <= _watchdog_heartbeat_stale_sec():
+            # После сна/ребута подтверждаем заново, но не забываем сам эпизод.
+            pending_failed, pending_streak = None, 0
+            old["recovery_streak"] = 0
+            if old.get("chatgpt_wifi_streak", 0) < _degraded_confirm_probes():
+                old["chatgpt_wifi_streak"] = 0
+    notice = None
     last_push = prev["last_degraded_push"] if prev else 0.0
     # После предупреждения не повторяем его при исчезновении SYN_SENT между попытками.
     threshold = _degraded_confirm_probes()
@@ -1989,136 +2065,105 @@ def _cmd_watchdog_locked(result):
         wifi_streak = 0
     last_down_push = prev["last_down_push"] if prev else 0.0
     down_push_sent = bool(prev["down_push_sent"]) if prev else False
-    if cur == "down" and prev_status in ("ok", "degraded", ""):
-        # Cooldown даун-пары (кампания 09-2026): повторное «Упало» в окне молчит, а его
-        # «Восстановлено» тоже — пары не разъезжаются (recovery необъявленного падения —
-        # шум #315-класса). Флаг down_push_sent переживает тики эпизода в state.
-        if time.time() - last_down_push >= _down_notify_cooldown_sec():
-            _notify(f"Упало: {', '.join(_short_check_name(n) for n in failed)}", "Basso")
-            last_down_push = time.time()
-            down_push_sent = True
-            notified_failed = failed
-        else:
-            # Подавленный повтор НЕ трогает down_push_sent (review #380 P2): флаг живёт с
-            # начала эпизода — сэндвич down→degraded→down→ok донесёт «Восстановлено»
-            # прозвучавшего «Упало»; сброс только на down→ok. notified=[]: эпизод молчал —
-            # последующий degraded идёт через unnotified→push, и его recovery не сирота
-            # «Деградация прошла» без прозвучавшего пуша (review #380 P3).
-            notified_failed = []
-        pending_failed, pending_streak = None, 0
-    elif cur == "ok" and prev_status == "down":
-        if down_push_sent:
-            _notify("Восстановлено", "Glass")
-        down_push_sent = False
-        notified_failed = []
-        pending_failed, pending_streak = None, 0
-    elif cur in ("degraded", "down"):
-        # Гейт cur in (degraded, down) обязателен (Codex F1 round 3): без него ok-прогон с
-        # «не уведомлённым» составом прошлого degraded пушит ложное «стек деградировал ()».
-        new_degradation = cur == "degraded" and prev_status in ("ok", "")
-        # Состав не уведомлён: либо сменился, либо был подавлен cooldown'ом (P1-1).
-        unnotified = notified_failed is not None and list(notified_failed) != failed
-        # #358 п.2: гистерезис — фильтр на входе (до cooldown). Новый состав считается
-        # событием только после N проб ПОДРЯД с ним; флап «добавился и через пробу ушёл»
-        # не пушится и в notified не попадает. O(1): сравнение списков, новых проб нет.
-        if new_degradation or unnotified:
-            if pending_failed is not None and list(pending_failed) == failed:
-                pending_streak += 1
-            else:
-                pending_failed = failed
-                pending_streak = 1
-        else:
-            # Нечего уведомлять — кандидата нет (streak не «донашивается» через noop).
-            pending_failed, pending_streak = None, 0
-        confirmed = pending_streak >= threshold
-        # Гвард пустого notify-состава (#362 п.2): cur=degraded при выгейт-туннеле —
-        # «деградировал ()» не пушим, анонсировать нечего.
-        if wifi_alert:
-            _notify("ChatGPT не подключается. Включи SOCKS в «Wi-Fi → Подробнее → Прокси».", "Ping")
-            # Не глушим другие причины и не ждём общего cooldown из-за чужого сбоя.
-            reported = {_CHATGPT_CHROMIUM_CHECK, _CHATGPT_WORKSPACE_CHECK}.intersection(failed)
-            notified_failed = sorted(set(notified_failed or []) | reported)
-        elif failed and (new_degradation or unnotified) and confirmed and \
-                time.time() - last_push >= _degraded_notify_cooldown_sec():
-            # Формат под баннер macOS (~90 видимых симв., 2 строки): тех. характеристики
-            # — вперёд; дубль имён/причин и скобки-описания имён — долой. Вход в
-            # деградацию: состав + спец; смена состава: delta + текущий состав + спец.
-            label = f"Деградация {len(failed)}/{driver_total}" if driver_total else "Деградация"
-            short_failed = [_short_check_name(n) for n in failed]
-            if prev_status in ("", "ok") or notified_failed in (None, []):
-                # #353 п.2: вход в деградацию — весь состав виден целиком; #358: при
-                # гистерезисном подтверждении notified=[] — это вход, не смена.
-                body = ", ".join(short_failed)
-            else:
-                diff_added = sorted(set(failed) - set(notified_failed))
-                diff_removed = sorted(set(notified_failed) - set(failed))
-                delta = []
-                if diff_added:
-                    delta.append("+" + ", +".join(_short_check_name(n) for n in diff_added))
-                if diff_removed:
-                    delta.append("−" + ", −".join(_short_check_name(n) for n in diff_removed))
-                body = "; ".join(delta) + f"; деградируют: {', '.join(short_failed)}"
-            # Тех. характеристики: компакт detail'а первого (sorted) driver'а с причиной —
-            # kind отказа, rc=NN + err-фраза, окно «6/12 фейлов/15м» (#кампания-2026-09).
-            spec = ""
-            for name in sorted(failed):
-                if reasons.get(name):
-                    spec = _compact_reason(reasons[name])
-                    break
-            msg = f"{label}: {body}"
-            if spec:
-                msg += f" — {spec}"
-            if segment_note:
-                msg += f"; {_segment_short(segment_note)}"
-            _notify(msg, "Ping")
-            notified_failed = failed
-            last_push = time.time()
-            pending_failed, pending_streak = None, 0
+    recovery = old.get("recovery_streak", 0) + 1 if cur == "ok" else 0
+    candidate = cur in ("degraded", "down") and bool(failed) and (
+        (cur == "down" and not down_push_sent and not down_reserved and prev_status in ("", "ok", "degraded", "down"))
+        or (cur == "degraded" and prev_status in ("", "ok") and not announced)
+        or (notified_failed is not None and bool(set(failed) - set(notified_failed))))
+    if candidate:
+        same = pending_failed == failed and old.get("pending_status", cur) == cur
+        pending_streak = pending_streak + 1 if same else 1
+        pending_failed = failed
     else:
-        # ok/degraded→ok без пуша деградации (#315 п.1): гистерезисный счётчик не
-        # «донашивается» через ok-прогон — следующая деградация считает пробы заново (#358).
         pending_failed, pending_streak = None, 0
-        # Recovery из деградации — симметрично ПУШНУТОЙ (notified_failed непуст = пуш
-        # реально выходил). Осцилляция, заглушенная cooldown'ом/гистерезисом, recovery
-        # не порождает (#315 п.1 сохраняется). Без cooldown (как «восстановлен» из
-        # down); last_push не трогаем — cooldown следующей деградации тикает. Повторный
-        # recovery невозможен: state-запись ниже обнуляет notified_failed при cur=ok.
-        if (prev_status in ("ok", "degraded") and isinstance(notified_failed, list)
-                and notified_failed):
-            _notify(f"Деградация прошла (было: "
-                    f"{', '.join(_short_check_name(n) for n in notified_failed)})", "Glass")
+    confirmed = pending_streak >= threshold
+    reported = failed
+    if recovery >= threshold:
+        down_reserved = False
+        if down_push_sent:
+            notice = ("Восстановлено", "Glass")
+        elif announced and notified_failed:
+            names = ", ".join(_short_check_name(n) for n in notified_failed)
+            notice = (f"Деградация прошла (было: {names})", "Glass")
+        announced, down_push_sent, notified_failed = False, False, []
+        recovery = 0
+    elif wifi_alert:
+        notice = ("ChatGPT не подключается. Включи SOCKS в «Wi-Fi → Подробнее → Прокси».", "Ping")
+        reported = {_CHATGPT_CHROMIUM_CHECK, _CHATGPT_WORKSPACE_CHECK}.intersection(failed)
+    elif confirmed and cur == "down" and not down_push_sent:
+        if now - last_down_push >= _down_notify_cooldown_sec():
+            notice = (f"Упало: {', '.join(_short_check_name(n) for n in failed)}", "Basso")
+    elif confirmed and now - last_push >= _degraded_notify_cooldown_sec():
+        # Формат под баннер macOS (~90 видимых симв., 2 строки): тех. характеристики
+        # — вперёд; дубль имён/причин и скобки-описания имён — долой. Вход в
+        # деградацию: состав + спец; смена состава: delta + текущий состав + спец.
+        label = f"Деградация {len(failed)}/{driver_total}" if driver_total else "Деградация"
+        short_failed = [_short_check_name(n) for n in failed]
+        if prev_status in ("", "ok") or notified_failed in (None, []):
+            # #353 п.2: вход в деградацию — весь состав виден целиком; #358: при
+            # гистерезисном подтверждении notified=[] — это вход, не смена.
+            body = ", ".join(short_failed)
+        else:
+            diff_added = sorted(set(failed) - set(notified_failed))
+            diff_removed = sorted(set(notified_failed) - set(failed))
+            delta = []
+            if diff_added:
+                delta.append("+" + ", +".join(_short_check_name(n) for n in diff_added))
+            if diff_removed:
+                delta.append("−" + ", −".join(_short_check_name(n) for n in diff_removed))
+            body = "; ".join(delta) + f"; деградируют: {', '.join(short_failed)}"
+        # Тех. характеристики: компакт detail'а первого (sorted) driver'а с причиной —
+        # kind отказа, rc=NN + err-фраза, окно «6/12 фейлов/15м» (#кампания-2026-09).
+        spec = ""
+        for name in sorted(failed):
+            if reasons.get(name):
+                spec = _compact_reason(reasons[name])
+                break
+        msg = f"{label}: {body}"
+        if spec:
+            msg += f" — {spec}"
+        if segment_note:
+            msg += f"; {_segment_short(segment_note)}"
+        notice = (msg, "Ping")
 
-    try:
-        # _write_watchdog_state сам делает json.dumps + atomic-write (tmp+fsync+rename,
-        # канон local_state): передаём dict, не строку. notified_failed=None (legacy-строка
-        # или битый JSON) → baseline текущим составом (Codex F3 round 3): тихая миграция
-        # один раз, все ПОСЛЕДУЮЩИЕ смены состава детектятся (не null навсегда).
-        # #358 (cycle-review Codex): baseline=failed — ТОЛЬКО legacy/битый prev (prev не
-        # None). FRESH-прогон (prev=None) базлайнит []: иначе при гистерезисе N>1 fresh
-        # degraded-тик тихо писал notified=failed, 2-й тик видел «не уведомлять» и
-        # чистил pending — стартовое degraded теряло нотификацию навсегда.
-        fallback_notified = failed if prev is not None else []
-        _write_watchdog_state(WATCHDOG_STATE, {
-            "status": cur,
-            "failed": failed,
-            # вырезанный гейтом состав (имена): переживает рестарты — recovery-событие
-            # эпизода несёт previous.gated, форензика восстанавливает эпизод целиком
-            "gated": gated,
-            "notified_failed": (notified_failed if notified_failed is not None else fallback_notified)
-            if cur != "ok" else [],
-            "last_degraded_push": last_push,
-            "last_down_push": last_down_push,
-            # флаг эпизода живёт, пока cur != ok; на ok эпизод закрыт
-            "down_push_sent": down_push_sent if cur != "ok" else False,
-            # #358 п.2: гистерезисный кандидат переживает рестарт watchdog'а — счётчик
-            # проб не теряется и не рождает ложный пуш (пуш только по confirmed-составу).
-            "pending_failed": pending_failed,
-            "pending_streak": pending_streak,
-            "chatgpt_wifi_streak": wifi_streak,
-        })
-    except OSError as exc:
-        _log.warning("watchdog state write failed: %s — следующий прогон может ложно "
-                     "считать переход fresh", exc)
+    if result.get("default_route") == "vpn":
+        result["vpn_warning"] = bool(_vpn_socks_note())
+    transition = health_transition(result, now, old.get("transition"))
+    state = {
+        "status": cur, "failed": failed, "gated": gated, "transition": transition,
+        "notified_failed": notified_failed if notified_failed is not None else (failed if prev and prev_status == cur else []),
+        "announced": announced, "down_push_sent": down_push_sent, "down_reserved": down_reserved,
+        "last_degraded_push": last_push, "last_down_push": last_down_push,
+        "pending_failed": pending_failed, "pending_streak": pending_streak,
+        "pending_status": cur, "recovery_streak": recovery, "chatgpt_wifi_streak": wifi_streak,
+    }
+    # Фиксируем намерение ДО вызова osascript. При аварийном выходе между
+    # вызовом и его подтверждением не повторяем пуш и не обещаем восстановление.
+    reserved = dict(state)
+    if notice and notice[1] != "Glass":
+        reserved.update(notified_failed=sorted(set(notified_failed or []) | set(reported)),
+                        pending_failed=None, pending_streak=0)
+        if notice[1] == "Basso":
+            reserved["down_reserved"] = True
+            reserved["last_down_push"] = now
+        elif not wifi_alert:
+            reserved["last_degraded_push"] = now
+    if not _write_watchdog_state(WATCHDOG_STATE, reserved):
+        _log.warning("watchdog state write failed; notification skipped")
+        return 1
+    if notice:
+        sent = _notify(*notice) is not False
+        if sent and notice[1] != "Glass":
+            reserved.update(announced=True, down_push_sent=down_push_sent or notice[1] == "Basso")
+        elif not sent:
+            reserved = state
+            if notice[1] == "Glass":
+                reserved.update(announced=True, down_push_sent=old["down_push_sent"],
+                                notified_failed=old["notified_failed"])
+            elif wifi_alert:
+                reserved["chatgpt_wifi_streak"] = 0
+        if not _write_watchdog_state(WATCHDOG_STATE, reserved):
+            _log.warning("watchdog notification result write failed")
     return 0 if cur == "ok" else 1
 
 
@@ -2165,15 +2210,15 @@ def _watchdog_keeper_verdict(now, *, heartbeat_mtime, snapshot, prev,
     elif prev.get("prev_runs") is not None and isinstance(runs, int) \
             and runs > prev.get("prev_runs"):
         reason, msg = "crash-loop", ("Упало: watchdog — тики идут, heartbeat не пишется "
-                                     "(crash-loop импорта или /tmp очищен); смотри "
+                                     "(crash-loop импорта или файл удалён); смотри "
                                      "stderr-лог watchdog'а")
     else:
         age_txt = f"{int(hb_age)}с" if hb_age is not None else "heartbeat-файла нет"
         reason, msg = "no-ticks", (f"Упало: watchdog — тиков нет ({age_txt} без heartbeat; "
                                    "launchd не респавнит или прогон завис)")
-    if prev.get("down_notified") and now - last_down_push < cooldown_sec:
+    if prev.get("down_notified") or 0 < last_down_push <= now < last_down_push + cooldown_sec:
         return {"action": "down-suppressed", "msg": None, "sound": None, "reason": reason,
-                "down_notified": True, "last_down_push": last_down_push}
+                "down_notified": bool(prev.get("down_notified")), "last_down_push": last_down_push}
     return {"action": "down", "msg": msg, "sound": "Basso", "reason": reason,
             "down_notified": True, "last_down_push": now}
 
@@ -2192,11 +2237,11 @@ def cmd_watchdog_keeper():
     # ручной прогон могут идти параллельно — без lock оба читают один prev (дубли пушей,
     # инвертированный порядок «Упало/Восстановлено», лишний/потерянный recovery). Занят →
     # тик пропускаем: работу делает держатель, следующий тик через 300с. LOCK_NB: keeper
-    # не должен висеть на чужом прогоне. Сам lock — best-effort: не открылся — гоним
-    # без лока, мониторинг не падает из-за форензики.
+    # не должен висеть на чужом прогоне.
     lock_file = None
     try:
         lock_path = Path(str(WATCHDOG_KEEPER_STATE) + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         lock_file = open(lock_path, "w")
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2209,7 +2254,8 @@ def cmd_watchdog_keeper():
         if lock_file is not None:
             lock_file.close()
             lock_file = None
-        _log.warning("watchdog-keeper: lock-файл недоступен (%s) — прогон без лока", exc)
+        _log.warning("watchdog-keeper: lock-файл недоступен (%s) — тик пропущен", exc)
+        return 1
     try:
         now = time.time()
         prev = _read_watchdog_state(WATCHDOG_KEEPER_STATE)
@@ -2223,16 +2269,19 @@ def cmd_watchdog_keeper():
             stale_sec=_watchdog_heartbeat_stale_sec(),
             grace_sec=_WATCHDOG_KEEPER_GRACE_SEC,
             cooldown_sec=_keeper_cooldown_sec())
-        if verdict["msg"]:
-            _notify(verdict["msg"], verdict["sound"])
         # State пишется каждым прогоном (включая baseline/wait) — heartbeat самого keeper'а
         # для doctor-чека (_watchdog_keeper_liveness_check).
-        _write_watchdog_state(WATCHDOG_KEEPER_STATE, {
-            "prev_run_ts": now,
-            "prev_runs": snapshot.get("runs"),
-            "down_notified": verdict["down_notified"],
-            "last_down_push": verdict["last_down_push"],
-        })
+        state = {"prev_run_ts": now, "prev_runs": snapshot.get("runs"),
+                 "down_notified": verdict["down_notified"], "last_down_push": verdict["last_down_push"]}
+        if not _write_watchdog_state(WATCHDOG_KEEPER_STATE, dict(
+                state, down_notified=False) if verdict["msg"] else state):
+            return 1
+        if verdict["msg"]:
+            if _notify(verdict["msg"], verdict["sound"]) is False:
+                state.update(down_notified=bool(prev.get("down_notified")),
+                             last_down_push=prev.get("last_down_push", 0.0))
+            if not _write_watchdog_state(WATCHDOG_KEEPER_STATE, state):
+                return 1
         return 0 if verdict["action"] in ("alive", "baseline", "wait") else 1
     finally:
         if lock_file is not None:
