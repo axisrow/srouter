@@ -1001,3 +1001,41 @@ def test_routing_apply_calls_xray_restart(tmp_path):
     cmds = [" ".join(c) for c in runner.calls]
     assert any("services stop xray" in c for c in cmds), f"stop xray не вызвался: {cmds}"
     assert any("services start xray" in c for c in cmds), f"start xray не вызвался: {cmds}"
+
+
+def test_dns_preflight_before_packages(tmp_path):
+    env = _env(tmp_path)
+    runner = FakeRunner({(install_lib.NETWORKSETUP, "-listallnetworkservices"): {"rc": 0, "out": "Wi-Fi"}})
+    runner.dns["Wi-Fi"] = ["192.0.2.53.."]
+    for confirm in (False, True):
+        result = install_lib.apply_install(env=env, runner=runner, confirm=confirm,
+                                           choices={}, port_checker=lambda *_: False)
+        assert not result["ok"]
+        assert not env.state_path.exists()
+        assert not env.prefix.exists()
+        assert not any(set(cmd) & {"install", "start", "-setdnsservers", "-setsocksfirewallproxy"}
+                       for cmd in runner.calls)
+    assert result["blocked"] == ["dns_read_failed"]
+
+
+def test_dns_dotted_output_and_partial_rollback(tmp_path):
+    import install_cleanup
+    import install_config
+
+    env = _env(tmp_path)
+    runner = FakeRunner()
+    plan = {"network": {"channels": {"wifi_service": "Wi-Fi"}},
+            "components": [{"name": "dnsmasq", "managed": True}]}
+    runner.dns["Wi-Fi"] = ["192.0.2.53."]
+    assert install_cleanup._restore_dns(plan, runner)["rc"] == 0  # interrupted before lease
+    assert install_config._apply_dns(env, plan, runner)["rc"] == 0
+    network = json.loads(env.state_path.read_text())["network"]
+    assert network["dns_restore"]["Wi-Fi"]["servers"] == ["192.0.2.53"]
+    runner.dns["Wi-Fi"] = ["127.0.0.1."]
+    assert install_config._apply_dns(env, plan, runner)["rc"] == 0
+    plan["network"] = network
+    assert install_cleanup._restore_dns(plan, runner)["rc"] == 0
+    assert runner.dns["Wi-Fi"] == ["192.0.2.53"]
+    runner.dns["Wi-Fi"] = ["192.0.2.53."]
+    assert install_cleanup._restore_dns(plan, runner)["rc"] == 0
+    assert [cmd[3:] for cmd in runner.calls if "-setdnsservers" in cmd] == [["127.0.0.1"], ["192.0.2.53"]]
