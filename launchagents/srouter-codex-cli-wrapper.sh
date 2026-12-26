@@ -149,12 +149,19 @@ fi
 _codex_bin=""
 _save_IFS="$IFS"
 IFS=":"
-for _dir in $PATH; do
+# #517: только известная структура приложения, после самостоятельных CLI.
+_cli_dir=Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS
+for _dir in $PATH \
+  "/Applications/ChatGPT.app/$_cli_dir" "/Applications/Codex.app/$_cli_dir"; do
   IFS="$_save_IFS"
   [ -z "$_dir" ] && continue
   _cand="$_dir/codex"
   # -x проверяет executable (как test -x); пропускаем директории/несуществующие.
   [ -f "$_cand" ] && [ -x "$_cand" ] || continue
+  case "$_dir" in
+    /Applications/*/"$_cli_dir")
+      [ ! -L "$_cand" ] && [ "$(cd -P "$_dir" && pwd -P)" = "$_dir" ] || continue ;;
+  esac
   _cand_real="$_cand"
   if command -v readlink >/dev/null 2>&1; then
     _cr="$(readlink -f "$_cand" 2>/dev/null)" && [ -n "$_cr" ] && _cand_real="$_cr"
