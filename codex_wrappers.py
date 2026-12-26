@@ -155,6 +155,9 @@ def _looks_like_managed_codex_wrapper(path: str) -> bool:
     return marker_block.is_managed_artifact(path, CODEX_WRAPPERS[0][2])
 
 
+_APPLICATIONS = Path("/Applications")
+
+
 def _codex_bin_path() -> str:
     """Абсолютный путь к реальному codex binary (не наш wrapper) — install-time GATE: отвечает только
     на вопрос «есть ли на диске независимый real codex» (если нет → WARN, wrapper не ставится). ПУТЬ сюда НЕ
@@ -170,6 +173,11 @@ def _codex_bin_path() -> str:
     for cand in (str(Path(BREW).parent / "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
         if Path(cand).exists() and not _looks_like_managed_codex_wrapper(cand):
             return cand
+    for app in ("ChatGPT.app", "Codex.app"):
+        cli = _APPLICATIONS / app / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        if (cli.is_file() and os.access(cli, os.X_OK) and cli.resolve() == cli
+                and not _looks_like_managed_codex_wrapper(str(cli))):
+            return str(cli)
     return ""  # не найден — _install_one_wrapper покажет WARN
 
 
