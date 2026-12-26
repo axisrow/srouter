@@ -1224,6 +1224,16 @@ def cmd_doctor(args) -> int:
     return 0 if result["status"] == "ok" else 1
 
 
+def _print_github_policy():
+    import local_state_routing
+
+    policy = local_state_routing.github_proxy_policy(git_proxy._PROXY)
+    print(f"  Xray · github.com: {policy} (конфигурация локального SOCKS, без проверки трафика)")
+    if not policy.startswith("upstream"):
+        print("  ВНИМАНИЕ: туннель не подтверждён. Проверь srouter routing list и порядок правил. "
+              "Если нужен туннель, добавь domain:github.com в разрешённые домены upstream.")
+
+
 def cmd_git_proxy(args) -> int:
     """status|enable|disable git-прокси для github (git_proxy: socks5h xray 10808, ~/.gitconfig).
 
@@ -1257,6 +1267,8 @@ def cmd_git_proxy(args) -> int:
         else:
             print(f"Вердикт: git→github идёт через {eff.get('proxy')} "
                   f"(слой {eff['layer']}: {eff.get('detail')}).")
+        if st.get("state") == "managed-on" or eff.get("proxy") == git_proxy._PROXY:
+            _print_github_policy()
         print("Управление: srouter git-proxy enable [--force] / disable [--full]")
         return 0
 
@@ -1272,6 +1284,7 @@ def cmd_git_proxy(args) -> int:
                 print(f"git-proxy: не включён ({r.get('err')}).")
             return 1
         print(f"git-proxy: включён ({r.get('proxy')}) — ключ {git_proxy.KEY} в ~/.gitconfig.")
+        _print_github_policy()
         lo = git_proxy.local_override()
         if lo["present"]:
             print(f"  ВНИМАНИЕ: локальный override .git/config ЭТОГО репо ({lo['values']}) "
