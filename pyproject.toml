@@ -7,13 +7,13 @@ name = "srouter"
 version = "0.1.0"
 description = "Локальный дашборд и установщик srouter: мониторинг и управление цепочкой privoxy→xray→Reality."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 license = { text = "Proprietary" }
 authors = [{ name = "srouter" }]
 dependencies = ["flask>=2.0"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.11",
     "Operating System :: MacOS",
     "Private :: Do Not Upload",
 ]
@@ -40,6 +40,7 @@ py-modules = [
     "node_repl_proxy",
     "srouter_launchd",
     "install_lib",
+    "install_runtime",
     "install_plist",
     "install_config",
     "install_cleanup",

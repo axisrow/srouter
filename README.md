@@ -163,9 +163,11 @@ srouter следит за связностью активного интерфе
 > привилегированном действии). Выбирайте под свои условия.
 
 ```bash
-# 1. Поставить команду srouter (в активный python3 — в нём же лежит flask как зависимость):
-python3 -m pip install --upgrade pip          # нужен pip ≥ 21.3 для PEP 660 editable-install
-pip install -e .
+# Python 3.11+ (tomllib). Apple Python 3.9.6 не подходит. Сохраните venv для launchd.
+brew install python@3.11
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 
 # 2. Создать локальный конфиг из шаблона и вписать свои адреса (иначе дашборд упадёт
 #    с понятной ошибкой — srouter_config.py не в репозитории):
@@ -1050,9 +1052,11 @@ on the dashboard's recommendation.
 > privileged action). Choose what fits your setup.
 
 ```bash
-# 1. Install the srouter command (into the active python3 — it holds flask as a dependency):
-python3 -m pip install --upgrade pip          # needs pip >= 21.3 for PEP 660 editable install
-pip install -e .
+# Python 3.11+ (tomllib). Apple Python 3.9.6 is unsupported. Keep the venv for launchd.
+brew install python@3.11
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 
 # 2. Create the local config from the template and fill in your addresses (otherwise the
 #    dashboard exits with a friendly error — srouter_config.py is not in the repo):
