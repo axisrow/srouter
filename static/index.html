@@ -1712,7 +1712,8 @@
       else if (c.running === false) flat0 = t('proxy_running_no') + (flat0 ? ' · ' + flat0 : '');
       var detailRow = '';
       if (flat0) {
-        var short0 = flat0.length > 160 ? flat0.slice(0, 160) + '…' : flat0;
+        // В подсказке Steam — команда с несколькими доменами. Показываем её целиком.
+        var short0 = c.id !== 'steam' && flat0.length > 160 ? flat0.slice(0, 160) + '…' : flat0;
         detailRow = '<tr' + rowCls + '><td colspan="7" class="sub text-secondary pt-0 border-0" title="' +
                     esc(flat0) + '">' + esc(short0) + '</td></tr>';
       }

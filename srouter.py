@@ -120,6 +120,7 @@ from srouter_cli import (  # noqa: F401 — намеренный re-export пу�
     cmd_github_direct,
     cmd_ao_codex_proxy,
     cmd_go_proxy,
+    cmd_steam_proxy,
     cmd_install,
     cmd_node,
     cmd_privoxy,

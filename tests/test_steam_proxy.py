@@ -1,0 +1,148 @@
+"""Только временный каталог Steam, синтетические сокеты и локальная копия маршрутов."""
+import json
+import re
+import stat
+
+import pytest
+
+import dashboard
+import install_lib
+import proxy_registry
+import srouter_cli
+import steam_proxy
+from test_proxy_routes import DIRECT, SOCKS, _sample
+
+
+@pytest.fixture
+def config(monkeypatch, tmp_path):
+    path = tmp_path / "Steam/config/proxyconfig.vdf"
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(steam_proxy, "CONFIG", path)
+    monkeypatch.setattr(steam_proxy.sys_probe, "port_open", lambda *_: True)
+    return path
+
+
+def _cli(*argv):
+    args = srouter_cli.build_parser().parse_args(argv)
+    return args.func(args)
+
+
+def test_vdf_roundtrip_without_rewriting(config, monkeypatch, capsys):
+    _sample(monkeypatch, "", processes="", args="")
+    assert _cli("steam-proxy", "enable") == 0
+    expected = {"proxy_mode": "2", "address": "127.0.0.1",
+                "port": str(steam_proxy.XRAY_PORT), "exclude_local": "1"}
+    assert dict(re.findall(r'"(\w+)"\s+"([^"]+)"', config.read_text())) == expected
+    assert stat.S_IMODE(config.stat().st_mode) == 0o600
+    inode = config.stat().st_ino
+    assert _cli("steam-proxy", "enable") == 0
+    assert config.stat().st_ino == inode
+    assert _cli("steam-proxy", "status") == 0
+    assert "managed-on" in capsys.readouterr().out
+    assert _cli("steam-proxy", "disable") == 0
+    assert not config.exists()
+    assert not steam_proxy.disable()["changed"]
+
+
+def test_foreign_or_edited_file_is_preserved_even_on_force(config):
+    assert steam_proxy.enable()["ok"]
+    edited = config.read_bytes() + b"// manual change\n"
+    config.write_bytes(edited)
+    assert steam_proxy.status()["state"] == "foreign"
+    assert not steam_proxy.enable(force=True)["ok"]
+    assert not steam_proxy.disable()["ok"]
+    assert steam_proxy.disable(owned_only=True)["ok"]
+    assert config.read_bytes() == edited
+
+
+def test_missing_steam_closed_proxy_and_symlink(config, monkeypatch):
+    config.parent.rmdir()
+    assert not steam_proxy.enable()["ok"] and not config.parent.exists()
+    config.parent.mkdir()
+    monkeypatch.setattr(steam_proxy.sys_probe, "port_open", lambda *_: False)
+    assert not steam_proxy.enable()["ok"] and not config.exists()
+    target = config.parent / "other"
+    target.write_bytes(steam_proxy._VDF)
+    config.symlink_to(target)
+    assert steam_proxy.status()["state"] == "unknown"
+    assert not steam_proxy.disable()["ok"] and config.is_symlink()
+    assert not steam_proxy.enable()["ok"]
+
+
+def test_steam_wins_concurrent_creation(config, monkeypatch):
+    link = steam_proxy.os.link
+
+    def race(src, dst):
+        config.write_bytes(b"steam")
+        link(src, dst)
+
+    monkeypatch.setattr(steam_proxy.os, "link", race)
+    assert not steam_proxy.enable()["ok"]
+    assert config.read_bytes() == b"steam"
+    assert list(config.parent.iterdir()) == [config]
+
+
+def test_dashboard_only_changes_steam_on_explicit_toggle(config, monkeypatch):
+    _sample(monkeypatch, "", processes="", args="")
+    monkeypatch.setattr(proxy_registry, "CONSUMERS", (proxy_registry._BY_ID["steam"],))
+    client = dashboard.app.test_client()
+
+    def toggle(action, ids=None):
+        return client.post("/api/proxy/" + action, json={"ids": ids} if ids else {},
+                           headers={"Origin": "http://127.0.0.1:8787"}).get_json()
+
+    assert toggle("enable")["applied"] == []
+    assert not toggle("enable", ["steam", "git"])["ok"] and not config.exists()
+    assert toggle("enable", ["steam"])["ok"]
+    row = client.get("/api/proxy/overview").get_json()["consumers"][0]
+    assert row["configured"] and row["manageable"] and row["running"] is False
+    assert row["id"] == "steam" and row["proxy"] == steam_proxy.PROXY
+    assert "srouter routing add-domain" in row["detail"]
+    assert toggle("disable", ["steam"])["ok"] and not config.exists()
+
+
+def test_only_network_service_counts_as_steam_web(config, monkeypatch):
+    root = "/Applications/Steam.AppBundle/Steam/Contents/"
+    helper = root + "Frameworks/Steam Helper.app/Contents/MacOS/Steam Helper"
+    ps = f"100 1 {root}MacOS/steam_osx\n200 100 {helper}\n201 100 {helper}\n"
+    args = (f"200 {helper} --utility-sub-type=network.mojom.NetworkService\n"
+            f"201 {helper} --type=renderer\n")
+    assert steam_proxy.enable()["ok"]
+    for data, expected in [(SOCKS + DIRECT, "ok"), (SOCKS + DIRECT.replace("100 ", "200 "), "mixed")]:
+        _sample(monkeypatch, data, processes=ps, args=args)
+        row = next(r for r in proxy_registry.overview()["consumers"] if r["id"] == "steam")
+        assert [p["pid"] for p in row["processes"]] == ["200"]
+        assert row["runtime"] == expected
+        assert row["mismatch"] is (expected == "mixed")
+        assert row["delivery"] == "unknown"
+
+
+def test_web_routes_apply_together_without_touching_games(config, monkeypatch, tmp_path):
+    xray = tmp_path / "xray.json"
+    state = tmp_path / "state.json"
+    existing = ["domain:example.org"]
+    rule = {"type": "field", "domain": existing, "outboundTag": "current", "_srouter_managed": True}
+    ip_rule = {"type": "field", "ip": ["192.0.2.0/24"], "outboundTag": "current", "_srouter_managed_ips": True}
+    xray.write_text(json.dumps({"routing": {"rules": [rule, ip_rule]}}))
+    state.write_text("{}")
+    calls = []
+
+    def restart(component, runner, **kwargs):
+        calls.append(component)
+        return {"rc": 0}
+
+    monkeypatch.setattr(install_lib, "_restart_component", restart)
+    monkeypatch.setattr(srouter_cli, "_ao_scm_proxy_sync", lambda *_: None)
+    monkeypatch.setattr(steam_proxy.local_state, "_DEFAULT_PATH", state)
+    opts = ["--state", str(state), "--xray-config", str(xray)]
+    domains = ("store.steampowered.com", "steamcommunity.com", "steamstatic.com")
+    assert _cli("routing", "add-domain", *domains, *opts) == 0
+    assert json.loads(xray.read_text())["routing"]["rules"][1] == ip_rule
+    assert json.loads(state.read_text())["routing"]["active"] == existing + ["domain:" + d for d in domains]
+    assert "add-domain" not in steam_proxy.status()["detail"]
+    assert _cli("routing", "add-domain", *domains, *opts) == 0
+    assert calls == ["xray"]
+    assert _cli("routing", "remove-domain", *domains, *opts) == 0
+    assert json.loads(xray.read_text())["routing"]["rules"] == [rule, ip_rule]
+    assert json.loads(state.read_text())["routing"]["active"] == existing
+    assert calls == ["xray", "xray"]

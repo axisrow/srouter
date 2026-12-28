@@ -199,8 +199,11 @@ def _isolate_ambient_local_state(monkeypatch, _absent_local_state):
     Гвард — test_proxy_policy::test_ambient_local_state_cannot_change_verdicts.
     """
     import local_state
+    import steam_proxy
 
     monkeypatch.setattr(local_state, "_DEFAULT_PATH", _absent_local_state)
+    # В том числе uninstall не должен снять прокси у настоящего Steam.
+    monkeypatch.setattr(steam_proxy, "CONFIG", _absent_local_state.parent / "Steam/config/proxyconfig.vdf")
 
 
 @pytest.fixture(autouse=True)

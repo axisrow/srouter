@@ -17,6 +17,7 @@ import health
 import hot_routes
 import proxy_policy
 import proxy_routes
+import steam_proxy
 import sys_probe
 import system_proxy
 import vscode_proxy
@@ -138,6 +139,9 @@ CONSUMERS = (
     ConsumerSpec("go", "Go", "wrapper", None, note="GOPROXY · ~/bin/go"),
     ConsumerSpec("ssh", "SSH", "ssh-config", None, note="ProxyCommand · Xray"),
     ConsumerSpec("ao", "Agent Orchestrator · SCM", "scm", None, note="scmProxyUrl"),
+    ConsumerSpec("steam", "Steam · Web", "vdf", lambda: steam_proxy.status(),
+                 enable_fn=lambda force=False: steam_proxy.enable(force=force),
+                 disable_fn=lambda: steam_proxy.disable(), note="Steam · config/proxyconfig.vdf"),
     ConsumerSpec("tools", "Codex · tools", "process", None, note="node_repl / sandbox"),
     ConsumerSpec("gui", "macOS · launchd", "launchctl", None, lambda: health._desktop_proxy_check(),
                  note="launchctl gui"),
@@ -319,6 +323,12 @@ def _row(spec, probe, checks, observed):
             row["runtime"] = "ok"
         elif sockets:
             row["runtime"] = "unknown"
+    if spec.id == "steam" and isinstance(settings, dict):
+        row.update(manageable=settings["manageable"], detail=settings["detail"])
+        if configured and row["processes"]:
+            check = proxy_routes.probe(("steam",), spec.title, observed=observed)
+            row.update(runtime=check["status"], evidence="physical")
+            row["detail"] = check["detail"] + ". " + row["detail"]
     endpoints = {endpoint for process in row["processes"] for endpoint in process["settings"].values()}
     if endpoints and spec.status_fn is None:
         row["setting_source"] = "PID · env / argv"
@@ -343,7 +353,7 @@ def _row(spec, probe, checks, observed):
     # но не mismatch: лечения до PF follow-up нет (#404), вечный «настроен, но не идёт»
     # на рабочей машине = анти-паттерн #403.
     row["mismatch"] = ((row["runtime"] in ("down", "warn") and not row["known_limitation"])
-                       or (spec.evidence == "physical" and row["runtime"] == "mixed")
+                       or (row["evidence"] == "physical" and row["runtime"] == "mixed")
                        or row["delivery"] == "down")
     if spec.id in ("codex", "codex-server"):
         conflicting = [process for process in row["processes"] if process.get("node_proxy_conflict")]
@@ -564,8 +574,13 @@ def apply(ids=None, *, action, force=False):
                 "rollback_skipped": [], "failed": None, "unattempted": []}
 
     if ids is None:
-        targets = [c for c in CONSUMERS if c.manageable]
+        # Steam меняет настройки отдельного приложения только по явному выбору.
+        targets = [c for c in CONSUMERS if c.manageable and c.id != "steam"]
     else:
+        if "steam" in ids and ids != ["steam"]:
+            return {"ok": False, "err": "Переключайте Steam отдельно.", "results": [],
+                    "partial": False, "applied": [], "rolled_back": [], "rollback_errors": [],
+                    "rollback_skipped": [], "failed": None, "unattempted": list(ids)}
         targets = []
         for cid in ids:
             spec = _BY_ID.get(cid)

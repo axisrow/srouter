@@ -34,6 +34,7 @@ EXPECTED = {
     "codex": "xray", "codex-server": "xray", "codex-ide": "xray", "desktop": "xray",
     "chromium": "xray", "desktop-helpers": "xray", "claude-app": "privoxy", "gh": "direct",
     "go": "unknown", "ssh": "unknown", "ao": "unknown", "system": "xray", "gui": "unset",
+    "steam": "xray",
     "tools": "unknown",
 }
 _ENDPOINT = re.compile(r"\b(TCP|UDP)\s+(\S+)->(\S+)(?:\s+\((ESTABLISHED|SYN_SENT)\))?")
@@ -205,6 +206,9 @@ def _xray_destinations():
 def _process(comm, parent):
     import health
 
+    # steam_osx держит прямое соединение с сервером клиента. Для веб-прокси важен только CEF.
+    if comm.endswith("/Steam.AppBundle/Steam/Contents/Frameworks/Steam Helper.app/Contents/MacOS/Steam Helper"):
+        return "steam", "Steam Helper"
     if "/Contents/Resources/cua_node/bin/" in comm and health._is_codex_app_comm(comm):
         return "tools", os.path.basename(comm)
     kind = health._codex_app_process_kind(comm)
@@ -350,6 +354,10 @@ class Snapshot:
                 process = self.processes[parts[0]]
                 values = parts[1]
                 argv = re.split(r"\s[A-Z_][A-Z_0-9]*=", values, maxsplit=1)[0]
+                if process["client"] == "steam":
+                    if "--utility-sub-type=network.mojom.NetworkService" in argv.split():
+                        process["component"] = "NetworkService"
+                    continue
                 if process["client"] == "desktop-helpers" and codex_app_launcher.app_argv_has_proxy_flag(argv):
                     self.app_proxy_flag = True
                 for key, value in _PROXY_SETTING.findall(values):
@@ -385,6 +393,8 @@ class Snapshot:
             self.partial = True
         else:
             self.roles_confirmed = True
+        self.processes = {pid: proc for pid, proc in self.processes.items()
+                          if proc["component"] != "Steam Helper"}
         _assign_profiles(self.processes, parents, commands, markers)
         sockets = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
                                  "-iTCP", "-iUDP"], timeout=3)

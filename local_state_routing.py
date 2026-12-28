@@ -265,8 +265,7 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
             return {"ok": False, "changed": False, "err": f"adopt_needs_one_{outbound}_rule"}
         idx = matches[0]
 
-    # ip-only правило (_srouter_managed_ips) writer перестраивает при ЛЮБОМ apply → ambiguity-гвард
-    # безусловный, даже при ips=None (молча взять первое из двух нельзя).
+    # IP-состав участвует в хеше и при ips=None. Молча выбрать одно из двух правил нельзя.
     ip_idx = _rule_index_by_marker(rules, ROUTING_IPS_MARKER)
     if ip_idx == -2:
         return {"ok": False, "changed": False, "err": "ambiguous_ip_rules"}
@@ -328,11 +327,16 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
     new_rule[ROUTING_MARKER] = True
     new_rules = list(rules)
     new_rules[idx] = new_rule  # замена на месте → длину не меняет
-    if ip_idx != -1:
-        new_rules.pop(ip_idx)  # delete-then-insert: позиция idx+1 гарантирована
-    if new_ips:
-        new_rules.insert(idx + 1, {"type": "field", "outboundTag": outbound,
-                                   "ip": list(new_ips), ROUTING_IPS_MARKER: True})
+    # На adopt-машине текущий выход может отличаться от дефолта CLI. Правка только
+    # доменов должна сохранить действующее IP-правило вместе с его тегом и позицией.
+    if structural_stale or new_ips != current_ips:
+        if ip_idx != -1:
+            new_rules.pop(ip_idx)
+            if ip_idx < idx:
+                idx -= 1
+        if new_ips:
+            new_rules.insert(idx + 1, {"type": "field", "outboundTag": outbound,
+                                       "ip": list(new_ips), ROUTING_IPS_MARKER: True})
     new_data = dict(data)
     new_data["routing"] = dict(routing)
     new_data["routing"]["rules"] = new_rules
