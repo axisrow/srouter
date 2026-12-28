@@ -1189,7 +1189,7 @@ DIRECT_PROBE_URLS = ("https://www.baidu.com/", "https://github.com/")
 # нативная ловушка stall: <2 КиБ/с в течение 8с → curl сам рвёт с rc 28 (bytes_dl > 0).
 _BULK_DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=262144"
 _BULK_EXPECTED_BYTES = 262144
-_BULK_WRITE_FORMAT = _TIMING_WRITE_FORMAT + " %{size_download} %{speed_download}"
+_BULK_WRITE_FORMAT = _TIMING_WRITE_FORMAT + " %{size_download} %{speed_download} %{time_namelookup}"
 _BULK_RESET_RCS = (56, 35, 52, 18)  # #301: 56=recv-reset посреди передачи, 18=partial
 
 
@@ -1226,7 +1226,7 @@ def _bulk_status(rc, code, bytes_dl, expected_bytes):
     return "connection-failed"
 
 
-def _bulk_probe(url=None, expected_bytes=None):
+def _bulk_probe(url=None, expected_bytes=None, *, proxy=_PROXY):
     """Объёмная проба туннеля (#396): скачать ~256 КиБ через прокси, поймать обрыв/залипание.
 
     Отвечает на класс отказов, невидимый handshake-пробам: reset посреди передачи
@@ -1237,8 +1237,9 @@ def _bulk_probe(url=None, expected_bytes=None):
     """
     url = url or _BULK_DEFAULT_URL
     expected = expected_bytes or _BULK_EXPECTED_BYTES
-    cmd = [CURL, "-sS", "-o", "/dev/null",
-           "-x", _PROXY,
+    cmd = [CURL, "-q", "-g", "-sS", "-o", "/dev/null",
+           "-x", proxy, "--noproxy", "" if proxy else "*",
+           "--max-filesize", str(expected), "--range", f"0-{expected - 1}",
            "--connect-timeout", "4", "--max-time", "15",
            "--speed-limit", "2048", "--speed-time", "8",
            "-w", _BULK_WRITE_FORMAT, url]
@@ -1266,6 +1267,18 @@ def _bulk_probe(url=None, expected_bytes=None):
         rc = None
     status = _bulk_status(rc, code, bytes_dl, expected)
     timing = _timing_from_tokens(tokens, url, status, rc=r.get("rc"), err=r.get("err"))
+    for key, index in (("first_ms", 3), ("dns_ms", 7)):
+        try:
+            timing[key] = round(float(tokens[index]) * 1000)
+        except (IndexError, ValueError, OverflowError):
+            timing[key] = None
+    if url.lower().startswith("http://"):
+        # No appconnect for plain HTTP. Count from TCP connect instead.
+        timing["tls_ms"] = None
+        if timing["first_ms"] and timing["connect_ms"] is not None:
+            timing["ttfb_ms"] = max(0, timing["first_ms"] - timing["connect_ms"])
+    if not timing["first_ms"]:
+        timing["ttfb_ms"] = None
     timing["kind"] = "bulk"
     timing["bytes_dl"] = bytes_dl
     timing["kibs"] = round(speed / 1024.0, 1) if speed is not None else None
