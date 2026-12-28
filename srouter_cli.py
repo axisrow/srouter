@@ -1217,8 +1217,16 @@ def cmd_proxy_policy(args) -> int:
 
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
+    if getattr(args, "cached", False):
+        event = health.cached_health_transition()
+        print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
+        return 0 if event["status"] == "ok" else 1
     state = getattr(args, "state", None)
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
+    if getattr(args, "json", False):
+        event = health.health_transition(result, time.time())
+        print(json.dumps(dict(event, source="doctor"), sort_keys=True))
+        return 0 if event["status"] == "ok" else 1
     health._print_report(result)
     health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
@@ -2106,6 +2114,9 @@ def build_parser() -> argparse.ArgumentParser:
     ]:
         p = sub.add_parser(name, help=help_text)
         add_env_flags(p)
+        if name == "doctor":
+            p.add_argument("--json", action="store_true", help="Краткий JSON без адресов и настроек.")
+            p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "
