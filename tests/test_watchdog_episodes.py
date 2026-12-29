@@ -1,5 +1,6 @@
 """#509. Реальные точки входа, временный HOME/state, только синтетические пробы."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,7 +113,10 @@ def test_watchdog_doctor_json_and_freshness(watch, monkeypatch, capsys):
     monkeypatch.setattr(health, "_tunnel_up", lambda **kw: (False, "failed", False, None))
     monkeypatch.setattr(health, "DASHBOARD_ERR_LOG", health.WATCHDOG_STATE.parent / "missing")
     import proxy_registry
-    monkeypatch.setattr(health.proxy_routes, "sampled", lambda: object())
+    # Пустой снимок, а не object(): гейт node_repl в check_all читает observed.error/partial/
+    # processes — на голом object() падает AttributeError, а check_all обязан не бросать (#518).
+    monkeypatch.setattr(health.proxy_routes, "sampled",
+                        lambda: SimpleNamespace(error="", partial=False, processes={}))
     monkeypatch.setattr(proxy_registry, "audit_rows", lambda *a, **k: [
         {"id": "chromium", "processes": [{"sockets": [
             {"state": "ESTABLISHED", "path": "direct", "peer": "fixture-secret"},
