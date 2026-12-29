@@ -698,3 +698,53 @@ def test_idle_helpers_after_restore(profile, monkeypatch, capsys):
     assert not check["ok"] and not check.get("info") and "PID 100: требуется перезапуск" in check["detail"]
     assert profile.config.read_bytes() == saved and len(backups(profile)) == 1
     assert command("rollback") == 0 and profile.config.read_bytes() == original
+
+
+def _synth_report(state):
+    """Синтетический report status(): адреса status всегда считает из state независимо от config.toml."""
+    return {"state": state, "proxy": HTTP, "socks": SOCKS}
+
+
+def _synth_snapshot(processes, error="", partial=False):
+    return SimpleNamespace(processes=processes, connections=[], error=error, partial=partial)
+
+
+def _synth_helper(settings=None, node_env_proxy: bool | None = False):
+    return {"profile": "tool-node_repl", "settings": settings or {}, "node_env_proxy": node_env_proxy}
+
+
+@pytest.mark.parametrize("state", ["absent", "foreign", "mixed"])
+def test_helper_check_non_managed_state_is_informational(state):
+    # absent — после rollback или если не включали; foreign/mixed — секция не наша. Рестарт
+    # helper перечитает тот же неуправляемый конфиг, поэтому ни «требуется перезапуск»,
+    # ни деградация health (info=False) недопустимы — только подсказка restore (#518).
+    check = nrp.helper_check(_synth_snapshot({"100": _synth_helper()}), _synth_report(state))
+    assert check is not None and check["name"] == "node_repl MCP" and not check["ok"]
+    assert check["info"] is True
+    assert "требуется перезапуск" not in check["detail"]
+    assert "node-repl-proxy restore" in check["detail"]
+
+
+def test_helper_check_managed_on_stale_helper_requires_restart():
+    # managed-on + живой helper без прокси-ключей — ровно сценарий #518: рестарт нужен
+    # и health деградирует (info=False).
+    check = nrp.helper_check(_synth_snapshot({"100": _synth_helper()}), _synth_report("managed-on"))
+    assert check is not None and not check["ok"] and check["info"] is False
+    assert "PID 100: требуется перезапуск" in check["detail"]
+
+
+def test_helper_check_managed_on_configured_helper_is_informational():
+    # managed-on + helper с нашими адресами и флагом: подтверждён только видимый env,
+    # сквозной маршрут не доказан — строка информационная.
+    addresses = {key: (SOCKS if key.lower() == "all_proxy" else HTTP)
+                 for key in MANAGED if key not in nrp.NO_PROXY_KEYS and key != "NODE_USE_ENV_PROXY"}
+    check = nrp.helper_check(_synth_snapshot({"101": _synth_helper(addresses, node_env_proxy=True)}),
+                             _synth_report("managed-on"))
+    assert check is not None and check["info"] is True and "PID 101: прокси настроен" in check["detail"]
+
+
+def test_helper_check_unknown_env_is_informational():
+    # недоступное окружение процесса — «неизвестно», не «настроен» и не «stale» (#518).
+    check = nrp.helper_check(_synth_snapshot({"100": _synth_helper(node_env_proxy=None)}),
+                             _synth_report("managed-on"))
+    assert check is not None and check["info"] is True and "PID 100: окружение неизвестно" in check["detail"]

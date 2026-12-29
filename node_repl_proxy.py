@@ -692,14 +692,22 @@ def live(snapshot=None) -> dict:
 
 
 def helper_check(snapshot, report):
-    """Сравниваем только видимые адреса и флаг Node. Сокеты и JS — отдельные наблюдения."""
+    """Сравниваем только видимые адреса и флаг Node. Сокеты и JS — отдельные наблюдения.
+
+    Определённый вердикт «требуется перезапуск» (и деградация health) — только при managed-on:
+    сохранённая секция верна, а живой helper её не содержит. При absent (после rollback или
+    если не включали) / foreign / mixed перезапуск helper перечитает тот же неуправляемый
+    конфиг — маршрут вернёт только restore, поэтому вердикт информационный, с подсказкой."""
     details = []
     stale = False
     for pid, proc in snapshot.processes.items():
         if proc.get("profile") != "tool-node_repl":
             continue
-        if proc.get("node_env_proxy") is None or report["state"] == "unknown":
+        state = report["state"]
+        if proc.get("node_env_proxy") is None or state == _contract.UNKNOWN:
             verdict = "окружение неизвестно"
+        elif state != _contract.MANAGED_ON:
+            verdict = "перезапуск не поможет — сначала `srouter node-repl-proxy restore`"
         elif not proc["node_env_proxy"] or any(
             proc["settings"].get(key) != proxy_routes.safe_proxy(
                 report["socks"] if key.lower() == "all_proxy" else report["proxy"])
