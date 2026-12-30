@@ -668,13 +668,13 @@ def test_codex_tree_node_network_client_only_goes_through_proxy(monkeypatch, tmp
 
     class Proxy(BaseHTTPRequestHandler):
         def do_GET(self):
-            seen.append(self.path)
+            seen.append((self.command, self.path))
             self.send_response(502)
             self.end_headers()
 
         def do_CONNECT(self):
             # Node 24.22 туннелирует даже HTTP. Отвечаем на вложенный GET локально.
-            seen.append(self.path)
+            seen.append((self.command, self.path))
             self.send_response(200)
             self.end_headers()
             self.close_connection = False
@@ -694,7 +694,7 @@ def test_codex_tree_node_network_client_only_goes_through_proxy(monkeypatch, tmp
         monkeypatch, tmp_path, body, proxy_url=f"socks5h://127.0.0.1:{server.server_address[1]}")
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
     assert (result.returncode, result.stdout.strip()) == (0, "status 502"), result.stderr
-    assert seen in ([target], ["192.0.2.1:80", "/"])
+    assert seen in ([("GET", target)], [("CONNECT", "192.0.2.1:80"), ("GET", "/")])
     server.shutdown()
     server.server_close()
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
