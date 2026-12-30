@@ -1,5 +1,7 @@
 """Сборка лабораторного приложения. По умолчанию ничего не подписывает и не устанавливает."""
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -70,16 +72,48 @@ def make_bundle(bundle, identifier, binary, main, cache, service=None):
          str(cache / "Catalog.swift"), *[str(ROOT / source) for source in sources]])
 
 
-def sign(bundle, identifier, is_filter, team, cache):
+def signing_identity(selector):
+    output = run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"]).decode()
+    entries = re.findall(r'(?m)^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"(.+)"\s*$', output)
+    matches = {fp.upper(): name for fp, name in entries
+               if fp.lower() == selector.lower() or (selector.strip() and name.startswith(selector))}
+    if len(matches) != 1:
+        raise SystemExit("SIGN_IDENTITY: укажите одну доступную подпись по имени или отпечатку")
+    fingerprint, name = matches.popitem()
+    if name.startswith(("Apple Development:", "Mac Developer:")):
+        return fingerprint, "content-filter-provider"
+    if name.startswith("Developer ID Application:"):
+        return fingerprint, "content-filter-provider-systemextension"
+    raise SystemExit("SIGN_IDENTITY: требуется Apple Development или Developer ID Application")
+
+
+def signing_inputs(identifier, is_filter, team, cache, fingerprint, capability):
     name = "FILTER_PROFILE" if is_filter else "APP_PROFILE"
-    profile = Path(os.environ[name])
-    meta = plistlib.loads(run(["/usr/bin/security", "cms", "-D", "-i", str(profile)]))
+    # В пакет попадут именно те байты, которые проверены перед сборкой.
+    profile = cache / name
+    try:
+        profile.write_bytes(Path(os.environ[name]).read_bytes())
+        meta = plistlib.loads(run(["/usr/bin/security", "cms", "-D", "-i", str(profile)]))
+    except (OSError, ValueError, plistlib.InvalidFileException, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"{name}: не удалось прочитать профиль") from exc
+    if not isinstance(meta, dict) or not isinstance(meta.get("Entitlements"), dict):
+        raise SystemExit(f"{name}: некорректный профиль")
     ent = meta["Entitlements"]
     appid = team + "." + identifier
-    if ent.get("com.apple.application-identifier") != appid or team not in meta["TeamIdentifier"]:
+    teams = meta.get("TeamIdentifier")
+    if (ent.get("com.apple.application-identifier") != appid or not isinstance(teams, list)
+            or team not in teams or ent.get("com.apple.developer.team-identifier", team) != team):
         raise SystemExit(f"{name}: другой Team ID или bundle ID")
-    capability = "content-filter-provider-systemextension"
-    if capability not in ent.get(FILTER, []) or (not is_filter and not ent.get(INSTALL)):
+    expiry = meta.get("ExpirationDate")
+    if not isinstance(expiry, datetime) or expiry <= datetime.now(timezone.utc).replace(tzinfo=None):
+        raise SystemExit(f"{name}: профиль просрочен или нет даты окончания")
+    certs = meta.get("DeveloperCertificates")
+    # SHA-1 здесь только идентификатор сертификата в выводе security find-identity.
+    if not isinstance(certs, list) or not any(isinstance(c, bytes) and
+                                             hashlib.sha1(c).hexdigest().upper() == fingerprint for c in certs):
+        raise SystemExit(f"{name}: выбранного сертификата нет в профиле")
+    if (not isinstance(ent.get(FILTER), list) or capability not in ent[FILTER]
+            or (not is_filter and ent.get(INSTALL) is not True)):
         raise SystemExit(f"{name}: отсутствует разрешение на системный фильтр")
     needed = {"com.apple.application-identifier": appid, "com.apple.developer.team-identifier": team,
               FILTER: [capability]}
@@ -87,10 +121,24 @@ def sign(bundle, identifier, is_filter, team, cache):
         needed[INSTALL] = True
     path = cache / (identifier + ".entitlements")
     write_plist(path, needed)
+    return profile, path
+
+
+def sign(bundle, fingerprint, profile, path):
     (bundle / "Contents/embedded.provisionprofile").write_bytes(profile.read_bytes())
-    run(["/usr/bin/codesign", "--force", "--options", "runtime", "--sign", os.environ["SIGN_IDENTITY"],
+    run(["/usr/bin/codesign", "--force", "--options", "runtime", "--sign", fingerprint,
          "--entitlements", str(path), str(bundle)])
     run(["/usr/bin/codesign", "--verify", "--strict", str(bundle)])
+
+
+def prepare_signing(identifier, ext_id, team, cache):
+    if not re.fullmatch("[A-Z0-9]{10}", team) or not all(
+            os.environ.get(k) for k in ("SIGN_IDENTITY", "APP_PROFILE", "FILTER_PROFILE")):
+        raise SystemExit("Требуются TEAM_ID, SIGN_IDENTITY, APP_PROFILE и FILTER_PROFILE")
+    fingerprint, capability = signing_identity(os.environ["SIGN_IDENTITY"])
+    app_inputs = signing_inputs(identifier, False, team, cache, fingerprint, capability)
+    ext_inputs = signing_inputs(ext_id, True, team, cache, fingerprint, capability)
+    return fingerprint, app_inputs, ext_inputs
 
 
 def main():
@@ -98,8 +146,11 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--test", action="store_true", help="Проверить нативные правила без установки")
     parser.add_argument("--sign", action="store_true")
+    parser.add_argument("--check-signing", action="store_true", help="Проверить пару профилей без сборки и подписи")
     args = parser.parse_args()
-    if not args.out and (not args.test or args.sign):
+    if args.check_signing and (args.out or args.sign or args.test):
+        parser.error("--check-signing выполняется отдельно")
+    if not args.check_signing and not args.out and (not args.test or args.sign):
         parser.error("Укажите --out для сборки или --test для проверки")
     if args.test:
         with tempfile.TemporaryDirectory() as td:
@@ -111,22 +162,24 @@ def main():
     identifier = os.environ.get("LAB_BUNDLE_ID", "org.srouter.PolicyLab")
     if not re.fullmatch(r"[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", identifier):
         raise SystemExit("Некорректный bundle ID")
-    if args.sign and (not re.fullmatch("[A-Z0-9]{10}", team) or
-                      not all(os.environ.get(k) for k in ("SIGN_IDENTITY", "APP_PROFILE", "FILTER_PROFILE"))):
-        raise SystemExit("Требуются TEAM_ID, SIGN_IDENTITY, APP_PROFILE и FILTER_PROFILE")
     ext_id = identifier + ".filter"
-    app = args.out.resolve() / "SrouterLab.app"
-    ext = app / "Contents/Library/SystemExtensions" / (ext_id + ".systemextension")
-    if app.exists():
-        raise SystemExit("Укажите пустой каталог сборки")
     with tempfile.TemporaryDirectory() as td:
         cache = Path(td)
+        prepared = prepare_signing(identifier, ext_id, team, cache) if args.sign or args.check_signing else None
+        if args.check_signing:
+            print("В обоих профилях найдены выбранный сертификат и права фильтра.")
+            return
+        app = args.out.resolve() / "SrouterLab.app"
+        ext = app / "Contents/Library/SystemExtensions" / (ext_id + ".systemextension")
+        if app.exists():
+            raise SystemExit("Укажите пустой каталог сборки")
         compile_catalog(cache)
         make_bundle(app, identifier, "SrouterLab", "Controller.swift", cache)
         make_bundle(ext, ext_id, "SrouterLabFilter", "ExtensionMain.swift", cache, team + "." + ext_id)
-        if args.sign:
-            sign(ext, ext_id, True, team, cache)
-            sign(app, identifier, False, team, cache)
+        if prepared:
+            fingerprint, app_inputs, ext_inputs = prepared
+            sign(ext, fingerprint, *ext_inputs)
+            sign(app, fingerprint, *app_inputs)
     print(app, "signed" if args.sign else "build-only")
 
 

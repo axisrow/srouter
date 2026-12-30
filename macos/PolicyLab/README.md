@@ -71,8 +71,24 @@ IPv4/IPv6, TCP/UDP и запрет для других ролей. Тесты ш
 `LAB_BUNDLE_ID` и суффикс `.filter`. Нужны профили одной команды с
 [Network Extensions](https://developer.apple.com/documentation/xcode/configuring-network-extensions/)
 для системного Content Filter, у приложения также System Extension Install.
-Запустите `build.py --sign --out` с другим пустым каталогом. Профили, сертификаты
-и результаты сборки держите вне репозитория. Проверки подписи и SIP оставьте включёнными.
+
+Для разработки укажите в `SIGN_IDENTITY` имя Apple Development либо отпечаток
+сертификата. Для распространения вне App Store используется Developer ID
+Application. Выбранный сертификат должен однозначно определяться в Связке
+ключей и присутствовать в обоих профилях. Сборщик выбирает
+[`content-filter-provider` или `content-filter-provider-systemextension`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.networkextension)
+по типу сертификата. Вариант с суффиксом нужен для Developer ID.
+
+```sh
+python3 macos/PolicyLab/build.py --check-signing
+python3 macos/PolicyLab/build.py --sign --out /private/tmp/srouter-lab-signed
+```
+
+Первая команда проверяет параметры обоих профилей без сборки и подписи.
+Вторая повторяет проверку до сборки и подписывает расширение перед приложением.
+Проверка профилей не подтверждает регистрацию гостевой машины в команде Apple
+или запуск фильтра. Укажите пустой каталог. Профили, сертификаты и результаты
+сборки держите вне репозитория. Проверки подписи и SIP оставьте включёнными.
 
 ## Ручное применение в госте
 
