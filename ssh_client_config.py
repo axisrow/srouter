@@ -16,6 +16,7 @@ ssh-паттерны: `*`/`?`, `!`-негация (список совпадае
 """
 from pathlib import Path
 import fnmatch
+import re
 import glob as _glob
 import time
 
@@ -185,6 +186,49 @@ def _proxy_is_tunnel(proxy_cmd, socks_port):
     return f"127.0.0.1:{socks_port}" in str(proxy_cmd)
 
 
+def _managed_proxy_command(socks_port):
+    return f"nc -x 127.0.0.1:{socks_port} -X 5 %h %p"
+
+
+def system_route(interface=None):
+    """Интерфейс из route -n get для этой цели, не default route."""
+    if interface and re.fullmatch(r"ipsec[0-9]+", interface):
+        return f"системный маршрут через VPN ({interface})"
+    if interface and re.fullmatch(r"[a-z]+[0-9]+", interface):
+        return f"системный маршрут ({interface})"
+    return "системный маршрут"
+
+
+def effective_transport(path, interface=None):
+    """Один полный снимок ssh -G. Не исполняем и не печатаем команды из него."""
+    unknown = "неизвестно — нужен полный вывод ssh -G для одной цели"
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return unknown
+    options = {}
+    for line in lines:
+        fields = line.split(None, 1)
+        if not fields:
+            continue
+        key = fields[0].lower()
+        if key in ("host", "hostname", "port", "proxyjump", "proxycommand"):
+            if len(fields) != 2 or key in options:
+                return unknown
+            options[key] = fields[1].strip()
+    if not {"host", "hostname", "port"} <= options.keys() or not options["port"].isdigit():
+        return unknown
+    if options.get("proxyjump", "none").lower() != "none":
+        return "ProxyJump — маршрут через SOCKS5 не подтверждён"
+    command = options.get("proxycommand", "none")
+    if command.lower() == "none":
+        return f"нет ProxyCommand/ProxyJump — {system_route(interface)}"
+    managed = _managed_proxy_command(XRAY_SOCKS_PORT)
+    if command in (managed, "/usr/bin/" + managed):
+        return "задан SOCKS5 srouter — доступность и выход Xray не проверены"
+    return "другой ProxyCommand — маршрут неизвестен"
+
+
 def audit(config_path=None, *, home=None, socks_port=None):
     """Аудит «SSH ходит через туннель?» по клиентскому конфигу. Read-only, не бросает.
 
@@ -257,7 +301,7 @@ def managed_content(socks_port=None, interval=DEFAULT_KEEPALIVE_INTERVAL,
     return (
         f"{MANAGED_MARKER} — перегенерируется `srouter ssh setup`, не править вручную\n"
         "Host *\n"
-        f"    ProxyCommand nc -x 127.0.0.1:{socks_port} -X 5 %h %p\n"
+        f"    ProxyCommand {_managed_proxy_command(socks_port)}\n"
         f"    ServerAliveInterval {interval}\n"
         f"    ServerAliveCountMax {countmax}\n"
     )

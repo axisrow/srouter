@@ -1,6 +1,9 @@
 """Тесты `srouter ssh route|setup|status` (#438) — моки на владельцах (канон github-direct)."""
 from types import SimpleNamespace
 
+import pytest
+
+import srouter
 import local_state
 import srouter_cli
 import ssh_client_config
@@ -131,3 +134,32 @@ def test_status_combines_route_and_client(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "route on" in out, "подсказка включения правила"
     assert "ServerAlive" in out, "клиентский аудит в выводе"
+
+
+def test_status_null_config_ignores_managed_include(tmp_path, capsys):
+    xray = tmp_path / "xray.json"
+    xray.write_text('{"routing":{"rules":[{"_srouter_ssh":true,"port":"22","outboundTag":"reality-out"}]}}')
+    assert srouter.main(["ssh", "status", "--config", "/dev/null", "--xray-config", str(xray)]) == 0
+    out = capsys.readouterr().out
+    assert "ВКЛ" in out and "-F /dev/null" in out
+    assert "системный маршрут" in out and "ssh setup" not in out
+
+
+@pytest.mark.parametrize("extra,expected", [
+    ("", "системный маршрут через VPN (ipsec0)"),
+    ("proxycommand none\nproxyjump none", "системный маршрут через VPN (ipsec0)"),
+    ("proxyjump private.invalid", "ProxyJump — маршрут через SOCKS5 не подтверждён"),
+    ("proxycommand nc -x 127.0.0.1:10808 -X 5 %h %p", "задан SOCKS5 srouter — доступность"),
+    ("proxycommand helper private.invalid 127.0.0.1:10808", "другой ProxyCommand"),
+    ("host second.invalid", "неизвестно"),
+])
+def test_status_effective_transport(tmp_path, capsys, monkeypatch, extra, expected):
+    monkeypatch.setattr(ssh_client_config, "audit", lambda **kw: pytest.fail("saved config"))
+    snapshot = tmp_path / "effective"
+    snapshot.write_text("host private.invalid\nhostname private.invalid\nport 22\n" + extra)
+    rc = srouter.main(["ssh", "status", "--ssh-g", str(snapshot), "--route-interface", "ipsec0",
+                       "--xray-config", str(tmp_path / "absent")])
+    out = capsys.readouterr().out
+    assert rc == 0 and expected in out
+    assert "private.invalid" not in out
+    assert ("ipsec0" in out) == ("ipsec0" in expected)

@@ -729,6 +729,14 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 кастомных секций сохраняются, но секция с `ProxyCommand none`/чужим прокси будет видна в
 аудите как `down`. `setup` идемпотентен и не переписывает ваш конфиг целиком.
 
+Для AO с `-F /dev/null` проверьте `srouter ssh status --config /dev/null`.
+Файл из `setup` в этом режиме не читается. Для сравнения терминала и AO передайте
+по одному полному сохранённому выводу `ssh -G` с флагами соответствующего запуска
+в `srouter ssh status --ssh-g FILE`. В обоих режимах можно добавить
+`--route-interface ipsec0`, если это интерфейс из `route -n get` для той же цели.
+Снимки храните локально. Команда не запускает SSH и не проверяет доступность
+SOCKS5 или фактический выход Xray. Правило порта 22 действует только внутри Xray.
+
 ## Codex в Agent Orchestrator (#467)
 
 В [форке AO с поддержкой codexProxyUrl](https://github.com/axisrow/agent-orchestrator/issues/441)
@@ -1640,6 +1648,14 @@ srouter ssh status        # summary: xray rule + ~/.ssh/config audit (does Proxy
 custom-section settings are preserved, but a section with `ProxyCommand none`/a foreign
 proxy shows up in the audit as `down`. `setup` is idempotent and never rewrites your
 config wholesale.
+
+For AO with `-F /dev/null`, use `srouter ssh status --config /dev/null`.
+This mode ignores the file written by `setup`. To compare terminal and AO options,
+give `srouter ssh status --ssh-g FILE` one complete saved `ssh -G` output at a
+time, with the flags for the corresponding invocation. Either mode accepts
+`--route-interface ipsec0` if that was the interface from `route -n get` for the
+same target. Keep snapshots local. Status does not run SSH or verify SOCKS5
+availability or actual Xray egress. The port 22 rule only applies inside Xray.
 
 ## Agent Orchestrator Codex proxy (#467)
 
