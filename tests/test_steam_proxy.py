@@ -146,3 +146,97 @@ def test_web_routes_apply_together_without_touching_games(config, monkeypatch, t
     assert json.loads(xray.read_text())["routing"]["rules"] == [rule, ip_rule]
     assert json.loads(state.read_text())["routing"]["active"] == existing
     assert calls == ["xray", "xray"]
+
+
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("owned_only", [False, True])
+def test_disable_preserves_concurrent_foreign_bytes(config, monkeypatch, replace, owned_only):
+    assert steam_proxy.enable()["ok"]
+    original_state = steam_proxy._state
+    edited = b"steam changed this config"
+
+    def race():
+        result = original_state()
+        if replace:
+            foreign = config.with_name("steam-new.vdf")
+            foreign.write_bytes(edited)
+            foreign.replace(config)
+        else:
+            config.write_bytes(edited)
+        return result
+
+    monkeypatch.setattr(steam_proxy, "_state", race)
+    result = steam_proxy.disable(owned_only=owned_only)
+    assert not result.get("changed")
+    assert config.read_bytes() == edited
+
+
+def test_disable_keeps_inode_for_late_steam_writer(config):
+    assert steam_proxy.enable()["ok"]
+    with config.open("r+b") as writer:
+        result = steam_proxy.disable()
+        assert result["ok"] and result["changed"] and not config.exists()
+        # A writer holding the old inode can still change it after the detach.
+        writer.seek(0)
+        writer.write(b"late Steam write")
+        writer.truncate()
+        writer.flush()
+        backup = config.parent / ".srouter-steam-disabled-01" / config.name
+        assert backup.read_bytes() == b"late Steam write"
+        assert stat.S_IMODE(backup.parent.stat().st_mode) == 0o700
+
+
+def test_disable_restore_conflict_keeps_both_files(config, monkeypatch):
+    assert steam_proxy.enable()["ok"]
+    original_state = steam_proxy._state
+    rename = steam_proxy.os.rename
+
+    def race():
+        result = original_state()
+        config.write_bytes(b"first foreign file")
+        return result
+
+    def replace_after_move(*args, **kwargs):
+        rename(*args, **kwargs)
+        config.write_bytes(b"second foreign file")
+
+    monkeypatch.setattr(steam_proxy, "_state", race)
+    monkeypatch.setattr(steam_proxy.os, "rename", replace_after_move)
+    result = steam_proxy.disable(owned_only=True)
+    assert not result["ok"] and not result.get("changed")
+    assert config.read_bytes() == b"second foreign file"
+    backup = config.parent / ".srouter-steam-disabled-01" / config.name
+    assert backup.read_bytes() == b"first foreign file"
+    assert str(backup) in result["err"]
+
+
+def test_disable_never_overwrites_occupied_backup_slots(config, monkeypatch):
+    monkeypatch.setattr(steam_proxy, "_BACKUP_SLOTS", 1)
+    assert steam_proxy.enable()["ok"]
+    assert steam_proxy.disable()["ok"]
+    backup = config.parent / ".srouter-steam-disabled-01" / config.name
+    backup.write_bytes(b"retained foreign contents")
+    assert steam_proxy.enable()["ok"]
+    result = steam_proxy.disable()
+    assert not result["ok"] and not result.get("changed")
+    assert config.read_bytes() == steam_proxy._VDF
+    assert backup.read_bytes() == b"retained foreign contents"
+
+
+def test_disable_racing_symlink_preserved_without_touching_target(config, monkeypatch):
+    assert steam_proxy.enable()["ok"]
+    original_state = steam_proxy._state
+    target = config.with_name("steam-target")
+    target.write_bytes(b"foreign target")
+
+    def race():
+        result = original_state()
+        replacement = config.with_name("new-link")
+        replacement.symlink_to(target)
+        replacement.replace(config)
+        return result
+
+    monkeypatch.setattr(steam_proxy, "_state", race)
+    assert not steam_proxy.disable()["ok"]
+    assert config.is_symlink() and config.read_bytes() == b"foreign target"
+    assert target.read_bytes() == b"foreign target"

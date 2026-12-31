@@ -92,6 +92,80 @@ def enable(*, force=False):
         return {"ok": False, "err": f"Не удалось создать proxyconfig.vdf ({exc.strerror})."}
 
 
+# Never discard the moved inode: Steam may still be writing through an open fd.
+# A bounded set of private backup slots avoids unbounded accumulation; no slot
+# is reused or automatically removed, since it may contain foreign settings.
+_BACKUP_SLOTS = 16
+
+
+def _moved_state(directory, name):
+    """Classify the captured object without following a symlink or blocking on a FIFO."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return contract.UNKNOWN
+            if info.st_size != len(_VDF) or os.read(fd, len(_VDF) + 1) != _VDF:
+                return contract.FOREIGN
+            return contract.MANAGED_ON
+        finally:
+            os.close(fd)
+    except OSError:
+        return contract.UNKNOWN
+
+
+def _disable_managed(*, owned_only):
+    parent = os.open(CONFIG.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for number in range(1, _BACKUP_SLOTS + 1):
+            slot = f".srouter-steam-disabled-{number:02d}"
+            try:
+                os.mkdir(slot, mode=0o700, dir_fd=parent)
+                break
+            except FileExistsError:
+                continue
+        else:
+            return {"ok": False, "err": "Все резервные слоты Steam заняты; проверьте сохранённые файлы."}
+        backup = str(CONFIG.parent / slot / CONFIG.name)
+        captured = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            # Atomically take whichever inode actually occupies the name. Never
+            # unlink the earlier state() result from the live configuration.
+            try:
+                os.rename(CONFIG.name, CONFIG.name, src_dir_fd=parent, dst_dir_fd=captured)
+            except FileNotFoundError:
+                os.rmdir(slot, dir_fd=parent)
+                return {"ok": True, "changed": False}
+            state = _moved_state(captured, CONFIG.name)
+            if state != contract.MANAGED_ON:
+                try:
+                    # No-clobber restore. Retain the captured inode even if
+                    # another process replaces the restored name or writes to it.
+                    os.link(CONFIG.name, CONFIG.name, src_dir_fd=captured, dst_dir_fd=parent,
+                            follow_symlinks=False)
+                except OSError:
+                    return {"ok": False, "err": f"Конфликт настроек Steam; файл сохранён: {backup}",
+                            "backup": backup}
+                if owned_only and state == contract.FOREIGN:
+                    return {"ok": True, "changed": False, "backup": backup}
+                return {"ok": False, "err": f"Файл Steam изменился; восстановлен, копия: {backup}",
+                        "backup": backup}
+            try:
+                os.stat(CONFIG.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return {"ok": True, "changed": True, "backup": backup}
+            return {"ok": False, "err": f"Steam создал новый файл; предыдущий сохранён: {backup}",
+                    "backup": backup}
+        except OSError as exc:
+            return {"ok": False, "err": f"Не удалось снять прокси Steam ({exc.strerror}); проверьте {backup}",
+                    "backup": backup}
+        finally:
+            os.close(captured)
+    finally:
+        os.close(parent)
+
+
 def disable(*, owned_only=False):
     try:
         state = _state()
@@ -99,7 +173,6 @@ def disable(*, owned_only=False):
             return {"ok": True, "changed": False}
         if state != contract.MANAGED_ON:
             return {"ok": False, "err": "Файл proxyconfig.vdf не принадлежит srouter или изменён."}
-        CONFIG.unlink()
-        return {"ok": True, "changed": True}
+        return _disable_managed(owned_only=owned_only)
     except OSError as exc:
         return {"ok": False, "err": f"Не удалось снять прокси Steam ({exc.strerror})."}

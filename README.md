@@ -752,7 +752,12 @@ srouter routing add-domain store.steampowered.com steamcommunity.com steamstatic
 
 Команда `enable` создаёт `~/Library/Application Support/Steam/config/proxyconfig.vdf`
 только при доступном локальном порте и отсутствии файла. Существующий файл
-сохраняется. `disable` и `uninstall` удаляют только неизменённый файл srouter.
+сохраняется. `disable` и `uninstall` снимают только неизменённый файл srouter,
+сохраняя прежний inode в приватном `.srouter-steam-disabled-NN/proxyconfig.vdf`
+рядом с настройками Steam. При конкурентной записи чужой файл восстанавливается
+без перезаписи нового файла; при конфликте оба файла сохраняются. Резервные слоты
+(01–16) не перезаписываются: если все заняты, проверьте сохранённые файлы после
+остановки Steam и освободите слоты вручную.
 
 ## Codex в Agent Orchestrator (#467)
 
@@ -1686,7 +1691,12 @@ the domains you added. Disabling the Steam proxy preserves the shared list.
 
 `enable` checks the local port and creates
 `~/Library/Application Support/Steam/config/proxyconfig.vdf` only if absent.
-Both `disable` and `uninstall` remove only the unchanged file created by srouter.
+Both `disable` and `uninstall` remove only the unchanged file created by srouter
+from the active path, retaining its original inode in a private adjacent
+`.srouter-steam-disabled-NN/proxyconfig.vdf` backup. Concurrent foreign content
+is restored without overwriting a new file; on conflict both files are kept.
+Slots 01–16 are never overwritten: if full, stop Steam, inspect the backups and
+clear slots manually.
 
 ## Agent Orchestrator Codex proxy (#467)
 
