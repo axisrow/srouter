@@ -417,3 +417,29 @@ def test_assisted_install_foreign_listener_cancel(monkeypatch, capsys):
     assert "Не продолжайте до проверки владельца" in report
     assert "Xray не отвечает" not in report
     assert "сами выйдите" not in report
+
+
+def test_assisted_install_unidentified_listener_cancel(monkeypatch, tmp_path, capsys):
+    import install_config
+    from unittest.mock import Mock
+
+    _stub_cmd_install_internals(monkeypatch)
+    env = install_config.InstallEnv.from_env(prefix=tmp_path)
+    xray = install_config._inspect_component(
+        "xray", env, runner=lambda *args: {"timeout": True},
+        port_checker=lambda *args, **kwargs: True,
+    )
+    monkeypatch.setattr(srouter_cli, "build_plan", lambda **kw: {"components": {"xray": xray}})
+    monkeypatch.setattr(srouter_cli, "format_plan", install_config.format_plan)
+    apply = Mock()
+    monkeypatch.setattr(srouter_cli, "apply_install", apply)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+
+    assert srouter.main(["install"]) == 1
+    apply.assert_not_called()
+    report = capsys.readouterr().out
+    assert "xray: UNKNOWN" in report
+    assert "Владелец 127.0.0.1:10808 не установлен" in report
+    assert "Не продолжайте до проверки владельца" in report
+    assert "Оставьте системный SOCKS без изменений" in report
+    assert "Xray не отвечает" not in report
