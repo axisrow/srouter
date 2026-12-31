@@ -46,9 +46,19 @@ _DICT_MARKER = "<dictionary>"
 def _parse_scutil_dict(text):
     """`Ключ : значение` -> dict[str, str]. Значения с ':' внутри (URL) не режем."""
     out = {}
+    # Chromium читает ключи корневого словаря SCDynamicStoreCopyProxies.
+    # Вложенные настройки интерфейсов (__SCOPED__) не описывают общий SOCKS.
+    depth = 0
     for line in (text or "").splitlines():
+        line = line.strip()
+        if line == "}":
+            depth -= 1
+            continue
         key, sep, value = line.partition(" : ")
-        if not sep:
+        if (value.strip() if sep else line) in ("<dictionary> {", "<array> {"):
+            depth += 1
+            continue
+        if depth != 1 or not sep:
             continue
         key = key.strip()
         if key:
