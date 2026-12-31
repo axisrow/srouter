@@ -403,7 +403,32 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
             f"{path_note}\n"
             f"{codex_iso_note}\n"
             f"{claude_note}\n"
+            "Если чат идёт через ChatGPT, ассистент не должен закрывать его или запускать скрипт перезапуска.\n"
+            "Для применения новых параметров сохраните итог и шаги отката. Если обёртка установлена, "
+            "сами выйдите из ChatGPT (⌘Q) и запустите ~/bin/codex-app-proxy.\n"
+            "Автовозврат не гарантирован. После возврата проверьте srouter doctor и маршрут запроса приложения.\n"
             f"Дашборд: http://127.0.0.1:8787  (srouter status — проверить)")
+
+
+def _runtime_ready(env):
+    import shutil
+    import subprocess
+    import install_runtime
+
+    python = getattr(env, "python_bin", sys.executable)
+    try:
+        # Keep the venv symlink intact. launchd cannot rely on the shell PATH.
+        env.python_bin = os.path.abspath(shutil.which(python) or python)
+        result = subprocess.run([env.python_bin, "-I", install_runtime.__file__],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            return True
+        reason = result.stderr.strip() or f"exit {result.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc)
+    print(f"install: {python}: {reason}. Нужны Python 3.11+ и flask. "
+          "Создайте venv по README и укажите --python .venv/bin/python", file=sys.stderr)
+    return False
 
 
 def cmd_install(args) -> int:
@@ -415,6 +440,9 @@ def cmd_install(args) -> int:
     """
     env = _env_from_args(args)
     runner = make_privileged_runner(run)
+
+    if not _runtime_ready(env):
+        return 2
 
     # 1) Discovery (ничего не пишет).
     try:
@@ -574,13 +602,17 @@ def _print_node_repl_status(report, processes):
         print(f"  процессы: снимок неполный ({processes['error'] or 'частичный снимок'})")
     for title, group in (("нативный MCP", "native"), ("дочерний JS", "js")):
         if not processes[group]:
-            print(f"  процессы · {title}: не запущены")
+            state_text = "неизвестно" if processes["error"] or processes["partial"] else "не запущены"
+            print(f"  процессы · {title}: {state_text}")
         for row in processes[group]:
-            print(f"  процессы · {title} PID {row['pid']}: env {', '.join(row['proxy']) or 'без прокси-переменных'};"
-                  f" {'NODE_USE_ENV_PROXY=1' if row['node_env_proxy'] else 'NODE_USE_ENV_PROXY не задан'};"
-                  f" сокеты: {', '.join(row['sockets']) or 'нет'}")
+            env = "неизвестно"
+            if row["node_env_proxy"] is not None:
+                flag = "NODE_USE_ENV_PROXY=1" if row["node_env_proxy"] else "NODE_USE_ENV_PROXY не задан"
+                env = f"{', '.join(row['proxy']) or 'без прокси-переменных'}; {flag}"
+            empty = "неизвестно" if processes["error"] or processes["partial"] else "нет"
+            print(f"  процессы · {title} PID {row['pid']}: env {env}; сокеты: {', '.join(row['sockets']) or empty}")
     if state == "managed-on":
-        print("  ничего делать не нужно; после обновления или перезапуска Codex проверь снова: "
+        print("  после обновления или перезапуска Codex проверь снова: "
               "srouter node-repl-proxy status")
     elif state != "unknown":
         if report["server"] is False:
@@ -605,7 +637,12 @@ def cmd_node_repl_proxy(args) -> int:
     action = getattr(args, "node_repl_action", "status")
     if action == "status":
         report = node_repl_proxy.status(**paths)
-        _print_node_repl_status(report, node_repl_proxy.live())
+        import proxy_routes
+        snapshot = proxy_routes.snapshot()
+        _print_node_repl_status(report, node_repl_proxy.live(snapshot))
+        check = node_repl_proxy.helper_check(snapshot, report)
+        if check:
+            print("  нативный MCP · " + check["detail"])
         return {"managed-on": 0, "unknown": 2}.get(report["state"], 1)
     if action == "restore":
         result = node_repl_proxy.restore(force=bool(getattr(args, "force", False)), **paths)
@@ -1208,7 +1245,7 @@ def cmd_proxy_policy(args) -> int:
         snap = proxy_routes.snapshot()
         report["observed"] = proxy_policy.observed(snap)
         report["observation_error"] = snap.error
-        report["partial"] = bool(snap.partial)
+        report["partial"] = snap.partial or any(p.get("role_unconfirmed") for p in snap.processes.values())
         report["roles_confirmed"] = bool(snap.roles_confirmed)
         observation_error = snap.error
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1217,17 +1254,26 @@ def cmd_proxy_policy(args) -> int:
 
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
+    if getattr(args, "cached", False):
+        event = health.cached_health_transition()
+        print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
+        return 0 if event["status"] == "ok" else 1
     state = getattr(args, "state", None)
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
     if getattr(args, "json", False):
-        # Не экспортируем сырые stderr curl, окружение и снимки процессов.
-        fields = ("id", "name", "ok", "info", "detail")
-        print(json.dumps({"status": result["status"], "checks": [
-            {key: c[key] for key in fields if key in c} for c in result["checks"]
-        ]}, ensure_ascii=False))
-    else:
-        health._print_report(result)
-        health._print_degradation_legend()
+        event = health.health_transition(result, time.time())
+        # Не экспортируем произвольные сообщения проб, окружение и снимки процессов.
+        checks = []
+        for check in result["checks"]:
+            row = {key: check[key] for key in ("id", "name", "ok", "info") if key in check}
+            if "detail" in check and (check.get("id") in ("service", "production", "diagnostic")
+                                      or check["name"].startswith(("DNS ", "dashboard ("))):
+                row["detail"] = check["detail"]
+            checks.append(row)
+        print(json.dumps(dict(event, source="doctor", checks=checks), sort_keys=True, ensure_ascii=False))
+        return 0 if event["status"] == "ok" else 1
+    health._print_report(result)
+    health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
 
 
@@ -2115,6 +2161,7 @@ def build_parser() -> argparse.ArgumentParser:
         add_env_flags(p)
         if name == "doctor":
             p.add_argument("--json", action="store_true", help="Вывести статус и проверки как JSON.")
+            p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "

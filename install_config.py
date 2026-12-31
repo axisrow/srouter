@@ -516,6 +516,9 @@ def format_plan(plan):
         f"- state: {plan.get('state_path')}",
         f"- Homebrew: {'ok' if plan.get('homebrew', {}).get('available') else 'missing'} ({BREW})",
         "- apply запишет секции local-state: " + ", ".join(plan.get("state_sections_to_write", [])),
+        "- Стандартная установка настраивает службы, DNS, автозапуск и отдельные приложения.",
+        "- Туннель используется по правилам маршрутизации. При конфликте с VPN или ручным прокси отмените установку.",
+        "- Если от службы зависит текущая сессия ассистента, отложите её перезапуск и установку.",
         "- root/system действия: brew services restart dnsmasq; networksetup DNS для найденного Wi-Fi",
         "- backup при overwrite: <config>" + plan.get("backup_suffix", ""),
         "",
@@ -530,6 +533,13 @@ def format_plan(plan):
             f"managed={item.get('config_managed')}; service={item.get('service')}; "
             f"port_owner={item.get('port_owner') or '-'}"
         )
+        if name == "xray":
+            if "foreign_port" in (item.get("conflicts") or []):
+                lines.append("  Не продолжайте до проверки владельца порта Xray. Не запускайте второй процесс.")
+            elif item.get("listening") is False:
+                port = item.get("port", PORTS["xray"][1])
+                lines.append(f"  Xray не отвечает на 127.0.0.1:{port}. Проверьте конфиг и план srouter install.")
+                lines.append("  Оставьте системный SOCKS без изменений до проверки владельца и маршрута. Начните с srouter doctor.")
         if item.get("conflicts"):
             # #416: авто-конфликты идут дефолтным путём (backup → перегенерация → рестарт) под общее
             # y/N; остальное (non_brew_binary) — только явным флагом, интерактивного квиза больше нет.
