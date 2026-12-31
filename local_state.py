@@ -277,16 +277,16 @@ def state_path(path=None):
     return Path(path) if path else _DEFAULT_PATH
 
 
-def load_state_checked(path=None) -> "Tuple[Dict[str, Any], bool]":
+def load_state_checked(path=None, *, object_pairs_hook=None) -> "Tuple[Dict[str, Any], bool]":
     """Загрузить state и вернуть (state, readable) для мутирующих операций.
 
     readable=False означает: файл существует, но его нельзя безопасно
     перезаписывать без явного backup/решения вызывающего кода.
     """
-    return _load_state_checked(path)
+    return _load_state_checked(path, object_pairs_hook=object_pairs_hook)
 
 
-def _load_state_checked(path=None) -> "Tuple[Dict[str, Any], bool]":
+def _load_state_checked(path=None, *, object_pairs_hook=None) -> "Tuple[Dict[str, Any], bool]":
     """Загрузить state и отличить missing file от битого existing file.
 
     readable=False значит: файл был найден, но его нельзя безопасно перезаписывать мутатором.
@@ -294,7 +294,7 @@ def _load_state_checked(path=None) -> "Tuple[Dict[str, Any], bool]":
     p = Path(path) if path else _DEFAULT_PATH
     try:
         with open(p, "r", encoding="utf-8") as f:
-            data = json.load(f)
+            data = json.load(f, object_pairs_hook=object_pairs_hook)
     except FileNotFoundError:
         return _copy_default(), True
     except (OSError, ValueError):
