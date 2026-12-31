@@ -692,7 +692,7 @@ def live(snapshot=None) -> dict:
 
 
 def helper_check(snapshot, report):
-    """Сравниваем только видимые адреса и флаг Node. Сокеты и JS — отдельные наблюдения.
+    """Сравниваем видимые адреса, исключения loopback и флаг Node. Сокеты и JS — отдельные наблюдения.
 
     Определённый вердикт «требуется перезапуск» (и деградация health) — только при managed-on:
     сохранённая секция верна, а живой helper её не содержит. При absent (после rollback или
@@ -708,7 +708,7 @@ def helper_check(snapshot, report):
             verdict = "окружение неизвестно"
         elif state != _contract.MANAGED_ON:
             verdict = "перезапуск не поможет — сначала `srouter node-repl-proxy restore`"
-        elif not proc["node_env_proxy"] or any(
+        elif not proc["node_env_proxy"] or proc.get("node_loopback_only") is False or any(
             proc["settings"].get(key) != proxy_routes.safe_proxy(
                 report["socks"] if key.lower() == "all_proxy" else report["proxy"])
             for key in KEYS if key not in NO_PROXY_KEYS and key != "NODE_USE_ENV_PROXY"

@@ -669,7 +669,13 @@ def test_cli_uses_codex_home_and_refuses_when_server_is_missing(tmp_path, monkey
     assert (home / "config.toml").read_text() == HEAD + TAIL
 
 
-def test_idle_helpers_after_restore(profile, monkeypatch, capsys):
+@pytest.mark.parametrize("old_env", [
+    {},
+    {**MANAGED, "NO_PROXY": "*"},
+    {**MANAGED, "no_proxy": "internal.example"},
+    {key: value for key, value in MANAGED.items() if key != "no_proxy"},
+], ids=["empty", "wildcard", "foreign", "missing"])
+def test_idle_helpers_after_restore(profile, monkeypatch, capsys, old_env):
     import health
     from test_health import _all_up_monkey
 
@@ -679,22 +685,26 @@ def test_idle_helpers_after_restore(profile, monkeypatch, capsys):
     original = profile.config.read_bytes()
     tool = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
     old = f"100 1 {tool}\n"
-    _sample(monkeypatch, "", old, f"100 {tool} HOME=/tmp\n")
+    old_args = f"100 {tool} HOME=/tmp " + " ".join(f"{k}={v}" for k, v in old_env.items()) + "\n"
+    _sample(monkeypatch, "", old, old_args)
     assert command("restore") == 0
     saved = profile.config.read_bytes()
     env = " ".join(f"{key}={value}" for key, value in MANAGED.items())
     _sample(monkeypatch, "", old + f"101 1 {tool}\n102 1 {tool}\n",
-            f"100 {tool} HOME=/tmp\n101 {tool} {env}\n")
+            old_args + f"101 {tool} {env}\n")
+    assert "internal.example" not in repr(proxy_routes.snapshot().processes)
     assert command("status") == 0  # rc по-прежнему описывает сохранённую секцию
     out = capsys.readouterr().out
     assert "managed-on" in out and "ничего делать не нужно" not in out
+    assert "internal.example" not in out
     assert "PID 100: требуется перезапуск" in out and "PID 101: прокси настроен" in out
     assert "PID 102: окружение неизвестно" in out and "маршрут не подтверждён" in out
     report = health.check_all()
     check = next(c for c in report["checks"] if c["name"] == "node_repl MCP")
     monkeypatch.setattr(health, "check_all", lambda **kwargs: report)
     assert srouter_cli.main(["doctor"]) == 1
-    assert "PID 100: требуется перезапуск" in capsys.readouterr().out
+    doctor = capsys.readouterr().out
+    assert "PID 100: требуется перезапуск" in doctor and "internal.example" not in doctor
     assert not check["ok"] and not check.get("info") and "PID 100: требуется перезапуск" in check["detail"]
     assert profile.config.read_bytes() == saved and len(backups(profile)) == 1
     assert command("rollback") == 0 and profile.config.read_bytes() == original
