@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import replace
@@ -2520,5 +2522,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
+    if args.func is cmd_routing and args.routing_subcommand != "list":
+        # #539: отдельная сессия владеет всей транзакцией, включая flock и rollback.
+        # Не используем subprocess.run: при KeyboardInterrupt он убивает дочерний процесс.
+        try:
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                with subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), *argv],
+                    start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                ) as worker:
+                    rc = worker.wait()
+                for source, target in ((out, sys.stdout), (err, sys.stderr)):
+                    source.seek(0)
+                    target.write(source.read().decode(errors="replace"))
+                return rc
+        except OSError as exc:
+            print(f"routing: ошибка процесса применения: {exc}", file=sys.stderr)
+            return 2
     return args.func(args)
+
+
+if __name__ == "__main__":
+    # Внутренний запуск по пути модуля. Обычная точка входа — srouter.py / srouter:main.
+    args = build_parser().parse_args()
+    if args.func is not cmd_routing or os.getsid(0) != os.getpid():
+        raise SystemExit("routing: требуется отдельная сессия")
+    raise SystemExit(cmd_routing(args))
