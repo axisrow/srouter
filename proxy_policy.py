@@ -165,8 +165,17 @@ class Policy:
         return verdict
 
 
+def _policy_object(pairs):
+    # Ни одно поле политики не допускает null. Не даём последнему значению
+    # повторного ключа подменить клиента, список правил или всю секцию.
+    result = {}
+    for key, value in pairs:
+        result[key] = None if key in result else value
+    return result
+
+
 def load(path=None):
-    state, readable = local_state.load_state_checked(path)
+    state, readable = local_state.load_state_checked(path, object_pairs_hook=_policy_object)
     if not readable:
         return Policy("unreadable", error="state")
     section = state.get("proxy_policy")

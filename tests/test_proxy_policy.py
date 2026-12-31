@@ -66,6 +66,20 @@ def test_one_invalid_grant_invalidates_all(tmp_path, field, value):
     assert not policy.rules
 
 
+@pytest.mark.parametrize("duplicate", ["proxy_policy", "rules", "client"])
+def test_duplicate_json_keys_close_the_entire_policy(tmp_path, capsys, duplicate):
+    state = _state(tmp_path, [GRANT, dict(GRANT, client="chromium")])
+    # json.dumps не умеет записывать повторные ключи. Оставляем валидное значение последним.
+    key = f'"{duplicate}":'
+    payload = state.read_text().replace(key, f'{key} null, {key}', 1)
+    state.write_text(payload)
+    assert srouter_cli.main(["proxy-policy", "check", "--state", str(state)]) == 1
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["status"] == "invalid" and summary["rule_count"] == 0
+    assert proxy_policy.load(state).decide(**dict(GRANT, client="chromium"))["decision"] == "deny"
+    assert state.read_text() == payload
+
+
 def test_unreadable_empty_or_unsupported_policy_is_closed(tmp_path):
     state = tmp_path / "policy.json"
     for payload in (None, "{", "{}", "[]", '{"proxy_policy":null}',
