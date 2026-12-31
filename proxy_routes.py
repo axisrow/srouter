@@ -357,6 +357,15 @@ class Snapshot:
                 if process["client"] == "tools":
                     # node_repl и его node-потомки читают прокси окружения только с этим флагом (#492).
                     process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
+                    if process["component"] == "node_repl":
+                        import codex_wrappers
+
+                        # В снимок не передаём частные адреса из исключений (#518).
+                        exclusions = dict(re.findall(r"(?:^|\s)(NO_PROXY|no_proxy)=(\S*)", values))
+                        process["node_loopback_only"] = all(
+                            exclusions.get(key) == codex_wrappers.CODEX_NO_PROXY_LOOPBACK
+                            for key in ("NO_PROXY", "no_proxy")
+                        )
                 if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)
