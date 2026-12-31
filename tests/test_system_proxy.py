@@ -121,3 +121,22 @@ def test_module_is_read_only_no_write_api():
     """Осознанное решение плана: системный прокси НЕ пишем."""
     assert not hasattr(system_proxy, "enable")
     assert not hasattr(system_proxy, "disable")
+
+
+def test_scoped_proxy_does_not_override_global_fields():
+    snapshot = """<dictionary> {
+  SOCKSEnable : 1
+  SOCKSProxy : 127.0.0.1
+  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      SOCKSEnable : 0
+      SOCKSProxy : other.example.com
+    }
+  }
+  ExceptionsList : <array> {
+    0 : localhost
+  }
+  SOCKSPort : 10808
+}"""
+    st = system_proxy.status(runner=_fake_run(snapshot))
+    assert st["socks"] == {"enabled": True, "server": "127.0.0.1", "port": 10808}

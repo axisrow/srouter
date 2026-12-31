@@ -1086,6 +1086,15 @@ def test_vpn_effective_socks_note_only_in_doctor(monkeypatch, offline_proxy_audi
 # Живой захват `scutil --proxy` при ipsec0 в default route (2026-12-17, #470): ключей SOCKS нет.
 SNAPSHOT_NO_SOCKS = "  FTPPassive : 1"
 
+# Синтетический снимок: SOCKS есть у en0, но отсутствует на верхнем уровне.
+SNAPSHOT_SCOPED_ONLY = """  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      SOCKSEnable : 1
+      SOCKSProxy : 127.0.0.1
+      SOCKSPort : 10808
+    }
+  }"""
+
 
 @pytest.mark.parametrize("seeded, snapshot, exit_code, advisory", [
     (("Wi-Fi", "HitVPN", "fastvpn"),
@@ -1093,9 +1102,10 @@ SNAPSHOT_NO_SOCKS = "  FTPPassive : 1"
     (("Wi-Fi",), "  SOCKSEnable : 1\n  SOCKSProxy : 127.0.0.1\n  SOCKSPort : 10808", 1, False),
     ((), SNAPSHOT_NO_SOCKS, 1, False),
     (("Wi-Fi", "HitVPN", "fastvpn"), SNAPSHOT_NO_SOCKS, 0, True),
+    (("Wi-Fi", "HitVPN", "fastvpn"), SNAPSHOT_SCOPED_ONLY, 0, True),
     (("Wi-Fi", "HitVPN", "fastvpn"), None, 0, True),
 ], ids=["all-seeded-snapshot-confirms-xray", "partial-seed-snapshot-alive",
-        "no-seed-snapshot-empty", "snapshot-empty", "scutil-unavailable"])
+        "no-seed-snapshot-empty", "snapshot-empty", "scoped-only", "scutil-unavailable"])
 def test_vpn_socks_note_is_advisory_at_entry_points(monkeypatch, capsys, offline_proxy_audit,
                                                     seeded, snapshot, exit_code, advisory):
     """Живые состояния не деградируют (#470): подсказка не меняет exit code `system-proxy
@@ -1116,6 +1126,8 @@ def test_vpn_socks_note_is_advisory_at_entry_points(monkeypatch, capsys, offline
 
     note = system_proxy_control.vpn_socks_note(system_proxy_control.status(runner=vpn), runner=runner)
     assert bool(note) is advisory
+    if snapshot == SNAPSHOT_SCOPED_ONLY:
+        assert "не показывает активного SOCKS" in note and "Перезаписывать эти службы не нужно" in note
     if snapshot is None:
         assert "Не удалось" in note and "не показывает" not in note
 
