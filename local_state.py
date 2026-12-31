@@ -204,6 +204,10 @@ _DEFAULT_STATE = {
         # bulk — объёмная передача через туннель: ловит reset/stall посреди загрузки
         # (класс Forge/gh), невидимый handshake-пробам. Тот же проверенный эндпоинт,
         # что throughput_targets выше.
+        "metrics_bulk_bytes": 262144,
+        "metrics_min_mbps": 0,
+        "metrics_compare_inlets": False,
+        "metrics_compare_direct": False,
         "metrics_bulk_target": "https://speed.cloudflare.com/__down?bytes=262144",
     },
     "network": {"gateway": "", "vpn_server": "", "vpn_exit_ip": "", "channels": {}},

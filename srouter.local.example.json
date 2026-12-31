@@ -59,6 +59,10 @@
       "https://www.baidu.com/",
       "https://github.com/"
     ],
+    "metrics_bulk_bytes": 262144,
+    "metrics_min_mbps": 0,
+    "metrics_compare_inlets": false,
+    "metrics_compare_direct": false,
     "metrics_bulk_target": "https://speed.cloudflare.com/__down?bytes=262144"
   },
   "network": {
