@@ -2248,7 +2248,8 @@ def _watchdog_keeper_verdict(now, *, heartbeat_mtime, snapshot, prev,
         age_txt = f"{int(hb_age)}с" if hb_age is not None else "heartbeat-файла нет"
         reason, msg = "no-ticks", (f"Упало: watchdog — тиков нет ({age_txt} без heartbeat; "
                                    "launchd не респавнит или прогон завис)")
-    if prev.get("down_notified") or 0 < last_down_push <= now < last_down_push + cooldown_sec:
+    if (prev.get("down_notified") or prev.get("down_reserved") is True
+            or 0 < last_down_push <= now < last_down_push + cooldown_sec):
         return {"action": "down-suppressed", "msg": None, "sound": None, "reason": reason,
                 "down_notified": bool(prev.get("down_notified")), "last_down_push": last_down_push}
     return {"action": "down", "msg": msg, "sound": "Basso", "reason": reason,
@@ -2305,8 +2306,14 @@ def cmd_watchdog_keeper():
         # для doctor-чека (_watchdog_keeper_liveness_check).
         state = {"prev_run_ts": now, "prev_runs": snapshot.get("runs"),
                  "down_notified": verdict["down_notified"], "last_down_push": verdict["last_down_push"]}
-        if not _write_watchdog_state(WATCHDOG_KEEPER_STATE, dict(
-                state, down_notified=False) if verdict["msg"] else state):
+        # #509: если результат отправки потерян, не повторяем «Упало» даже после
+        # cooldown. Только свежий heartbeat снимает резерв, без парного «Восстановлено».
+        if prev.get("down_reserved") is True and verdict["action"] != "alive":
+            state["down_reserved"] = True
+        reserved = state
+        if verdict["msg"]:
+            reserved = dict(state, down_notified=False, down_reserved=verdict["action"] == "down")
+        if not _write_watchdog_state(WATCHDOG_KEEPER_STATE, reserved):
             return 1
         if verdict["msg"]:
             if _notify(verdict["msg"], verdict["sound"]) is False:
