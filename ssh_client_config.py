@@ -199,7 +199,20 @@ def system_route(interface=None):
     return "системный маршрут"
 
 
-def effective_transport(path, interface=None):
+def _proxy_failure(path):
+    """Только отказ на заданном входе nc. Отказ цели и ошибки SSH сюда не относятся."""
+    refused = {f"nc: {verb} to 127.0.0.1 port {XRAY_SOCKS_PORT} (tcp) failed: Connection refused"
+               for verb in ("connect", "connectx")}
+    try:
+        with Path(path).open(encoding="utf-8", errors="replace") as stream:
+            if any(line.strip() in refused for line in stream):
+                return "в этой попытке отказ подключения к локальному SOCKS5"
+    except (OSError, ValueError):
+        return "stderr не прочитан, доступность неизвестна"
+    return "доступность по stderr неизвестна"
+
+
+def effective_transport(path, interface=None, *, stderr_path=None):
     """Один полный снимок ssh -G. Не исполняем и не печатаем команды из него."""
     unknown = "неизвестно — нужен полный вывод ssh -G для одной цели"
     try:
@@ -225,7 +238,8 @@ def effective_transport(path, interface=None):
         return f"нет ProxyCommand/ProxyJump — {system_route(interface)}"
     managed = _managed_proxy_command(XRAY_SOCKS_PORT)
     if command in (managed, "/usr/bin/" + managed):
-        return "задан SOCKS5 srouter — доступность и выход Xray не проверены"
+        evidence = _proxy_failure(stderr_path) if stderr_path is not None else "доступность не проверена"
+        return f"задан SOCKS5 srouter — {evidence}, выход Xray не подтверждён"
     return "другой ProxyCommand — маршрут неизвестен"
 
 

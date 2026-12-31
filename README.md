@@ -734,8 +734,10 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 по одному полному сохранённому выводу `ssh -G` с флагами соответствующего запуска
 в `srouter ssh status --ssh-g FILE`. В обоих режимах можно добавить
 `--route-interface ipsec0`, если это интерфейс из `route -n get` для той же цели.
-Снимки храните локально. Команда не запускает SSH и не проверяет доступность
-SOCKS5 или фактический выход Xray. Правило порта 22 действует только внутри Xray.
+Вместе с `--ssh-g` можно передать `--ssh-stderr FILE` одной соответствующей попытки.
+Для штатного ProxyCommand распознаётся английское сообщение nc об отказе подключения
+к локальному порту SOCKS5. Снимки храните локально. Команда не запускает SSH,
+не проверяет текущую доступность SOCKS5 и не подтверждает выход Xray. Правило порта 22 действует только внутри Xray.
 
 ## Codex в Agent Orchestrator (#467)
 
@@ -1654,8 +1656,10 @@ This mode ignores the file written by `setup`. To compare terminal and AO option
 give `srouter ssh status --ssh-g FILE` one complete saved `ssh -G` output at a
 time, with the flags for the corresponding invocation. Either mode accepts
 `--route-interface ipsec0` if that was the interface from `route -n get` for the
-same target. Keep snapshots local. Status does not run SSH or verify SOCKS5
-availability or actual Xray egress. The port 22 rule only applies inside Xray.
+same target. With `--ssh-g`, optionally supply `--ssh-stderr FILE` from one matching
+attempt. For the managed ProxyCommand, status recognizes English nc connection
+refusals at the configured local SOCKS5 port. Keep snapshots local. Status does
+not run SSH or verify current SOCKS5 availability or actual Xray egress. The port 22 rule only applies inside Xray.
 
 ## Agent Orchestrator Codex proxy (#467)
 

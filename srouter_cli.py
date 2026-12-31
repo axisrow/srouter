@@ -2059,8 +2059,13 @@ def cmd_ssh_status(args):
     config = getattr(args, "config", None)
     snapshot = getattr(args, "ssh_g", None)
     interface = getattr(args, "route_interface", None)
+    stderr_path = getattr(args, "ssh_stderr", None)
+    if stderr_path is not None and snapshot is None:
+        print("--ssh-stderr требует --ssh-g", file=sys.stderr)
+        return 2
     if snapshot is not None:
-        print(f"Снимок ssh -G: {ssh_client_config.effective_transport(snapshot, interface)}")
+        detail = ssh_client_config.effective_transport(snapshot, interface, stderr_path=stderr_path)
+        print(f"Снимок ssh -G: {detail}")
         return 0
     if config == "/dev/null":
         print("ssh -F /dev/null: конфиги игнорируются. Без явного ProxyCommand или "
@@ -2481,6 +2486,8 @@ def build_parser() -> argparse.ArgumentParser:
     source = sp.add_mutually_exclusive_group()
     source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
     source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
+    sp.add_argument("--ssh-stderr", metavar="FILE",
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для проверки отказа подключения к SOCKS5.")
     sp.add_argument("--route-interface", metavar="IFACE",
                     help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)

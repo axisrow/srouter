@@ -163,3 +163,26 @@ def test_status_effective_transport(tmp_path, capsys, monkeypatch, extra, expect
     assert rc == 0 and expected in out
     assert "private.invalid" not in out
     assert ("ipsec0" in out) == ("ipsec0" in expected)
+
+
+@pytest.mark.parametrize("diagnostic,refused", [
+    ("nc: connectx to 127.0.0.1 port 10808 (tcp) failed: Connection refused", True),
+    ("nc: connect to 127.0.0.1 port 10808 (tcp) failed: Connection refused", True),
+    ("nc: connectx to 127.0.0.1 port 10809 (tcp) failed: Connection refused", False),
+    ("ssh: connect to host private.invalid port 22: Connection refused", False),
+    ("user@private.invalid: Permission denied (publickey).", False),
+])
+def test_status_explicit_ao_proxy_refusal(tmp_path, capsys, diagnostic, refused):
+    snapshot = tmp_path / "ao-effective"
+    snapshot.write_text("host private.invalid\nhostname private.invalid\nport 22\n"
+                        "proxycommand /usr/bin/nc -x 127.0.0.1:10808 -X 5 %h %p\n")
+    stderr = tmp_path / "ao-stderr"
+    stderr.write_text(f"private.invalid\n{diagnostic}\n")
+    rc = srouter.main(["ssh", "status", "--ssh-g", str(snapshot), "--ssh-stderr", str(stderr),
+                       "--route-interface", "ipsec0", "--xray-config", str(tmp_path / "absent")])
+    captured = capsys.readouterr()
+    assert rc == 0 and "задан SOCKS5 srouter" in captured.out
+    assert ("отказ подключения к локальному SOCKS5" in captured.out) == refused
+    assert "выход Xray не подтверждён" in captured.out
+    for sensitive in ("private.invalid", "/usr/bin/nc", "ipsec0", diagnostic):
+        assert sensitive not in captured.out + captured.err
