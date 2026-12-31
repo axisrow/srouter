@@ -215,6 +215,24 @@ def _dns_answers(host):
             yield {"name": f"DNS {host} {rr}", "detail": detail, "ok": ok, "info": True}
 
 
+def _dns_snapshot_status(snapshot, iface):
+    if snapshot.get("timeout") or snapshot.get("rc") != 0:
+        return "нет данных"
+    default, _, scoped = (snapshot.get("out") or "").partition("DNS configuration (for scoped queries)")
+    scoped = scoped.partition("DNS configuration (")[0]
+    primary = re.split(r"(?m)^resolver #\d+", default)[1:2]
+    active = [block for block in re.split(r"(?m)^resolver #\d+", scoped)[1:]
+              if f"({iface})" in block]
+    if primary and "if_index" in primary[0] and f"({iface})" not in primary[0]:
+        return "дрейф"
+    groups = [re.findall(r"nameserver\[\d+\]\s*:\s*(\S+)", block) for block in primary + active]
+    if any(group and group != ["127.0.0.1"] for group in groups):
+        return "дрейф"
+    if not primary or not active or not all(groups):
+        return "нет данных"
+    return "127.0.0.1"
+
+
 def _dns_checks(leases, entries):
     import install_config
     import system_proxy_control
@@ -228,20 +246,13 @@ def _dns_checks(leases, entries):
         return
     configured = install_config._read_dns_servers(service, sys_probe.run)
     snapshot = sys_probe.run(["/usr/sbin/scutil", "--dns"], timeout=4)
-    text = "" if snapshot.get("timeout") or snapshot.get("rc") else snapshot.get("out") or ""
-    blocks = re.split(r"(?m)^resolver #\d+", text)[1:]
-    selected = [block for index, block in enumerate(blocks)
-                if index == 0 or f"({iface})" in block]
-    servers = [re.findall(r"nameserver\[\d+\]\s*:\s*(\S+)", block) for block in selected]
-    effective = bool(servers) and all(group == ["127.0.0.1"] for group in servers)
-    if blocks and "if_index" in blocks[0] and f"({iface})" not in blocks[0]:
-        effective = False
+    status = _dns_snapshot_status(snapshot, iface)
     setting = ("неизвестно" if configured is None else "DHCP" if not configured
                else "локально" if configured == ["127.0.0.1"] else "другой DNS")
     yield {"name": f"DNS macOS {service} ({iface})", "info": True,
-           "ok": configured == ["127.0.0.1"] and effective,
-           "detail": f"настройка {setting}, default/scoped " +
-                     ("127.0.0.1" if effective else "дрейф или нет данных — см. docs/doctor-paths.md")}
+           "ok": configured == ["127.0.0.1"] and status == "127.0.0.1",
+           "detail": f"настройка {setting}, default/scoped {status}" +
+                     ("" if status == "127.0.0.1" else " — см. docs/doctor-paths.md")}
     hosts = [entry.partition(":")[2] for entry in entries if isinstance(entry, str)
              and re.fullmatch(r"(?:domain|full):[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}", entry)]
     for host in list(dict.fromkeys(hosts))[:2] or ["api.anthropic.com"]:

@@ -121,6 +121,11 @@ def test_two_inlets(monkeypatch, doctor, tmp_path, required, actual, rc):
         doctor({"routing": {"active": ["domain:primary.test"], "outbound": "up"}}, 1)
 
 
+_DEFAULT = "resolver #1\nnameserver[0] : 127.0.0.1\n"
+_SCOPED = "DNS configuration (for scoped queries)\n"
+_WIFI = "resolver #1\nif_index : 4 (en0)\nnameserver[0] : 127.0.0.1\n"
+
+
 @pytest.mark.parametrize("iface,server,ok", [("en0", "127.0.0.1", True), ("en0", "192.0.2.1", False),
                                              ("en1", "127.0.0.1", False)])
 def test_dns(monkeypatch, doctor, iface, server, ok):
@@ -133,7 +138,7 @@ def test_dns(monkeypatch, doctor, iface, server, ok):
         elif "-getdnsservers" in cmd:
             out = "127.0.0.1"
         elif "--dns" in cmd:
-            out = "resolver #1\nnameserver[0] : 127.0.0.1\nresolver #1\nif_index : 4 (en0)\nnameserver[0] : " + server
+            out = _DEFAULT + _SCOPED + _WIFI.replace("127.0.0.1", server)
         elif "-q" in cmd:
             out = "ip_address: 192.0.2.2\nipv6_address: 2001:db8::1"
         elif cmd[0].endswith("dig"):
@@ -149,6 +154,39 @@ def test_dns(monkeypatch, doctor, iface, server, ok):
     assert all(not c["ok"] and c["info"] for c in answers)
 
 
+@pytest.mark.parametrize("snapshot,expected", [
+    ({"timeout": True}, "нет данных"),
+    ({"rc": 1, "out": _DEFAULT + _SCOPED + _WIFI}, "нет данных"),
+    ({"rc": 0, "out": _DEFAULT + _SCOPED + "resolver #1\nif_index : 4 (en0)\n"}, "нет данных"),
+    ({"rc": 0, "out": _DEFAULT.replace("127.0.0.1", "192.0.2.1") + _SCOPED + _WIFI}, "дрейф"),
+    ({"rc": 0, "out": _DEFAULT}, "нет данных"),
+    ({"rc": 0, "out": _WIFI + _SCOPED + _WIFI.replace("en0", "en1")}, "нет данных"),
+    ({"rc": 0, "out": _SCOPED + _WIFI}, "нет данных"),
+    ({"rc": 0, "out": _DEFAULT + _SCOPED + _WIFI.replace("127.0.0.1", "192.0.2.1")}, "дрейф"),
+    ({"rc": 0, "out": _DEFAULT + _SCOPED + _WIFI}, "127.0.0.1"),
+])
+def test_dns_snapshot(monkeypatch, doctor, snapshot, expected):
+    monkeypatch.setattr(health_probes, "_route_default_interface", lambda: "en0")
+
+    def run(cmd, timeout):
+        if "-listnetworkserviceorder" in cmd:
+            return {"rc": 0, "out": "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)"}
+        if "-getdnsservers" in cmd:
+            return {"rc": 0, "out": "127.0.0.1"}
+        if "--dns" in cmd:
+            return snapshot
+        return {"timeout": True}
+
+    monkeypatch.setattr(sys_probe, "run", run)
+    state = {"network": {"dns_restore": {"Wi-Fi": {"servers": []}}}}
+    row = next(c for c in doctor(state) if c["name"].startswith("DNS macOS"))
+    assert row["info"] and row["ok"] == (expected == "127.0.0.1")
+    assert f"default/scoped {expected}" in row["detail"]
+    assert ("дрейф" in row["detail"]) == (expected == "дрейф")
+    assert ("нет данных" in row["detail"]) == (expected == "нет данных")
+    assert row["detail"] in doctor(state, human=True)
+
+
 def test_reconnect_dhcp_and_timeout(monkeypatch, doctor):
     monkeypatch.setattr(health_probes, "_route_default_interface", lambda: "en0")
     dhcp = False
@@ -159,7 +197,7 @@ def test_reconnect_dhcp_and_timeout(monkeypatch, doctor):
         elif "-getdnsservers" in cmd:
             out = "There aren't any DNS Servers set on Wi-Fi." if dhcp else "127.0.0.1"
         elif "--dns" in cmd:
-            out = "resolver #1\nnameserver[0] : 127.0.0.1"
+            out = _DEFAULT + _SCOPED + _WIFI
         elif "dig" in cmd[0]:
             return {"timeout": True}
         else:
