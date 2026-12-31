@@ -525,7 +525,10 @@ def format_plan(plan):
         "Компоненты:",
     ]
     for name, item in plan.get("components", {}).items():
+        unknown_owner = name == "xray" and item.get("listening") and not item.get("port_owner")
         conflict = "CONFLICT" if item.get("conflict") else "ok"
+        if unknown_owner and not item.get("conflict"):
+            conflict = "UNKNOWN"
         if item.get("protected"):
             conflict = "PROTECTED"
         lines.append(
@@ -534,10 +537,12 @@ def format_plan(plan):
             f"port_owner={item.get('port_owner') or '-'}"
         )
         if name == "xray":
-            if "foreign_port" in (item.get("conflicts") or []):
+            port = item.get("port", PORTS["xray"][1])
+            if unknown_owner:
+                lines.append(f"  Владелец 127.0.0.1:{port} не установлен. Оставьте системный SOCKS без изменений.")
+            if unknown_owner or "foreign_port" in (item.get("conflicts") or []):
                 lines.append("  Не продолжайте до проверки владельца порта Xray. Не запускайте второй процесс.")
             elif item.get("listening") is False:
-                port = item.get("port", PORTS["xray"][1])
                 lines.append(f"  Xray не отвечает на 127.0.0.1:{port}. Проверьте конфиг и план srouter install.")
                 lines.append("  Оставьте системный SOCKS без изменений до проверки владельца и маршрута. Начните с srouter doctor.")
         if item.get("conflicts"):
