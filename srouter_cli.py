@@ -2537,6 +2537,9 @@ def main(argv=None) -> int:
                 for source, target in ((out, sys.stdout), (err, sys.stderr)):
                     source.seek(0)
                     target.write(source.read().decode(errors="replace"))
+                if rc < 0:
+                    print("routing: процесс применения прерван, проверьте srouter doctor", file=sys.stderr)
+                    return 2
                 return rc
         except OSError as exc:
             print(f"routing: ошибка процесса применения: {exc}", file=sys.stderr)
