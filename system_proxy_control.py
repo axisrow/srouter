@@ -274,6 +274,9 @@ def _read_socks(service, runner):
         key, sep, value = line.partition(":")
         if sep:
             fields[key.strip()] = value.strip()
+    # Server — только хост. Не передаём userinfo в status, лог или backup (#507).
+    if "@" in fields.get("Server", ""):
+        return None
     return {
         "enabled": fields.get("Enabled", "No").strip().lower() == "yes",
         "server": fields.get("Server", ""),
@@ -309,7 +312,7 @@ def status(*, runner=sys_probe.run):
         if socks is None:
             return {"status": "unknown", "interface": iface, "service": service, "socks": None,
                     "target": False,
-                    "detail": f"networksetup -getsocksfirewallproxy {service} не отвечает"}
+                    "detail": f"не удалось прочитать SOCKS: networksetup -getsocksfirewallproxy {service}"}
         per_service.append({"service": service, "socks": socks})
     is_target = all(e["socks"]["enabled"] and _is_target_endpoint(e["socks"])
                     for e in per_service)
@@ -740,6 +743,10 @@ def _restore_one(path, leases, service, runner):
         return {"ok": False, "err": f"{service}: lease исчез (конкурентное изменение?)"}
     phase = lease.get("phase")
     previous = dict(lease.get("previous") or {})
+
+    # Старый backup мог содержать userinfo. Не переносим его в аргументы networksetup.
+    if "@" in str(previous.get("server", "")):
+        return {"ok": False, "err": f"{service}: недопустимый адрес SOCKS в резервной копии"}
 
     current = _read_socks(service, runner)
     if current is None:
