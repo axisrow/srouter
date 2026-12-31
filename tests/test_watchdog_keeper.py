@@ -384,3 +384,36 @@ def test_keeper_plist_template_renders():
     assert "<integer>300</integer>" in out
     assert "RunAtLoad" in out
     assert "<key>KeepAlive</key>" not in out
+
+
+def test_keeper_lost_delivery_result_survives_cooldown(monkeypatch, tmp_path):
+    """После потери результата не дублируем «Упало» и не обещаем восстановление."""
+    pushes = _mock_keeper_world(monkeypatch, tmp_path, snapshot=_snap(loaded=False),
+                                notify_log=None)
+    health.WATCHDOG_PLIST.touch()
+    now = 5000.0
+    monkeypatch.setattr(health.time, "time", lambda: now)
+    monkeypatch.setattr(health, "_keeper_cooldown_sec", lambda: 900)
+    assert health.main(["watchdog-keeper"]) == 0  # baseline
+    write = health._write_watchdog_state
+
+    def lose_result(path, state):
+        return False if state["down_notified"] else write(path, state)
+
+    now += 300
+    with monkeypatch.context() as patch:
+        patch.setattr(health, "_write_watchdog_state", lose_result)
+        assert health.main(["watchdog-keeper"]) == 1
+    for _ in range(4):
+        now += 300
+        assert health.main(["watchdog-keeper"]) == 1
+    assert [sound for _, sound in pushes] == ["Basso"]
+
+    health.WATCHDOG_STATE.touch()
+    os.utime(health.WATCHDOG_STATE, (now, now))
+    assert health.main(["watchdog-keeper"]) == 0
+    assert len(pushes) == 1
+    health.WATCHDOG_STATE.unlink()
+    now += 300
+    assert health.main(["watchdog-keeper"]) == 1
+    assert [sound for _, sound in pushes] == ["Basso", "Basso"]
