@@ -206,6 +206,33 @@ def _sp_section(path):
     return local_state.load_state(path)["runtime"]["system_proxy"]
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_socks_userinfo_never_reaches_status_or_repair(tmp_path, monkeypatch, capsys, caplog, enabled):
+    import srouter_cli
+
+    runner = ProxyRunner(enabled=enabled, server="socks5://owner:synthetic-token@proxy.example")
+    monkeypatch.setattr(srouter_cli, "make_privileged_runner", lambda run: runner)
+    assert srouter_cli.cmd_system_proxy(_args(tmp_path, "status")) == 1
+    result = system_proxy_control.repair(path=tmp_path / "state.json", runner=runner)
+    output = capsys.readouterr()
+    assert "synthetic-token" not in output.out + output.err + caplog.text + repr(result)
+    assert not result["ok"]
+    assert not runner.mutations()
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_restore_refuses_old_socks_userinfo_before_building_argv(tmp_path, monkeypatch):
+    runner = ProxyRunner(enabled=True)
+    previous = dict(CORP_PREVIOUS, server="owner:synthetic-token@proxy.example")
+    leases = {"Wi-Fi": {"phase": "active", "service": "Wi-Fi", "previous": previous}}
+    monkeypatch.setattr(system_proxy_control, "_load_leases", lambda path: leases)
+    result = system_proxy_control.restore(path=tmp_path / "state.json", runner=runner)
+    assert not result["ok"]
+    assert not runner.mutations()
+    assert "synthetic-token" not in repr(result)
+    assert leases["Wi-Fi"]["phase"] == "active"
+
+
 class MultiServiceRunner:
     """Два network service с независимым SOCKS-состоянием (находка 3, сценарий B:
     Wi-Fi <-> Ethernet между вызовами repair). Активный интерфейс переключается на лету."""
