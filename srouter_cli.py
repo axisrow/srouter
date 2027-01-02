@@ -1272,7 +1272,15 @@ def cmd_doctor(args) -> int:
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
     if getattr(args, "json", False):
         event = health.health_transition(result, time.time())
-        print(json.dumps(dict(event, source="doctor"), sort_keys=True))
+        # Не экспортируем произвольные сообщения проб, окружение и снимки процессов.
+        checks = []
+        for check in result["checks"]:
+            row = {key: check[key] for key in ("id", "name", "ok", "info") if key in check}
+            if "detail" in check and (check.get("id") in ("service", "production", "diagnostic")
+                                      or check["name"].startswith(("DNS ", "dashboard ("))):
+                row["detail"] = check["detail"]
+            checks.append(row)
+        print(json.dumps(dict(event, source="doctor", checks=checks), sort_keys=True, ensure_ascii=False))
         return 0 if event["status"] == "ok" else 1
     health._print_report(result)
     health._print_degradation_legend()
@@ -2193,7 +2201,7 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text)
         add_env_flags(p)
         if name == "doctor":
-            p.add_argument("--json", action="store_true", help="Краткий JSON без адресов и настроек.")
+            p.add_argument("--json", action="store_true", help="Вывести статус и проверки как JSON.")
             p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
             p.add_argument("--browsers", nargs="?", const="", metavar="JSON",
                            help="Только снимок Chromium и WebKit, дополнительно файл замеров из README.")

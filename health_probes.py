@@ -744,8 +744,7 @@ def _tunnel_target_up(url, head=False, via_proxy=True):
     if head:
         cmd.append("-I")
     if via_proxy:
-        cmd.append("-x")
-        cmd.append(_PROXY)
+        cmd.extend(["--noproxy", "", "-x", _PROXY])
     cmd += ["--connect-timeout", "4", "--max-time", "8",
             "-w", _TIMING_WRITE_FORMAT, url]
     if via_proxy:
