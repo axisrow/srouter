@@ -198,6 +198,10 @@ def _admin_run(shell_cmd):
 
     shell_cmd обязан быть собран ТОЛЬКО из констант и validated значений.
     """
+    import privileged_ops
+    session = privileged_ops.terminal_admin.get()
+    if session is not None:
+        return _isolate_result(session(["/bin/sh", "-c", shell_cmd], _TIMEOUT_SEC))
     applescript = f'do shell script "{_applescript_text(shell_cmd)}" with administrator privileges'
     return _isolate_result(sys_probe.run([OSASCRIPT, "-e", applescript], timeout=_TIMEOUT_SEC))
 

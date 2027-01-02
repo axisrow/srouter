@@ -485,6 +485,11 @@ def cmd_install(args) -> int:
         print("install отменён.")
         return 1
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_install(args, env, choices, runner), execute=run)
+
+
+def _apply_confirmed_install(args, env, choices, runner):
     # record-режим истории install_restore — из PRE-apply state (после apply сам этап уже
     # создал бы install_files, и legacy-различие стёрлось бы; см. should_record_install_files).
     record = should_record_install_files(env)
@@ -703,15 +708,18 @@ def cmd_uninstall(args, *, runner=None) -> int:
         print("uninstall отменён.")
         return 1
 
-    stopped = stop_uninstall_agents(env, runner)
-    if not stopped.get("ok"):
-        print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
-        return 2
-    try:
-        optional = _remove_optional_features(env, runner)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        optional = {"ok": False, "errors": ["Дополнительные интеграции: " + str(exc)]}
+    # The scoped ticket deliberately cannot authorize the protected helper,
+    # which requires fresh authentication. Refuse before any teardown or sudo.
+    if (getattr(runner, "terminal_auth", False) and sys.stdin.isatty()
+            and _protected_privoxy_for_uninstall(env, state_path)):
+        return _refuse_protected_uninstall()
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_uninstall(
+        args, env, state_path, runner, purge, remove_deps), execute=run)
+
+
+def _protected_privoxy_for_uninstall(env, state_path):
     protected_state = bool(state_path) and privoxy_system.state_protected(state_path)
     physical_protected = False
     if isinstance(env, InstallEnv) and state_path:
@@ -722,8 +730,30 @@ def cmd_uninstall(args, *, runner=None) -> int:
             )
         except OSError:
             pass
-    if physical_protected or protected_state:
-        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=run,
+    return physical_protected or protected_state
+
+
+def _refuse_protected_uninstall():
+    print("uninstall остановлен: сначала выполните отдельную команду srouter privoxy unprotect. "
+          "Агенты и настройки не изменены.", file=sys.stderr)
+    return 2
+
+
+def _apply_confirmed_uninstall(args, env, state_path, runner, purge, remove_deps):
+    # Recheck after authorization: protection may have appeared while waiting.
+    if privileged_ops.terminal_admin.get() is not None and _protected_privoxy_for_uninstall(env, state_path):
+        return _refuse_protected_uninstall()
+    stopped = stop_uninstall_agents(env, runner)
+    if not stopped.get("ok"):
+        print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
+        return 2
+    try:
+        optional = _remove_optional_features(env, runner)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        optional = {"ok": False, "errors": ["Дополнительные интеграции: " + str(exc)]}
+
+    if _protected_privoxy_for_uninstall(env, state_path):
+        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=runner,
                                              require_tty=not getattr(args, "yes", False))
         if not protected.get("ok"):
             print(f"uninstall остановлен: защищённый privoxy не восстановлен ({protected.get('error', 'unknown')})",
