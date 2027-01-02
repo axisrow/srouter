@@ -2095,6 +2095,13 @@ def _write_xray_config_with_probes(p, active_address, probe_address="1.1.1.1"):
     ]}), encoding="utf-8")
 
 
+def test_read_xray_active_address_prefers_flat_settings(tmp_path):
+    path = tmp_path / "config.json"
+    settings = {"address": "192.0.2.1", "vnext": [{"address": "192.0.2.2"}]}
+    _write_state(path, {"outbounds": [{"tag": "active", "settings": settings}]})
+    assert local_state.read_xray_active_address(path) == {"status": "ok", "address": "192.0.2.1"}
+
+
 def test_read_xray_vless_address_selects_active_not_probe(tmp_path):
     """FIX#1 (Codex critical 0.98): reader берёт tag=active, не первый vless (probe-out-*).
 
