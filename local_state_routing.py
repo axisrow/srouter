@@ -13,6 +13,9 @@ modify → restart → promote. Эталон read-xray: local_state_xray._read_x
 atomic-save: local_state.save_state; restart: install_lib._restart_component.
 """
 import json
+import os
+import stat
+import tempfile
 from pathlib import Path
 
 import local_state
@@ -20,6 +23,63 @@ import local_state
 ROUTING_MARKER = "_srouter_managed"  # ключ в rule (xray игнорирует неизвестные ключи — безопасно)
 ROUTING_IPS_MARKER = "_srouter_managed_ips"  # ip-only правило: матчеры одного rule — AND, не OR
 DEFAULT_ROUTING_OUTBOUND = "reality-out"
+
+
+# #539: запись намерения без содержимого config/state. При SIGKILL остаётся на диске.
+_RESTART_RECORD = "Xray restart pending. Check srouter doctor. If unloaded: brew services start xray\n"
+
+
+def _restart_record(config_path):
+    return Path(str(config_path) + ".srouter-restart")
+
+
+def _is_restart_record(record):
+    meta = record.lstat()
+    return (stat.S_ISREG(meta.st_mode) and meta.st_size == len(_RESTART_RECORD)
+            and record.read_bytes() == _RESTART_RECORD.encode())
+
+
+def _begin_restart(record):
+    # Публикуем целую запись до stop, без перезаписи чужого файла.
+    with tempfile.NamedTemporaryFile(dir=record.parent) as stream:
+        stream.write(_RESTART_RECORD.encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+        try:
+            os.link(stream.name, record)
+        except FileExistsError:
+            if not _is_restart_record(record):
+                raise
+        local_state._fsync_parent_dir(record)
+
+
+def _finish_restart(record):
+    try:
+        if _is_restart_record(record):
+            record.unlink()
+        local_state._fsync_parent_dir(record)
+    except OSError:
+        # Сбой уборки не должен запускать rollback уже работающего сервиса.
+        pass
+
+
+def routing_restart_status(config_path):
+    """Doctor не создаёт lock и не ждёт завершения apply."""
+    import fcntl
+
+    record = _restart_record(config_path)
+    try:
+        if record.is_file() and _is_restart_record(record):
+            with Path(str(config_path) + ".lock").open("rb") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return "busy"
+                if record.is_file() and _is_restart_record(record):
+                    return "pending"
+    except OSError:
+        return "unknown"
+    return None
 
 
 def routing_has_managed_marker(config_path=None):
@@ -367,8 +427,17 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
     #    start — без recovery-рестарта xray остаётся down до ручного вмешательства, превращая рутинную
     #    неудачную операцию routing add-domain в постоянный простой всего прокси, Codex round 2).
     if runner is not None and install_lib is not None:
+        record = _restart_record(config_p)
         try:
-            res = install_lib._restart_component("xray", runner, port_checker=port_checker)
+            _begin_restart(record)
+        except OSError:
+            # До stop не дошли: вернуть оба файла, не делать recovery-restart.
+            record = None
+        try:
+            if record is None:
+                res = {"rc": 1, "err": "restart_record_failed"}
+            else:
+                res = install_lib._restart_component("xray", runner, port_checker=port_checker)
         except Exception:  # noqa: BLE001 — транзакционная граница, осознанно широкий (issue #238 шаг 3)
             # _restart_component делает stop ДО start и дёргает ИНЖЕКТИРУЕМЫЙ runner напрямую, поэтому
             # тип исключения здесь не под нашим контролем (RuntimeError из runner'а — реальный кейс).
@@ -407,9 +476,12 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
                 note = "; rollback_failed_state_kept_new"
             recovery_err = ""
             try:
-                recovery = install_lib._restart_component("xray", runner, port_checker=port_checker)
-                if recovery.get("rc") != 0 or recovery.get("timeout"):
-                    recovery_err = f"; recovery_restart_failed:{recovery.get('err', 'unknown')}"
+                if record is not None:
+                    recovery = install_lib._restart_component("xray", runner, port_checker=port_checker)
+                    if recovery.get("rc") != 0 or recovery.get("timeout"):
+                        recovery_err = f"; recovery_restart_failed:{recovery.get('err', 'unknown')}"
+                    elif not note:
+                        _finish_restart(record)
             except Exception:  # noqa: BLE001 — last-resort recovery, осознанно широкий (issue #238 шаг 3)
                 # Симметрично основному restart-catch: утечка отсюда оставила бы xray down с уже
                 # откаченным config'ом и без диагностики в err. Recovery — последний шанс поднять
@@ -419,6 +491,7 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
             changed = not (config_rollback_ok and state_rollback_ok)
             return {"ok": False, "changed": changed,
                     "err": f"restart_failed:{res.get('err', 'unknown')}{note}{recovery_err}"}
+        _finish_restart(record)
 
     return {"ok": True, "changed": True, "err": ""}
 

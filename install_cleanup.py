@@ -57,6 +57,7 @@ from install_plist import (
 )
 
 import local_state
+import xray_recovery
 import install_restore
 
 
@@ -75,6 +76,7 @@ def _extra_launchagents(env):
     markers = {
         "com.srouter.watchdog": "srouter-managed-watchdog-v1",
         "com.srouter.watchdog-keeper": "srouter-managed-watchdog-keeper-v1",
+        "com.srouter.xray-recovery": "srouter-managed-xray-recovery-v1",
         "com.srouter.netprobe": "srouter-managed-netprobe-v1",
         "com.srouter.codenv": "srouter-managed-codex-env-v1",
         "com.srouter.isolate": "__SROUTER_ISOLATE_STRICT_MARKER__",
@@ -685,6 +687,8 @@ def stop_uninstall_agents(env, runner=run, *, plan=None):
     plan = plan or build_uninstall_plan(env=env)
     if not plan.get("state_readable"):
         return {"ok": False, "blocked": ["state_unreadable"], "actions": []}
+    if not xray_recovery.set_env_desired(env, False):
+        return {"ok": False, "blocked": ["xray_recovery_stop_unavailable"], "actions": []}
     actions = []
     for agent in [plan["launchagent"], *plan["extra_launchagents"]]:
         if agent.get("error"):
@@ -704,6 +708,8 @@ def apply_uninstall(env=None, *, confirmations=None, runner=run):
     plan = build_uninstall_plan(env=env)
     if not plan.get("state_readable"):
         return {"ok": False, "blocked": ["state_unreadable"], "actions": [], "plan": plan}
+    if (confirmations.get("services") or confirmations.get("configs")) and not xray_recovery.set_env_desired(env, False):
+        return {"ok": False, "blocked": ["xray_recovery_stop_unavailable"], "actions": [], "plan": plan}
 
     actions = []
     warnings = []

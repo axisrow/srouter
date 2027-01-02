@@ -238,6 +238,12 @@ def _render_generic_launchagent(env, *, template_name, label, marker, script_pat
         "__SROUTER_LOG_OUT__": str(env.log_out),
         "__SROUTER_LOG_ERR__": str(env.log_err),
     }
+    if label == "com.srouter.xray-recovery":
+        replacements.update({
+            "__SROUTER_STATE_PATH__": str(env.state_path),
+            "__SROUTER_PREFIX__": str(env.prefix),
+            "__SROUTER_LAUNCHAGENTS_DIR__": str(env.launchagent_dir),
+        })
     for key, value in replacements.items():
         template = template.replace(key, escape(str(value)))
     return template

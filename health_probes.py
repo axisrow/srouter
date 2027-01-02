@@ -346,11 +346,26 @@ def _local_proxy_up():
     problems = []
     facets = []  # #341: грани режима (info/warn), НЕ роняющие вердикт — отдельная от «зомби»
     unverified = []
+    xray_hint = "brew services restart xray"
     for name, port, label, domain in components:
         port_open = _health_facade._port_up(port)
         svc = _health_facade._service_running(label, domain)
         if not port_open:
-            # порт не слушается → КРАХ независимо от service-status (трафик не идёт).
+            if name == "xray":
+                progress = local_state_routing.routing_restart_status(_health_facade._XRAY_CONFIG_PATH)
+                if progress == "busy":
+                    problems.append("xray — выполняется routing apply")
+                    xray_hint = "дождитесь завершения routing apply"
+                    continue
+                if progress == "pending":
+                    problems.append("xray — перезапуск routing не завершён")
+                if svc == "not_running" and _health_facade._user_launchagent_plist(label).is_file():
+                    job = _health_facade._launchd_job_snapshot(label)
+                    if (not job["loaded"] and job["plist"]["exists"]
+                            and "could not find service" in job["error"].lower()):
+                        problems.append("xray выгружен из launchd, plist на диске")
+                        xray_hint = "brew services start xray"
+                        continue
             if svc == "running":
                 # launchd считает Running, но порт не слушается → bind упал под живым job'ом (крах процесса).
                 problems.append(f"{name} крах (port {port} closed, но сервис Running — bind упал)")
@@ -425,7 +440,7 @@ def _local_proxy_up():
                   if any(problem.startswith(name + " ") for problem in problems)]
         restart_hint = "; ".join(
             "srouter privoxy restart (protected-mode)" if name == "privoxy" and privoxy_system.protection_present()
-            else f"brew services restart {name}" for name in broken)
+            else xray_hint if name == "xray" else f"brew services restart {name}" for name in broken)
         if facets:
             # #341 (cycle-review): mixed-failure (например xray крах при живой brew-privoxy) —
             # facets вычислены, но не должны теряться, а restart-подсказка не должна вести к
@@ -433,6 +448,8 @@ def _local_proxy_up():
             restart_hint += f"; privoxy НЕ рестартить — {'; '.join(facets)}"
         result: dict = {"status": "down",  # разнотипные значения: str-поля + facets-список (#341)
                         "detail": f"локальный прокси упал: {'; '.join(problems)}. Restart: {restart_hint}"}
+        if xray_hint != "brew services restart xray":
+            result["xray_hint"] = xray_hint
         if facets:
             result["facets"] = facets
         return result

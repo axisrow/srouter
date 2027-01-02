@@ -532,6 +532,8 @@ def check_all(*, active_claude=False, policy_path=None):
     lp = _local_proxy_up()
     lp_check = {"name": "локальный прокси (privoxy/xray service-status)",
                 "ok": lp["status"] == "ok", "detail": lp["detail"]}
+    if lp.get("xray_hint"):
+        lp_check["xray_hint"] = lp["xray_hint"]
     if tun_ok:
         # туннель жив → сервис-статус не driver (порт-чеки выше уже валидны). Зомби при живом канале
         # — картина (например orphan на старом порту), не сбой: показываем в detail, не роняем.
@@ -1516,7 +1518,9 @@ def _print_report(result):
             else:
                 print("  • privoxy: brew services restart privoxy  (или srouter install)")
         if f"xray ({XRAY_PORT})" in failed_names:
-            print("  • xray: brew services restart xray  (или srouter install)")
+            hint = next((c["xray_hint"] for c in result["checks"] if c.get("xray_hint")),
+                        "brew services restart xray  (или srouter install)")
+            print(f"  • xray: {hint}")
         if "туннель" in failed_names:
             # #207: vendor outage (оба вендора 5xx, канал/узел/VPS живы) → совет ждать вендора,
             # не чинить узел. Канон: verify-dont-guess (5xx доказывает ответ через туннель, не

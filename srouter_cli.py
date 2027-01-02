@@ -23,7 +23,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import replace
@@ -33,6 +35,7 @@ from pathlib import Path  # noqa: F401 — публичный контракт s
 
 import diag_netprobe  # mark: контекст сети на момент ручной отметки (fail-soft контракт)
 import local_state
+import xray_recovery
 import install_restore
 import metrics_store  # mark: append_timing_event + MARKS_LOG (владелец — модуль, тесты мокают его)
 import speedtest_store  # speedtest: журнал ручных замеров скорости (владелец — модуль)
@@ -271,6 +274,27 @@ def should_record_install_files(env) -> bool:
     return not legacy_files
 
 
+def _activate_xray_recovery(env, runner):
+    """Install the independent start-only keeper, then arm verified ownership."""
+    target = xray_recovery.target_for_env(env)
+    if target is None or not xray_recovery.managed_xray_target(target):
+        return False, "managed Xray ownership not verified"
+    recovery_env = replace(env, log_out=env.log_out.parent / "srouter-xray-recovery.out.log",
+                           log_err=env.log_err.parent / "srouter-xray-recovery.err.log")
+    ok, err = _install_generic_launchagent(
+        recovery_env, runner,
+        template_name="com.srouter.xray-recovery.plist",
+        label="com.srouter.xray-recovery",
+        marker="srouter-managed-xray-recovery-v1",
+        script_path=env.root / "xray_recovery.py",
+    )
+    if not ok:
+        return False, err
+    if not xray_recovery.set_env_desired(env, True):
+        return False, "recovery desired state unavailable"
+    return True, ""
+
+
 def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
     """Общий post-install этап (#410): proxies, watchdog'и, ppp-hook, codex-wrappers/zsh,
     codenv, VSCode, PATH, PF-изоляция, claude-app wrapper, marker-миграции.
@@ -335,6 +359,9 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
     wk_note = ("Watchdog-keeper: установлен (пуш при потере heartbeat watchdog'а, "
                "раз в 5 мин)." if wk_ok else
                f"Watchdog-keeper: не установлен ({wk_err}).")
+    recovery_ok, recovery_error = _activate_xray_recovery(env, runner)
+    recovery_note = ("Xray recovery: armed" if recovery_ok else
+                     f"Xray recovery: unavailable ({recovery_error})")
     # ppp-hook: мгновенный split-route при VPN up (/etc/ppp/ip-up, от root, без osascript).
     ppp_note = _install_ppp_hook(env, runner)
     # Codex SOCKS5-wrappers (~/.local/bin wrappers через ~/bin) + launchctl env + PATH +
@@ -396,6 +423,7 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
             f"{gp_note}\n"
             f"{wd_note}\n"
             f"{wk_note}\n"
+            f"{recovery_note}\n"
             f"{ppp_note}\n"
             f"{codex_note}\n"
             f"{codex_func_note}\n"
@@ -890,6 +918,9 @@ def cmd_start(args) -> int:
     loaded = _is_loaded()
     if loaded is True:
         print(f"Демон уже запущен: {LAUNCHAGENT_LABEL}")
+        ok, reason = _activate_xray_recovery(env, run)
+        if not ok:
+            print(f"Xray recovery: unavailable ({reason})", file=sys.stderr)
         return 0
     if loaded is None:
         # launchctl list таймаутит — состояние неизвестно. Не делаем bootout (он убил бы работающий
@@ -904,11 +935,18 @@ def cmd_start(args) -> int:
         print(f"Не удалось запустить демон: {res.get('last_err') or 'unknown error'}", file=sys.stderr)
         return 2
     print(f"Демон запущен: {LAUNCHAGENT_LABEL}")
+    ok, reason = _activate_xray_recovery(env, run)
+    if not ok:
+        print(f"Xray recovery: unavailable ({reason})", file=sys.stderr)
     return 0
 
 
 def cmd_stop(args) -> int:
     """Остановить демон, сохранив plist (в отличие от uninstall)."""
+    env = _env_from_args(args)
+    if not xray_recovery.set_env_desired(env, False):
+        print("Xray recovery: cannot persist explicit stop", file=sys.stderr)
+        return 2
     loaded = _is_loaded()
     if loaded is False:
         print(f"Демон не запущен: {LAUNCHAGENT_LABEL}")
@@ -2607,5 +2645,34 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     args = build_parser().parse_args(argv)
+    if args.func is cmd_routing and args.routing_subcommand != "list":
+        # #539: отдельная сессия владеет всей транзакцией, включая flock и rollback.
+        # Не используем subprocess.run: при KeyboardInterrupt он убивает дочерний процесс.
+        try:
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                with subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), *argv],
+                    start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                ) as worker:
+                    rc = worker.wait()
+                for source, target in ((out, sys.stdout), (err, sys.stderr)):
+                    source.seek(0)
+                    target.write(source.read().decode(errors="replace"))
+                if rc < 0:
+                    print("routing: процесс применения прерван, проверьте srouter doctor", file=sys.stderr)
+                    return 2
+                return rc
+        except OSError as exc:
+            print(f"routing: ошибка процесса применения: {exc}", file=sys.stderr)
+            return 2
     return args.func(args)
+
+
+if __name__ == "__main__":
+    # Внутренний запуск по пути модуля. Обычная точка входа — srouter.py / srouter:main.
+    args = build_parser().parse_args()
+    if args.func is not cmd_routing or os.getsid(0) != os.getpid():
+        raise SystemExit("routing: требуется отдельная сессия")
+    raise SystemExit(cmd_routing(args))

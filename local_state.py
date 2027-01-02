@@ -384,7 +384,7 @@ def _atomic_write_text(path, text):
     return True
 
 
-def _routing_config_lock(config_path):
+def _routing_config_lock(config_path, *, blocking=True):
     """Context-manager process-safe exclusive lock на xray-config.json (flock LOCK_EX).
 
     #139 Finding 2: serialize concurrent routing_apply (ручной `srouter routing` + install/future
@@ -406,7 +406,7 @@ def _routing_config_lock(config_path):
         lock_p.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock_p, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)  # блокирует до отпускания другим процессом/потоком
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             yield
         finally:
             try:
