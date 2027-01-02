@@ -199,11 +199,12 @@ def test_record_watchdog_metrics_writes_all_three_classes(tmp_path, monkeypatch)
         "enabled": True, "interval_sec": 60, "retention_days": 7,
         "metrics_targets": ["https://github.com/"],
         "metrics_direct_targets": ["https://www.baidu.com/"],
+        "bulk_bytes": 262144, "throughput": {"floor": 0, "compare": False, "direct": False},
         "metrics_bulk_target": "https://speed.cloudflare.com/__down?bytes=262144"})
     monkeypatch.setattr(health, "_direct_up", lambda extra_targets=None: (
         True, "HTTP 200", [{"target": "www.baidu.com", "status": "ok", "kind": "direct",
                             "total_ms": 50}]))
-    monkeypatch.setattr(health, "_bulk_probe", lambda url=None: {
+    monkeypatch.setattr(health, "_bulk_probe", lambda **kw: {
         "target": "speed.cloudflare.com", "status": "ok", "kind": "bulk",
         "total_ms": 1200, "bytes_dl": 262144, "kibs": 200.0})
     result = {"status": "ok", "checks": [{"id": "tunnel", "name": "туннель", "ok": True,

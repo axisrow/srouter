@@ -129,6 +129,7 @@ class TestParserSurface:
             "ssh",  # 2026-11-02 #438: SSH через туннель (route on|off|status, setup, status)
             "ao-codex-proxy",
             "wrappers",  # 2026-11-03 #410: точечный repair gui-wrapper'ов (repair) — исполняемый совет doctor
+            "node-repl-proxy",  # 2026-12-18 #492: прокси окружения MCP node_repl (status/restore/rollback)
         }
 
     def test_nested_subcommand_paths_preserved(self, surface):
@@ -165,6 +166,9 @@ class TestParserSurface:
             ("privoxy", "audit", "status"),
             ("privoxy", "audit", "report"),
             ("privoxy", "audit", "uninstall"),
+            ("node-repl-proxy", "status"),
+            ("node-repl-proxy", "restore"),
+            ("node-repl-proxy", "rollback"),
         ):
             assert expected in paths, f"Потеряна подкоманда {'/'.join(expected)}"
 

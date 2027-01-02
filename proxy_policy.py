@@ -23,6 +23,12 @@ def candidates():
     ]
 
 
+def _confirmed_profile(process, confirmed):
+    if not confirmed or process.get("role_unconfirmed"):
+        return "unknown"
+    return process.get("profile", "unknown")
+
+
 def observed(snapshot=None):
     """Текущие назначения по компонентам; прямые IP маскируются, данные не сохраняются."""
     if snapshot is None:
@@ -49,7 +55,8 @@ def observed(snapshot=None):
                 host = "<unknown>"
         elif via in ("private", "loopback"):
             host = f"<{via}>"
-        rows.add((process.get("profile", "unknown"), process.get("component", "unknown"), host,
+        profile = _confirmed_profile(process, snapshot.roles_confirmed)
+        rows.add((profile, process.get("component", "unknown"), host,
                   connection["protocol"], port, via, connection["state"]))
     return [{"client": client, "component": component, "host": host, "protocol": protocol,
              "port": port, "via": via, "state": state}
@@ -181,11 +188,14 @@ def audit(rows, *, policy, confirmed):
         bypass = set()
         # Обход туннеля — прямой сокет клиента или его инструмента, в какой бы строке он ни лежал
         # (git, gh, go, ssh — строки своего типа, не tools). Исключение одно — сам AO: без scmProxyUrl
-        # его SCM-трафик идёт напрямую (#199, #473) и тревогой не считается.
+        # его SCM-трафик идёт напрямую (#199, #473) и тревогой не считается; исключение безусловное,
+        # потому что scmProxyUrl по дизайну покрывает только SCM-клиенты демона (#436), а не-SCM
+        # исходящие (телеметрия PostHog и т.п.) идут напрямую всегда (#491). Потомки права AO не
+        # получают: прямой сокет codex-ao — обход в своей строке.
         for process in row["processes"]:
             if "profile" not in process:
                 continue
-            profile = process["profile"] if confirmed and not process.get("role_unconfirmed") else "unknown"
+            profile = _confirmed_profile(process, confirmed)
             if process.get("role_unconfirmed"):
                 row["partial"] = True
             process["policy_profile"] = profile

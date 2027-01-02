@@ -16,6 +16,7 @@ ssh-паттерны: `*`/`?`, `!`-негация (список совпадае
 """
 from pathlib import Path
 import fnmatch
+import re
 import glob as _glob
 import time
 
@@ -185,6 +186,118 @@ def _proxy_is_tunnel(proxy_cmd, socks_port):
     return f"127.0.0.1:{socks_port}" in str(proxy_cmd)
 
 
+def _managed_proxy_command(socks_port):
+    return f"nc -x 127.0.0.1:{socks_port} -X 5 %h %p"
+
+
+def system_route(interface=None):
+    """Интерфейс из route -n get для этой цели, не default route."""
+    if interface and re.fullmatch(r"ipsec[0-9]+", interface):
+        return f"системный маршрут через VPN ({interface})"
+    if interface and re.fullmatch(r"[a-z]+[0-9]+", interface):
+        return f"системный маршрут ({interface})"
+    return "системный маршрут"
+
+
+def _attempt_evidence(path, options, *, managed=False, unknown_hop=False):
+    """Фиксированные категории одного stderr, без вывода адресов/команд."""
+    refused = {f"nc: {verb} to 127.0.0.1 port {XRAY_SOCKS_PORT} (tcp) failed: Connection refused"
+               for verb in ("connect", "connectx")}
+    hosts = {options["host"].lower(), options["hostname"].lower()}
+    labels = {
+        "proxy": "в этой попытке отказ подключения к локальному SOCKS5",
+        "target-refused": "SSH сообщает об отказе подключения к указанной цели",
+        "target-timeout": "SSH сообщает о таймауте подключения к указанной цели",
+        "identification-close": "соединение закрыто на этапе SSH identification; причина неизвестна",
+        "identification-reset": "соединение сброшено на этапе SSH identification; причина неизвестна",
+        "host-key": "SSH не подтвердил ключ хоста",
+        "auth": "SSH сообщает об отказе аутентификации",
+    }
+    found = set()
+    mismatched = False
+    try:
+        with Path(path).open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                line = line.strip()
+                if managed and line in refused:
+                    found.add("proxy")
+                direct = re.fullmatch(r"ssh: connect to host (\S+) port ([0-9]+): "
+                                      r"(Connection refused|Operation timed out|Connection timed out)", line)
+                if direct:
+                    if direct[1].lower() not in hosts or direct[2] != options["port"]:
+                        mismatched = True
+                    else:
+                        found.add("target-refused" if direct[3] == "Connection refused" else "target-timeout")
+                if line == "kex_exchange_identification: Connection closed by remote host":
+                    found.add("identification-close")
+                if line == "kex_exchange_identification: read: Connection reset by peer":
+                    found.add("identification-reset")
+                if line == "Host key verification failed.":
+                    found.add("host-key")
+                denied = re.fullmatch(r"([^@\s]+)@(\S+): Permission denied \([^)]*\)\.", line)
+                if denied:
+                    if denied[2].lower() not in hosts or ("user" in options and denied[1] != options["user"]):
+                        mismatched = True
+                    else:
+                        found.add("auth")
+    except (OSError, ValueError):
+        return "stderr не прочитан, доступность неизвестна"
+    # Даже одна распознанная строка для другой цели делает привязку
+    # всего stderr к данной попытке ненадёжной.
+    if mismatched:
+        return ("неоднозначный stderr, причина неизвестна" if found
+                else "доступность по stderr неизвестна — параметры попытки не совпадают")
+    # nc отказал до SOCKS5; последующее закрытие SSH identification
+    # не является второй независимой причиной сбоя.
+    if "proxy" in found and found <= {"proxy", "identification-close"}:
+        return labels["proxy"]
+    if len(found) == 1:
+        kind = next(iter(found))
+        if unknown_hop and kind in {"identification-close", "identification-reset", "host-key"}:
+            return f"{labels[kind]}; не установлено, относится ли это к конечному хосту"
+        return labels[kind]
+    if found:
+        return "неоднозначный stderr, причина неизвестна"
+    return "доступность по stderr неизвестна"
+
+
+def effective_transport(path, interface=None, *, stderr_path=None):
+    """Один полный снимок ssh -G. Не исполняем и не печатаем команды из него."""
+    unknown = "неизвестно — нужен полный вывод ssh -G для одной цели"
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return unknown
+    options = {}
+    for line in lines:
+        fields = line.split(None, 1)
+        if not fields:
+            continue
+        key = fields[0].lower()
+        if key in ("host", "hostname", "port", "user", "proxyjump", "proxycommand"):
+            if len(fields) != 2 or key in options:
+                return unknown
+            options[key] = fields[1].strip()
+    if not {"host", "hostname", "port"} <= options.keys() or not options["port"].isdigit():
+        return unknown
+    command = options.get("proxycommand", "none")
+    jump = options.get("proxyjump", "none").lower() != "none"
+    managed_command = _managed_proxy_command(XRAY_SOCKS_PORT)
+    managed = not jump and command in (managed_command, "/usr/bin/" + managed_command)
+    unknown_hop = jump or (command.lower() != "none" and not managed)
+    evidence = (_attempt_evidence(stderr_path, options, managed=managed, unknown_hop=unknown_hop)
+                if stderr_path is not None else "доступность не проверена")
+    if jump:
+        route = "ProxyJump — маршрут через SOCKS5 не подтверждён"
+    elif command.lower() == "none":
+        route = f"нет ProxyCommand/ProxyJump — {system_route(interface)}"
+    elif managed:
+        return f"задан SOCKS5 srouter — {evidence}, выход Xray не подтверждён"
+    else:
+        route = "другой ProxyCommand — маршрут неизвестен"
+    return f"{route}; {evidence}" if stderr_path is not None else route
+
+
 def audit(config_path=None, *, home=None, socks_port=None):
     """Аудит «SSH ходит через туннель?» по клиентскому конфигу. Read-only, не бросает.
 
@@ -257,7 +370,7 @@ def managed_content(socks_port=None, interval=DEFAULT_KEEPALIVE_INTERVAL,
     return (
         f"{MANAGED_MARKER} — перегенерируется `srouter ssh setup`, не править вручную\n"
         "Host *\n"
-        f"    ProxyCommand nc -x 127.0.0.1:{socks_port} -X 5 %h %p\n"
+        f"    ProxyCommand {_managed_proxy_command(socks_port)}\n"
         f"    ServerAliveInterval {interval}\n"
         f"    ServerAliveCountMax {countmax}\n"
     )

@@ -23,6 +23,22 @@ def _state(tmp_path, rules):
     return path
 
 
+# Ответ sys_probe.run при сбое запуска процесса (нет бинаря, EACCES, fork/ENOMEM): rc=None, таймаута не было.
+NOT_STARTED = {"rc": None, "out": "", "err": "FileNotFoundError: [Errno 2] No such file or directory",
+               "timeout": False}
+
+
+def _not_started(monkeypatch, tool, sockets=SOCKS):
+    """#487: `tool` (префикс argv) не стартовал, остальные команды отдают обычный снимок."""
+    _sample(monkeypatch, sockets)
+    runner = proxy_routes.sys_probe.run
+
+    def run(cmd, timeout):
+        return dict(NOT_STARTED) if cmd[:len(tool)] == list(tool) else runner(cmd, timeout)
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", run)
+
+
 def test_exact_scope_host_port_and_path(tmp_path):
     policy = proxy_policy.load(_state(tmp_path, [GRANT]))
     assert policy.decide(**GRANT) == {"decision": "allow", "reason": "matched", "rule": 1}
@@ -100,6 +116,42 @@ def test_parent_scope_and_udp_failures_are_visible(monkeypatch, tmp_path):
     assert rows["tools"]["policy"]["enforced"] is False
 
 
+AO_DAEMON = "/Applications/Agent Orchestrator.app/Contents/Resources/daemon/ao"
+CODEX_BIN = ("/opt/homebrew/lib/node_modules/@openai/codex/node_modules/"
+             "@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex")
+
+
+def test_ao_direct_socket_is_exempt_but_codex_ao_child_raises_bypass(monkeypatch, tmp_path):
+    """#491: право самого AO на прямой сокет не переносится на потомка.
+
+    Прямой сокет процесса ao — инвентарь без тревоги обхода (решение владельца
+    2026-12-18 по #486: scmProxyUrl покрывает только SCM-клиенты демона, прочие его
+    исходящие, например телеметрия, идут напрямую всегда). Тот же прямой сокет у
+    дочернего Codex (родительская цепочка ведёт к ao) остаётся bypass в строке codex
+    с профилем codex-ao — разрешённый выход AO не может скрыть попытку потомка.
+    """
+    monkeypatch.setattr(proxy_policy.local_state, "_DEFAULT_PATH", _state(tmp_path, [GRANT]))
+    _sample(monkeypatch,
+            f"ao 10 user 6u IPv4 TCP 127.0.0.1:50101->203.0.113.9:443 (SYN_SENT)\n{DIRECT}",
+            f"10 1 {AO_DAEMON}\n100 10 {CODEX_BIN}\n",
+            f"10 {AO_DAEMON}\n100 {CODEX_BIN} resume 01a2b3c4\n")
+    consumers = proxy_registry.overview()["consumers"]
+    rows = {row["id"]: row for row in consumers}
+    ao_row = rows["ao"]
+    assert [proc["pid"] for proc in ao_row["processes"]] == ["10"]
+    assert ao_row["processes"][0]["profile"] == "ao"
+    assert ao_row["processes"][0]["sockets"][0]["policy"]["decision"] == "deny"
+    assert ao_row["policy"]["bypass"] == []
+    assert not ao_row["mismatch"]
+    assert proxy_policy.inventory(consumers)["ao"]["decisions"]["direct_forbidden"] == 1
+    codex_row = rows["codex"]
+    assert codex_row["processes"][0]["profile"] == "codex-ao"
+    assert codex_row["processes"][0].get("origin") == "ao"
+    assert any("PID 100" in entry and "SYN_SENT" in entry
+               for entry in codex_row["policy"]["bypass"])
+    assert codex_row["mismatch"]
+
+
 def test_partial_lsof_cannot_hide_a_direct_attempt(monkeypatch):
     _sample(monkeypatch, DIRECT)
     runner = proxy_routes.sys_probe.run
@@ -173,50 +225,10 @@ def test_private_udp_attempt_degrades(monkeypatch, tmp_path):
                for check in result["checks"])
 
 
-@pytest.mark.parametrize("stage", ["ps-list", "ps-roles", "lsof"])
-@pytest.mark.parametrize("action", ["observed", "inventory"])
-def test_snapshot_launch_failure_is_not_an_empty_success(monkeypatch, tmp_path, capsys, stage, action):
-    """#487. rc=None без таймаута означает, что инструмент не запустился."""
-    _sample(monkeypatch, SOCKS if stage == "ps-roles" else "")
-    runner = proxy_routes.sys_probe.run
-
-    def failed(cmd, timeout):
-        current = {"/usr/sbin/lsof": "lsof"}.get(cmd[0])
-        if cmd[0] == "/bin/ps":
-            current = "ps-list" if cmd[1] == "-axo" else "ps-roles"
-        if current == stage:
-            return {"rc": None, "timeout": False, "out": "", "err": "OSError: private-details"}
-        return runner(cmd, timeout)
-
-    monkeypatch.setattr(proxy_routes.sys_probe, "run", failed)
-    state = _state(tmp_path, [])
-    rc = srouter_cli.main(["proxy-policy", action, "--state", str(state)])
-    output = capsys.readouterr().out
-    data = json.loads(output)
-    assert rc == 1 and data["partial"]
-    assert stage.split("-")[0] in data["observation_error"] and "private-details" not in output
-    assert data["roles_confirmed"] is (stage == "lsof")
-    if action == "observed":
-        assert bool(data["observed"]) is (stage == "ps-roles")
-
-
-def test_snapshot_launch_failure_degrades_watchdog(monkeypatch):
-    probe = health._codex_app_proxy_check
-    _all_up_monkey(monkeypatch)
-    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
-    _sample(monkeypatch, "")
-    monkeypatch.setattr(proxy_routes.sys_probe, "run", lambda *a, **kw: {
-        "rc": None, "out": "", "timeout": False, "err": "OSError"})
-    report = health.check_all()
-    assert report["status"] == "degraded"
-    assert any(c["name"] == "proxy-policy (сбор данных)" and "ps" in c["detail"]
-               and not c.get("info") and not c["ok"] for c in report["checks"])
-
-
-@pytest.mark.parametrize("mode", [{"timeout": True}, {"rc": 1}])
+@pytest.mark.parametrize("mode", [{"timeout": True}, {"rc": 1}, NOT_STARTED])
 def test_observed_marks_partial_when_roles_ps_degrades(monkeypatch, mode):
-    """Таймаут или rc=1 второго ps — неполный снимок: partial, роли не подтверждены,
-    уже собранные сокеты сохраняются (не превращаются в тихий «пусто»)."""
+    """Таймаут, rc=1 или незапуск (rc=None без таймаута, #487) второго ps — неполный снимок: partial,
+    роли не подтверждены, уже собранные сокеты сохраняются (не превращаются в тихий «пусто»)."""
     _sample(monkeypatch, SOCKS)
     runner = proxy_routes.sys_probe.run
 
@@ -257,12 +269,12 @@ def test_observed_preserves_sockets_on_lsof_timeout(monkeypatch):
     def degraded(cmd, timeout):
         result = runner(cmd, timeout)
         if cmd[0] == "/usr/sbin/lsof":
-            result.update(rc=None, timeout=True)
+            result["timeout"] = True
         return result
 
     monkeypatch.setattr(proxy_routes.sys_probe, "run", degraded)
     snap = proxy_routes.snapshot()
-    assert snap.error == "timeout lsof" and snap.partial and not snap.launch_failed
+    assert snap.error == "timeout lsof" and snap.partial
     assert proxy_policy.observed(snap), "сокеты из частичного вывода lsof сохраняются"
 
 
@@ -295,6 +307,51 @@ def test_observed_ps_failure_is_reported_not_empty(monkeypatch):
     monkeypatch.setattr(proxy_routes.sys_probe, "run", dead)
     snap = proxy_routes.snapshot()
     assert snap.error and proxy_policy.observed(snap) == []
+
+
+def test_ps_not_started_is_reported_not_empty(monkeypatch, tmp_path, capsys):
+    """#487: первый ps не стартовал — это не «ничего не запущено» и не полный пустой снимок."""
+    _not_started(monkeypatch, ("/bin/ps", "-axo"))
+    snap = proxy_routes.snapshot()
+    assert snap.error == "ps недоступен" and not snap.ps_ok and not snap.roles_confirmed
+    assert proxy_routes.probe(("chromium",), "mock") == {"status": "unknown", "source": "n/a",
+                                                        "detail": "ps недоступен"}
+    result = proxy_registry.overview()
+    assert result["proxy_policy"]["partial"]
+    assert {row["running"] for row in result["consumers"] if row["id"] not in ("system", "gui")} == {None}
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(_state(tmp_path, []))]) == 1
+    assert json.loads(capsys.readouterr().out)["observation_error"] == "ps недоступен"
+
+
+@pytest.mark.parametrize("sockets", ["", SOCKS])
+def test_roles_ps_not_started_is_reported_without_discarding_sockets(monkeypatch, tmp_path, capsys, sockets):
+    """#487: второй ps не стартовал; роли неизвестны, сокеты всё ещё наблюдаем."""
+    _not_started(monkeypatch, ("/bin/ps", "-wwE"), sockets=sockets)
+    snap = proxy_routes.snapshot()
+    assert snap.ps_ok and snap.partial and not snap.roles_confirmed
+    assert snap.error == "ps (роли) недоступен"
+    rows = proxy_policy.observed(snap)
+    assert bool(rows) == bool(sockets)
+    assert proxy_routes.probe(("chromium",), "mock")["detail"] == snap.error
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(_state(tmp_path, []))]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["observation_error"] == snap.error and report["partial"] and not report["roles_confirmed"]
+    assert report["observed"] == rows
+
+
+def test_lsof_not_started_is_reported_not_zero_sockets(monkeypatch, tmp_path, capsys):
+    """#487: lsof не стартовал — пустой вывод не доказывает «сокетов нет»: снимок с ошибкой, а не
+    полный и пустой. Отдельно от таймаута (#483): error без partial, сокетов нет вовсе."""
+    _not_started(monkeypatch, ("/usr/sbin/lsof",))
+    snap = proxy_routes.snapshot()
+    assert snap.error == "lsof недоступен" and snap.roles_confirmed and not snap.partial
+    assert proxy_policy.observed(snap) == []
+    assert proxy_routes.probe(("desktop",), "mock")["detail"] == "lsof недоступен"
+    rows = {row["id"]: row for row in proxy_registry.overview()["consumers"]}
+    assert rows["desktop"]["running"] is True and rows["desktop"]["partial"]
+    assert rows["desktop"]["runtime"] == "unknown" and "lsof недоступен" in rows["desktop"]["detail"]
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(_state(tmp_path, []))]) == 1
+    assert json.loads(capsys.readouterr().out)["observation_error"] == "lsof недоступен"
 
 
 def test_observed_empty_snapshot_is_not_a_failure(monkeypatch):
@@ -340,6 +397,7 @@ def test_cli_candidates_are_read_only(tmp_path, capsys):
 
 def test_observed_targets_are_component_scoped_and_mask_direct_ips():
     class Snapshot:
+        roles_confirmed = True
         processes = {
             "1": {"profile": "desktop-node", "component": "NodeService"},
             "2": {"profile": "codex", "component": "CLI"},

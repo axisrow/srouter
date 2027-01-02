@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 import health
+import system_proxy
+import system_proxy_control
 import proxy_registry
 import proxy_routes
 from test_health import _all_up_monkey
@@ -14,6 +16,7 @@ from test_health import _all_up_monkey
 
 RUST = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 CHROMIUM = "/Applications/ChatGPT.app/Contents/Frameworks/Helpers/ChatGPT Helper.app/Contents/MacOS/ChatGPT Helper"
+MAIN = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
 PROCESSES = f"100 1 {RUST}\n200 1 {CHROMIUM}\n"
 ARGS = (f"100 {RUST} app-server HTTP_PROXY=socks5h://user:fake-secret@127.0.0.1:10808/test?key=hidden\n"
         f"200 {CHROMIUM} --utility-sub-type=network.mojom.NetworkService\n")
@@ -73,6 +76,85 @@ def test_check_all_immediately_degrades_on_direct_syn(monkeypatch):
     assert len(failed) == 1
     assert "SYN_SENT" in failed[0]["detail"]
     assert "100" in failed[0]["detail"]
+
+
+# Форма живого снимка 2026-12-18 (issue #490): у одного NetworkService девять соединений
+# с Xray, один прямой TCP IPv6:443 и один подключённый прямой UDP. Адреса — документационные.
+_CHROMIUM_APP = (f"300 1 {MAIN}\n200 300 {CHROMIUM}\n")
+_CHROMIUM_ARGS = (f"300 {MAIN}\n"
+                  f"200 {CHROMIUM} --type=utility --utility-sub-type=network.mojom.NetworkService\n")
+_XRAY_POOL = "".join(
+    f"Helper 200 user {fd}u IPv4 TCP 127.0.0.1:{port}->127.0.0.1:10808 (ESTABLISHED)\n"
+    for fd, port in zip(range(23, 32), range(50200, 50209)))
+_DIRECT_V6 = "Helper 200 user 44u IPv6 TCP [2001:db8::a]:50495->[2001:db8::11]:443 (ESTABLISHED)\n"
+_DIRECT_UDP = "Helper 200 user 57u IPv4 UDP 192.168.3.170:55415->198.51.100.7:443\n"
+
+
+def _empty_snapshot_mocks(monkeypatch, *, enabled):
+    """Снапшот scutil: empty (VPN-окно #470) или живой (SOCKS на Xray). Seed в именном
+    сервисе остаётся включённым в обоих случаях — как на машине 2026-12-18. Форма
+    system_proxy_control.status — живая (system_proxy_control.py): target=True,
+    services per-service."""
+    monkeypatch.setattr(system_proxy, "status", lambda: {
+        "status": "ok", "any_enabled": enabled, "detail": "mock"})
+    socks = {"enabled": True, "server": "127.0.0.1", "port": 10808}
+    monkeypatch.setattr(system_proxy_control, "status", lambda *a, **k: {
+        "status": "ok", "service": "Wi-Fi", "interface": "en0",
+        "services": [{"service": "Wi-Fi", "socks": socks}],
+        "socks": socks, "target": True})
+
+
+def test_chromium_mixed_route_signals_despite_healthy_xray_pool(monkeypatch):
+    """#490: прямой сокет NetworkService даёт сигнал при живом пуле Xray-соединений.
+
+    Сценарий 2026-12-18: приложение из Dock без --proxy-server, в окне пустого
+    системного снапшота Chromium открыл новый сокет напрямую (IPv6:443), при этом
+    старые соединения через Xray остались ESTABLISHED. Исправные соединения не
+    маскируют обход: статус mixed, детализация показывает ОБА маршрута одного PID,
+    деталь называет пустой снапшот и путь починки через ~/bin/codex-app-proxy.
+    """
+    _sample(monkeypatch, _XRAY_POOL + _DIRECT_V6 + _DIRECT_UDP, _CHROMIUM_APP, _CHROMIUM_ARGS)
+    _empty_snapshot_mocks(monkeypatch, enabled=False)
+    result = health._codex_app_chromium_proxy_check()
+    assert result["status"] == "mixed" and result["has_direct"] is True
+    assert "Xray 10808 ESTABLISHED PID 200" in result["detail"]
+    assert "напрямую (direct) ESTABLISHED PID 200" in result["detail"]
+    assert "напрямую (direct) UDP PID 200" in result["detail"]
+    assert "Эффективный системный прокси пуст" in result["detail"]
+    assert "codex-app-proxy" in result["detail"]
+    assert "srouter wrappers codex-app install" in result["detail"]
+
+
+def test_chromium_direct_socket_still_signals_when_snapshot_recovers(monkeypatch):
+    """#490: старый прямой сокет после восстановления снапшота не «заживляется» обратно.
+
+    Отличить старый сокет от нового обхода по снимку нельзя, поэтому сигнал mixed
+    обязан оставаться и при живом SOCKS — исчезнуть он может только вместе с сокетом."""
+    _sample(monkeypatch, _XRAY_POOL + _DIRECT_V6, _CHROMIUM_APP, _CHROMIUM_ARGS)
+    _empty_snapshot_mocks(monkeypatch, enabled=True)
+    result = health._codex_app_chromium_proxy_check()
+    assert result["status"] == "mixed" and result["has_direct"] is True
+    assert "Эффективный системный прокси пуст" not in result["detail"]
+    assert "выключен или задан неверно" not in result["detail"]
+    assert "Xray 10808 ESTABLISHED PID 200" in result["detail"]
+
+
+def test_check_all_mixed_chromium_route_degrades(monkeypatch):
+    """#490: смешанный маршрут Chromium — driver: watchdog обязан уйти в degraded."""
+    probe = health._codex_app_chromium_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_chromium_proxy_check", probe)
+    monkeypatch.setattr(health, "cached_attribution", lambda *a, **k: None)
+    _sample(monkeypatch, _XRAY_POOL + _DIRECT_V6, _CHROMIUM_APP, _CHROMIUM_ARGS)
+    _empty_snapshot_mocks(monkeypatch, enabled=False)
+    result = health.check_all()
+    assert result["status"] == "degraded"
+    failed = [check for check in result["checks"]
+              if not check.get("info") and not check["ok"]
+              and check["name"] == health._CHATGPT_CHROMIUM_CHECK]
+    assert len(failed) == 1
+    assert "напрямую (direct)" in failed[0]["detail"]
+    assert "Эффективный системный прокси пуст" in failed[0]["detail"]
 
 
 @pytest.mark.usefixtures("offline_proxy_audit")
@@ -253,6 +335,28 @@ def test_outbound_requires_recent_unique_access_record(monkeypatch, tmp_path, ex
     assert proxy_routes._xray_destinations()[source] is None
 
 
+@pytest.mark.parametrize(("suffix", "accepted"), [
+    ("", False), (".249999", False), (".250000", False), (".250001", True),
+    (".500000000", True), (".900000", False),
+])
+def test_probe_access_requires_strict_post_start_time(monkeypatch, tmp_path, suffix, accepted):
+    instant = datetime(2026, 12, 16, 14, 5, 45)
+    second = instant.timestamp()
+    monkeypatch.setattr(proxy_routes, "time", SimpleNamespace(time=lambda: second + 0.75))
+    access = tmp_path / "access.log"
+    config = {"log": {"access": str(access)}, "inbounds": [{"tag": "entry", "port": 10808}],
+              "outbounds": [{"tag": "reality", "protocol": "vless"}]}
+    stamp = instant.strftime("%Y/%m/%d %H:%M:%S") + suffix
+    line = f"{stamp} from 127.0.0.1:50200 accepted tcp:example.org:443 [entry -> reality]\n"
+    access.write_text(line)
+    matches = proxy_routes._xray_destinations(config=config, since=second + 0.25, include_tag=True)
+    source = proxy_routes._endpoint("127.0.0.1:50200")
+    assert matches == ({source: ("example.org:443", "tunnel", "reality")} if accepted else {})
+    if accepted:
+        access.write_text(line + line)
+        assert proxy_routes._xray_destinations(config=config, since=second + 0.25)[source] is None
+
+
 def _still_log_clock(monkeypatch):
     """Часы _workspace_result стоят: каталог дня и штамп не разъезжаются на границе суток UTC."""
     instant = datetime(2026, 12, 16, 14, 5, 45, tzinfo=timezone.utc)
@@ -379,3 +483,142 @@ def test_ao_reports_separate_codex_and_scm_settings_with_one_read(monkeypatch):
     assert calls == [("GET", "http://127.0.0.1:12345/api/v1/settings")]
     assert row["configured"] is False
     assert row["codex_proxy"] == "configured"
+
+
+# Живой захват #500 (ps; из env оставлены только прокси-ключи): общий daemon — ребёнок
+# супервизора pid-update-loop (ppid 1), env обоих одинаковый и конфликтный.
+DAEMON_ARGV = "app-server --listen unix:// --analytics-default-enabled --managed-daemon"
+DAEMON_ENV = ("ALL_PROXY=socks5h://127.0.0.1:10808 HTTPS_PROXY=socks5h://127.0.0.1:10808 "
+              "HTTP_PROXY=socks5h://127.0.0.1:10808 NODE_USE_ENV_PROXY=1 all_proxy=socks5h://127.0.0.1:10808 "
+              "http_proxy=socks5h://127.0.0.1:10808 https_proxy=socks5h://127.0.0.1:10808")
+
+
+@pytest.mark.parametrize("env, expected", [
+    (DAEMON_ENV, ["http_proxy", "https_proxy"]),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808", ["HTTP_PROXY"]),
+    ("NODE_USE_ENV_PROXY=1 HTTPS_PROXY=http://127.0.0.1:10808 https_proxy=socks5://127.0.0.1:10808", ["https_proxy"]),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808 http_proxy=", []),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=socks5h://127.0.0.1:10808 http_proxy=http://127.0.0.1:10808", []),
+    ("NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://127.0.0.1:10808 ALL_PROXY=socks5h://127.0.0.1:10808", []),
+    ("NODE_USE_ENV_PROXY=0 HTTP_PROXY=socks5h://127.0.0.1:10808", []),
+    ("HTTP_PROXY=socks5h://127.0.0.1:10808", []),
+])
+def test_codex_daemon_node_proxy_env(monkeypatch, env, expected):
+    cli = "/usr/local/bin/codex"
+    args = f"100 {cli} {DAEMON_ARGV} {env}\n"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n", args)
+    observed = proxy_routes.snapshot()
+    row = next(r for r in proxy_registry.audit_rows(observed) if r["id"] == "codex-server")
+    assert row["runtime"] == "ok"  # Xray alive is not proof that Node starts.
+    assert row["processes"][0].get("node_proxy_conflict", []) == expected
+    assert bool(row.get("node_proxy_conflict")) == bool(expected)
+    assert row["mismatch"] == bool(expected)
+    if expected:
+        assert "PID 100 daemon (" in row["detail"]
+        # Супервизора в списке нет: daemon уже запущен, start — тот же no-op.
+        assert "app-server daemon restart" in row["detail"] and "daemon start" not in row["detail"]
+        assert "переустановки обёртки" in row["detail"], "старая обёртка воспроизведёт тот же контракт"
+        assert any("NODE_USE_ENV_PROXY=1" in w for w in proxy_registry._warnings([row], {"xray": True, "privoxy": True}, None))
+
+
+@pytest.mark.parametrize("argv, role, step", [
+    # Запущен напрямую, без --managed-daemon: это daemon, а не клиентский app-server.
+    ("app-server --listen unix://", "daemon", "app-server daemon restart"),
+    # Живой захват: клиентский app-server --stdio (его запускает внешний клиент), общий daemon на
+    # него не влияет. codex exec app-server не порождает (0.180.0: in-process) — в примере его нет.
+    ("app-server --stdio", "app-server", "перезапустите клиент"),
+])
+def test_codex_app_server_conflict_step_follows_process_role(monkeypatch, argv, role, step):
+    cli = "/usr/local/bin/codex"
+    args = f"100 {cli} {argv} {DAEMON_ENV}\n"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n", args)
+    row = next(r for r in proxy_registry.audit_rows(proxy_routes.snapshot()) if r["id"] == "codex-server")
+    assert f"PID 100 {role} (http_proxy, https_proxy)" in row["detail"] and step in row["detail"]
+    # Шаг чужой роли к этому PID не относится.
+    assert ("daemon restart" in row["detail"]) == (role == "daemon")
+    assert "daemon stop" not in row["detail"] and "~/bin/codex-srouter" in row["detail"]
+    assert "codex exec" not in row["detail"], "подсказка не приписывает codex exec дочерний app-server"
+    assert "переустановки обёртки" in row["detail"], "старая обёртка воспроизведёт тот же контракт"
+
+
+@pytest.mark.parametrize("argv, role", [
+    ("exec --json задача", "exec"),
+    ("--no-daemon", "tui --no-daemon"),
+    ("resume --no-daemon 1a2b", "tui --no-daemon"),
+    # Полезная нагрузка после -- не разбирается: роль exec, флаг в ней не считается.
+    ("exec -- app-server --no-daemon", "exec"),
+])
+def test_codex_cli_hook_trees_report_node_proxy_conflict(monkeypatch, argv, role):
+    """#499: exec и TUI --no-daemon исполняют app-server в своём процессе и держат Node-хуки — конфликт
+    ищется и в них (мимо обёртки они падают молча), в строке codex с шагом через ~/bin/codex-srouter."""
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} {argv} {DAEMON_ENV}\n")
+    observed = proxy_routes.snapshot()
+    process = observed.processes["100"]
+    assert (process["node_proxy_conflict"], process["daemon_role"]) == (["http_proxy", "https_proxy"], role)
+    rows = {row["id"]: row for row in proxy_registry.audit_rows(observed)}
+    detail = rows["codex"]["node_proxy_conflict"]
+    assert f"PID 100 {role} (http_proxy, https_proxy)" in detail and rows["codex"]["mismatch"]
+    assert "перезапустите клиент через ~/bin/codex-srouter" in detail and "переустановки обёртки" in detail
+    # Шаги общего daemon к клиентскому дереву не относятся, и наоборот.
+    assert "daemon stop" not in detail and "daemon restart" not in detail
+    assert not rows["codex-server"].get("node_proxy_conflict")
+
+
+@pytest.mark.parametrize("argv", ["resume 1a2b", "--dangerously-bypass-approvals-and-sandbox",
+                                  "resume 1a2b -- --no-daemon"])
+def test_codex_tui_on_shared_daemon_is_not_a_hook_tree(monkeypatch, argv):
+    """TUI с общим daemon сам Node-хуков не держит (они в daemon): конфликтный env не помечается."""
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} {argv} {DAEMON_ENV}\n")
+    observed = proxy_routes.snapshot()
+    assert "node_proxy_conflict" not in observed.processes["100"]
+
+
+def test_doctor_reports_cli_hook_tree_node_proxy_conflict(monkeypatch):
+    """#499: exec мимо обёртки — отдельный чек doctor с шагом через ~/bin/codex-srouter."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    cli = "/usr/local/bin/codex"
+    _sample(monkeypatch, SOCKS.replace("200 user", "100 user"), f"100 1 {cli}\n",
+            f"100 {cli} exec --json задача {DAEMON_ENV}\n")
+    report = health.check_all()
+    assert report["status"] == "degraded"
+    check = next(c for c in report["checks"] if c["name"] == "Codex CLI: Node proxy env")
+    assert not check["ok"] and not check.get("info")
+    assert "PID 100 exec (http_proxy, https_proxy)" in check["detail"]
+    assert "перезапустите клиент через ~/bin/codex-srouter" in check["detail"]
+
+
+def test_doctor_names_daemon_supervisor_and_how_to_recreate_it(monkeypatch):
+    """#500: daemon — ребёнок супервизора pid-update-loop; doctor называет оба PID и путь."""
+    probe = health._codex_app_proxy_check
+    _all_up_monkey(monkeypatch)
+    monkeypatch.setattr(health, "_codex_app_proxy_check", probe)
+    cli = "/usr/local/bin/codex"
+    processes = f"42606 74037 {cli}\n74037 1 {cli}\n"
+    args = (f"42606 {cli} {DAEMON_ARGV} {DAEMON_ENV}\n"
+            f"74037 {cli} app-server daemon pid-update-loop {DAEMON_ENV}\n")
+    _sample(monkeypatch, SOCKS.replace("200 user", "42606 user"), processes, args)
+    row = next(r for r in proxy_registry.audit_rows(proxy_routes.snapshot()) if r["id"] == "codex-server")
+    assert "PID 42606 daemon (http_proxy, https_proxy)" in row["detail"]
+    assert "PID 74037 pid-update-loop (http_proxy, https_proxy)" in row["detail"]
+    report = health.check_all()
+    assert report["status"] == "degraded"
+    check = next(c for c in report["checks"] if c["name"] == "Codex app-server: Node proxy env")
+    assert not check["ok"] and not check.get("info")
+    assert check["detail"] == row["node_proxy_conflict"]
+    # Путь — stop, затем start (пересоздаёт супервизор), а не start/restart одного демона.
+    _, _, after_stop = check["detail"].partition("app-server daemon stop")
+    assert after_stop.startswith(", затем ~/bin/codex-srouter app-server daemon start")
+    assert "start/restart" not in check["detail"]
+    # Пока супервизор держит env, restart одного демона в подсказке не предлагают.
+    assert "daemon restart" not in check["detail"]
+    # Старая обёртка при пересоздании воспроизвела бы прежний контракт: сначала её переустановка.
+    assert check["detail"].index("переустановки обёртки") < check["detail"].index("app-server daemon stop")
+    # Подсказка проверяемая: после перезапуска смотрим doctor.
+    _, _, after_doctor = after_stop.partition("srouter doctor")
+    assert "pid-update-loop" in after_doctor

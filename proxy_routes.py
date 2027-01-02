@@ -28,6 +28,7 @@ _PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in (
 _TOOLS = {"git": "git", "git-remote-http": "git", "git-remote-https": "git",
           "gh": "gh", "go": "go", "ssh": "ssh", "ao": "ao"}
 _PROXY_SETTING = re.compile(r"(?:^|\s)(--proxy-server|(?:https?|all)_proxy)=(\S+)", re.I)
+_NODE_ENV_PROXY = re.compile(r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)")
 EXPECTED = {
     "git": "xray", "claude": "privoxy", "vscode": "xray", "cursor": "xray",
     "codex": "xray", "codex-server": "xray", "codex-ide": "xray", "desktop": "xray",
@@ -37,7 +38,7 @@ EXPECTED = {
 }
 _ENDPOINT = re.compile(r"\b(TCP|UDP)\s+(\S+)->(\S+)(?:\s+\((ESTABLISHED|SYN_SENT)\))?")
 _ACCESS = re.compile(
-    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)(?:\.\d+)?\s+from (?:tcp:)?(\S+) "
+    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d{1,9})?)\s+from (?:tcp:)?(\S+) "
     r"accepted tcp:([a-zA-Z0-9.\[\]:_-]+):(\d+) \[([^\s\]]+) (?:->|>>|==>) ([^\s\]]+)\]"
 )
 
@@ -105,6 +106,46 @@ def safe_proxy(value):
         return "other"
 
 
+def _node_socks_conflict(values):
+    """#499: Node 24/26 с NODE_USE_ENV_PROXY=1 отвергает SOCKS в HTTP(S)_PROXY.
+
+    Node предпочитает lower-case, даже если значение пустое. ALL_PROXY (SOCKS)
+    сам по себе допустим. Возвращаем только имена конфликтующих ключей, не env.
+    """
+    if not _NODE_ENV_PROXY.search(values):
+        return []
+    entries = dict(re.findall(r"(?:^|\s)(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy)=(\S*)", values))
+    conflicts = []
+    for key in ("HTTP_PROXY", "HTTPS_PROXY"):
+        effective = key.lower() if key.lower() in entries else key
+        if entries.get(effective, "").lower().startswith(("socks://", "socks5://", "socks5h://")):
+            conflicts.append(effective)
+    return conflicts
+
+
+def _codex_hook_tree_role(tokens, flags):
+    """Роль процесса codex в дереве с Node-хуками (#499) или None, если хуков в нём нет.
+
+    Хуки берут снимок env самого процесса app-server: общий daemon и клиентский app-server,
+    exec (app-server внутри процесса) и TUI --no-daemon (встроенный core). TUI с общим daemon
+    сам хуков не держит. Признак --no-daemon живёт здесь, а не в proxy_profiles.flags: тот
+    набор — ключ роли в реестре. Полезная нагрузка после -- не разбирается. Неявные уходы от
+    общего daemon (-c, --profile) не распознаются. Признак exec — токен в argv до -- (кавычки
+    теряются): TUI с позиционным промптом, содержащим слово exec, тоже получит роль exec;
+    лечение то же — перезапуск через обёртку.
+    """
+    if "app-server" in flags:
+        # У супервизора и daemon одинаковый component ("daemon").
+        return ("pid-update-loop" if "pid-update-loop" in tokens
+                else "daemon" if "daemon" in flags else "app-server")
+    if flags:
+        return None
+    head = tokens[:tokens.index("--")] if "--" in tokens else tokens
+    if "exec" in head:
+        return "exec"
+    return "tui --no-daemon" if "--no-daemon" in head else None
+
+
 def _endpoint(value):
     host, _, port = value.rpartition(":")
     try:
@@ -132,14 +173,15 @@ def _path(address, port):
     return "direct"
 
 
-def _xray_destinations():
+def _xray_destinations(*, config=None, inlet_port=XRAY_PORT, since=0, include_tag=False):
     """Точное совпадение локального адреса, порта, входа и свежей записи access."""
     try:
-        config = json.loads(Path(local_state.XRAY_CONFIG_PATH).read_text(encoding="utf-8"))
+        if config is None:
+            config = json.loads(Path(local_state.XRAY_CONFIG_PATH).read_text(encoding="utf-8"))
         path = Path(config["log"]["access"])
         if not path.is_absolute() or not path.is_file() or path.is_symlink():
             return {}
-        inputs = {item["tag"] for item in config["inbounds"] if item.get("port") == XRAY_PORT}
+        inputs = {item["tag"] for item in config["inbounds"] if item.get("port") == inlet_port}
         protocols = {item["tag"]: item.get("protocol") for item in config["outbounds"] if "tag" in item}
         exits = {"freedom": "direct", "vless": "tunnel", "blackhole": "blocked"}
         recent = {}
@@ -152,10 +194,16 @@ def _xray_destinations():
             local = _endpoint(source)
             if inbound not in inputs or not local or not local[0].is_loopback:
                 continue
-            if not 0 <= now - datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S").timestamp() <= 15:
+            whole, _, fraction = stamp.partition(".")
+            ts = datetime.strptime(whole, "%Y/%m/%d %H:%M:%S").timestamp()
+            if fraction:
+                ts += int(fraction) / (10 ** len(fraction))
+            # Second-resolution records from the same second cannot prove they
+            # were emitted after this probe began. Never round the probe down.
+            if (since and ts <= since) or not 0 <= now - ts <= 15:
                 continue
             target = f"{host}:{port}", exits.get(protocols.get(outbound) or "", "unknown")
-            recent[local] = None if local in recent else target
+            recent[local] = None if local in recent else ((*target, outbound) if include_tag else target)
         return recent
     except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return {}
@@ -267,26 +315,19 @@ def _assign_profiles(processes, parents, commands, markers):
 
 
 class Snapshot:
-    def _read(self, cmd):
-        result = sys_probe.run(cmd, timeout=3)
-        # rc=None без таймаута означает отказ запуска, а не успешную пустую выборку.
-        if result.get("rc") is None and not result.get("timeout"):
-            self.launch_failed = self.partial = True
-            self.error = self.error or f"Не удалось запустить {os.path.basename(cmd[0])}"
-        return result
-
     def __init__(self):
         self.processes = {}
         self.connections = []
         self.error = ""
-        self.launch_failed = False
         self.app_proxy_flag = False
         self.ps_ok = False
         self.partial = False
         self.roles_confirmed = False
-        result = self._read(["/bin/ps", "-axo", "pid=,ppid=,comm="])
+        result = sys_probe.run(["/bin/ps", "-axo", "pid=,ppid=,comm="], timeout=3)
+        # rc=None без таймаута — процесс не стартовал (нет бинаря, EACCES, fork/ENOMEM): сбой
+        # инструмента, а не «ничего не запущено» (#487). Полное наблюдение — только rc=0.
         if result.get("timeout") or result.get("rc") != 0:
-            self.error = self.error or ("timeout ps" if result.get("timeout") else "ps недоступен")
+            self.error = "timeout ps" if result.get("timeout") else "ps недоступен"
             return
         commands = {}
         parents = {}
@@ -306,7 +347,7 @@ class Snapshot:
             self.roles_confirmed = True
             return
         pids = ",".join(self.processes)
-        args = self._read(["/bin/ps", "-wwE", "-p", pids, "-o", "pid=,args="])
+        args = sys_probe.run(["/bin/ps", "-wwE", "-p", pids, "-o", "pid=,args="], timeout=3)
         markers = {}
         if not args.get("timeout"):
             for line in (args.get("out") or "").splitlines():
@@ -320,12 +361,23 @@ class Snapshot:
                     self.app_proxy_flag = True
                 for key, value in _PROXY_SETTING.findall(values):
                     process["settings"][key] = safe_proxy(value)
+                if process["client"] == "tools":
+                    # node_repl и его node-потомки читают прокси окружения только с этим флагом (#492).
+                    process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                 if process["client"] in ("desktop-helpers", "desktop", "codex", "codex-ide"):
                     tokens = argv.split()
                     flags = markers[parts[0]] = proxy_profiles.flags(tokens)
+                    if process["client"] == "codex":
+                        role = _codex_hook_tree_role(tokens, flags)
+                        if role:
+                            # Обёртка задаёт флаг вместе с HTTP-плечом; дерево, созданное мимо неё
+                            # (или до её переустановки), держит прежний env нового клиента.
+                            conflicts = _node_socks_conflict(values)
+                            if conflicts:
+                                process["node_proxy_conflict"] = conflicts
+                                process["daemon_role"] = role
                     if flags == {"--utility-sub-type=node.mojom.NodeService"}:
-                        process["node_env_proxy"] = bool(re.search(
-                            r"(?:^|\s)NODE_USE_ENV_PROXY=1(?:\s|$)", values))
+                        process["node_env_proxy"] = bool(_NODE_ENV_PROXY.search(values))
                     if process["client"] == "codex" and not flags:
                         for token in tokens:
                             if token == "--":
@@ -333,21 +385,26 @@ class Snapshot:
                             if token in ("exec", "resume"):
                                 process["component"] = token
                                 break
-        # Второй ps — роли и env. Таймаут или ненулевой rc (исчезшие PID, частичный вывод)
-        # означают неполный снимок: роль не подтверждена, но уже собранные данные сохраняем.
+        # Второй ps — роли и env. Таймаут, ненулевой rc (исчезшие PID, частичный вывод) или
+        # незапуск (rc=None без таймаута, #487) означают неполный снимок: роль не подтверждена,
+        # но уже собранные данные сохраняем.
         if args.get("timeout") or args.get("rc") != 0:
             self.partial = True
+            if args.get("rc") is None and not args.get("timeout"):
+                self.error = "ps (роли) недоступен"
         else:
             self.roles_confirmed = True
         _assign_profiles(self.processes, parents, commands, markers)
-        sockets = self._read(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
-                              "-iTCP", "-iUDP"])
+        sockets = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
+                                 "-iTCP", "-iUDP"], timeout=3)
         # Частичный вывод lsof при таймауте всё равно содержит живые сокеты — сохраняем их.
-        lsof_degraded = sockets.get("timeout") or sockets.get("rc") in (1, None)
+        lsof_degraded = sockets.get("timeout") or sockets.get("rc") == 1
         if sockets.get("timeout"):
-            self.error = self.error or "timeout lsof"
-        elif not lsof_degraded and sockets.get("rc") != 0:
-            self.error = self.error or "lsof недоступен"
+            self.error = "timeout lsof"
+            self.partial = True
+        elif sockets.get("rc") not in (0, 1):
+            # Включая rc=None без таймаута: lsof не стартовал, пустой вывод — не «сокетов нет» (#487).
+            self.error = "lsof недоступен"
             return
         self.partial = self.partial or lsof_degraded
         destinations = None

@@ -7,13 +7,13 @@ name = "srouter"
 version = "0.1.0"
 description = "Локальный дашборд и установщик srouter: мониторинг и управление цепочкой privoxy→xray→Reality."
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 license = { text = "Proprietary" }
 authors = [{ name = "srouter" }]
 dependencies = ["flask>=2.0"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.11",
     "Operating System :: MacOS",
     "Private :: Do Not Upload",
 ]
@@ -37,8 +37,10 @@ py-modules = [
     "codex_wrappers",
     "claude_wrappers",
     "codex_app_launcher",
+    "node_repl_proxy",
     "srouter_launchd",
     "install_lib",
+    "install_runtime",
     "install_plist",
     "install_config",
     "install_cleanup",
@@ -60,6 +62,7 @@ py-modules = [
     "dashboard_hotroutes",
     "hot_routes",
     "metrics_store",
+    "throughput",
     "speedtest_store",
     "proxy_errors",
     "node_selector",
@@ -77,6 +80,7 @@ py-modules = [
     "proxy_config_contract",
     "health",
     "health_probes",
+    "health_paths",
     "health_claude",
     "health_codex",
     "health_codenv",
@@ -100,6 +104,7 @@ py-modules = [
     "proxy_policy",
     "proxy_profiles",
     "proxy_routes",
+    "browser_diagnostics",
 ]
 
 [tool.setuptools.package-data]

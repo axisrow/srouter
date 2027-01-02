@@ -32,6 +32,8 @@ import os
 import re
 import shlex
 
+from contextvars import ContextVar
+
 import sys_probe
 from dashboard_common import _applescript_text
 from install_lib import BREW, NETWORKSETUP, ROUTE, SUDO
@@ -49,6 +51,11 @@ logger = logging.getLogger("privileged_ops")
 
 # Канонический непадающий runner (no-hidden-magic): sys_probe.run всегда возвращает dict, не бросает.
 _DEFAULT_RUN = sys_probe.run
+
+
+# Scoped to a confirmed Terminal operation. Other CLI and dashboard callers
+# retain their GUI bridge, even when running on another thread.
+terminal_admin = ContextVar("terminal_admin", default=None)
 
 
 def is_allowed(cmd) -> bool:
@@ -96,6 +103,8 @@ def build_osascript(cmd):
     безопасное вложение её в applescript-литерал. Двойная защита против arbitrary cmd exec.
     """
     cleaned = list(cmd[1:] if cmd and cmd[0] == SUDO else cmd)
+    if terminal_admin.get() is not None:
+        return [SUDO, "-n", "--", *cleaned]
     shell_cmd = " ".join(shlex.quote(str(a)) for a in cleaned)
     applescript = f'do shell script "{_applescript_text(shell_cmd)}" with administrator privileges'
     return [OSASCRIPT, "-e", applescript]

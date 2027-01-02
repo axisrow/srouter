@@ -237,3 +237,56 @@ def test_ide_app_server_started_by_a_cua_tool_has_no_confirmed_role(monkeypatch)
     observed = proxy_routes.snapshot()
     assert [(observed.processes[pid]["client"], observed.processes[pid]["profile"])
             for pid in ("26", "61")] == [("codex-ide", "codex-ide"), ("codex-server", "unknown")]
+
+
+@pytest.mark.parametrize("failure", ["missing_pid", "ps_error", "lsof_timeout"])
+def test_cli_partial_routes_keep_attempt_and_match_inventory(
+        monkeypatch, tmp_path, capsys, offline_proxy_audit, failure):
+    import srouter
+
+    state = _state(tmp_path, [GRANT])
+    args = ARGS.splitlines()[1] if failure == "missing_pid" else ARGS
+    _sample(monkeypatch, DIRECT + SOCKS, PROCESSES, args)
+    runner = proxy_routes.sys_probe.run
+
+    def degraded(cmd, timeout):
+        result = runner(cmd, timeout)
+        if failure == "ps_error" and cmd[:2] == ["/bin/ps", "-wwE"]:
+            result["rc"] = 1
+        if failure == "lsof_timeout" and cmd[0] == "/usr/sbin/lsof":
+            result["timeout"] = True
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", degraded)
+
+    def report(action):
+        rc = srouter.main(["proxy-policy", action, "--state", str(state)])
+        assert rc == (1 if failure == "lsof_timeout" else 0)
+        data = json.loads(capsys.readouterr().out)
+        assert data["partial"]
+        return data
+
+    profiles = report("inventory")["profiles"]
+    observed = report("observed")["observed"]
+    client = "desktop" if failure == "lsof_timeout" else "unknown"
+    assert profiles[client]["decisions"]["direct_forbidden"] == 1
+    assert {(row["client"], row["via"], row["state"]) for row in observed} == {
+        (client, "direct", "SYN_SENT"),
+        ("unknown" if failure == "ps_error" else "chromium", "xray", "ESTABLISHED"),
+    }
+
+
+def test_cli_inventory_rechecks_first_hop_after_reconnect(monkeypatch, tmp_path, capsys, offline_proxy_audit):
+    import srouter
+
+    state = _state(tmp_path, [GRANT])
+    for sockets, expected in (
+        (SOCKS, {"xray/ESTABLISHED": 1}),
+        (SOCKS.replace("ESTABLISHED", "SYN_SENT"), {"xray/SYN_SENT": 1}),
+        ("", {}),
+        (SOCKS, {"xray/ESTABLISHED": 1}),
+    ):
+        _sample(monkeypatch, sockets)
+        assert srouter.main(["proxy-policy", "inventory", "--state", str(state)]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["profiles"]["chromium"]["paths"] == expected

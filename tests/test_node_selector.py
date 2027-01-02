@@ -1421,9 +1421,9 @@ def test_surgical_select_replaces_outbound_and_commits(tmp_path):
     assert out["from"] == "sg-1" and out["to"] == "hk-1"
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
     ob = [o for o in cfg["outbounds"] if o["tag"] == "reality-out"][0]
-    assert ob["settings"]["vnext"][0]["address"] == "203.0.113.20", \
+    assert ob["settings"]["address"] == "203.0.113.20", \
         "outbound переехал на route_ip нового узла"
-    assert ob["settings"]["vnext"][0]["users"][0]["id"] == _HK_UUID
+    assert ob["settings"]["id"] == _HK_UUID
     assert ob["streamSettings"]["realitySettings"]["publicKey"] == _REAL_REALITY["public_key"]
     rule_after = cfg["routing"]["rules"][0]
     assert rule_after["domain"] == rule_before["domain"], "whitelist-домены не тронуты"
@@ -1677,7 +1677,7 @@ def test_surgical_select_rollback_write_failure_reported(tmp_path, monkeypatch):
     assert "rollback_failed_config_kept_new" in out["err"], out
     assert out["changed"] is True, "конфиг остался новым — changed честный"
     ob = json.loads(config_path.read_text(encoding="utf-8"))["outbounds"][0]
-    assert ob["settings"]["vnext"][0]["address"] == "203.0.113.20", "откат не удался"
+    assert ob["settings"]["address"] == "203.0.113.20", "откат не удался"
     assert _active_state(state_path) == {"name": "sg-1", "pending": None}
 
 
@@ -1747,7 +1747,7 @@ def test_surgical_select_converges_rotated_credentials_same_address(tmp_path):
     assert out["changed"] is True and out["step"] == "done", out
     ob = [o for o in json.loads(config_path.read_text(encoding="utf-8"))["outbounds"]
           if o["tag"] == "reality-out"][0]
-    assert ob["settings"]["vnext"][0]["users"][0]["id"] == _HK_UUID, "uuid сконвергировал"
+    assert ob["settings"]["id"] == _HK_UUID, "uuid сконвергировал"
     assert ob["streamSettings"]["realitySettings"]["publicKey"] == _REAL_REALITY["public_key"]
     assert ob["streamSettings"]["realitySettings"]["shortId"] == _REAL_REALITY["short_id"]
     assert any("stop" in c[0] and "xray" in c[0] for c in calls), "рестарт зван"

@@ -10,12 +10,15 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import plistlib
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
+from xml.parsers.expat import ExpatError
 
+import codex_app_launcher
 import health
 import install_restore
 import local_state
@@ -30,7 +33,8 @@ from install_lib import (
     load_known_markers,
 )
 
-# Codex (CLI + App) работает стабильно только через SOCKS5 (xray 10808) минуя privoxy (портит WS).
+# Codex (CLI + App) идёт напрямую в xray (10808), минуя privoxy (портит WS): ALL_PROXY — SOCKS5,
+# HTTP(S)_PROXY — HTTP-плечо того же входа (#499).
 # srouter install ставит ~/bin/codex + ~/bin/codex-app-proxy + launchctl env (через LaunchAgent
 # plist, переживает ребут) + ~/bin в PATH; uninstall убирает. Канон — _install_ppp_hook
 # (best-effort, marker-gate, строка-статус).
@@ -51,8 +55,9 @@ except BaseException:
 # дубликат в claude_wrappers тихо разошёлся бы при эволюции z.ai-политики).
 CODEX_NO_PROXY = _GUI_NO_PROXY
 # NO_PROXY для CLI-wrapper (~/bin/codex-srouter) — ТОЛЬКО loopback, БЕЗ z.ai. CLI-codex идёт через
-# SOCKS5 (managed путь, xray→VPS) — его NO_PROXY = санитизация унаследованного privoxy-окружения
-# (#96 core), НЕ provider-direct. z.ai-прямой-доступ релевантен moonbridge (GUI launchctl-gui выше),
+# xray (managed путь, xray→VPS; ALL_PROXY — SOCKS5, HTTP(S)_PROXY — HTTP-плечо того же входа, #499) —
+# его NO_PROXY = санитизация унаследованного privoxy-окружения (#96 core), НЕ provider-direct.
+# z.ai-прямой-доступ релевантен moonbridge (GUI launchctl-gui выше),
 # а не CLI-codex. Две разные границы = две константы (канон route-scope-not-shared-validator).
 CODEX_NO_PROXY_LOOPBACK = "localhost,127.0.0.1,::1"
 
@@ -153,6 +158,33 @@ def _looks_like_managed_codex_wrapper(path: str) -> bool:
     return marker_block.is_managed_artifact(path, CODEX_WRAPPERS[0][2])
 
 
+_APPLICATIONS = Path("/Applications")
+
+
+def _has_launchable_desktop_app() -> bool:
+    """Match the fixed bundles that codex-app-proxy can actually launch."""
+    for candidate in codex_app_launcher._APP_CANDIDATES:
+        bundle = Path(candidate)
+        try:
+            with (bundle / "Contents" / "Info.plist").open("rb") as stream:
+                info = plistlib.load(stream)
+            if not isinstance(info, dict):
+                continue
+            identifier = info.get("CFBundleIdentifier")
+            executable = info.get("CFBundleExecutable")
+            if not isinstance(identifier, str) or not identifier.strip():
+                continue
+            if (not isinstance(executable, str) or not executable or
+                    Path(executable).name != executable or executable in (".", "..") or "\0" in executable):
+                continue
+            binary = bundle / "Contents" / "MacOS" / executable
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return True
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
+            continue
+    return False
+
+
 def _codex_bin_path() -> str:
     """Абсолютный путь к реальному codex binary (не наш wrapper) — install-time GATE: отвечает только
     на вопрос «есть ли на диске независимый real codex» (если нет → WARN, wrapper не ставится). ПУТЬ сюда НЕ
@@ -168,6 +200,11 @@ def _codex_bin_path() -> str:
     for cand in (str(Path(BREW).parent / "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
         if Path(cand).exists() and not _looks_like_managed_codex_wrapper(cand):
             return cand
+    for app in ("ChatGPT.app", "Codex.app"):
+        cli = _APPLICATIONS / app / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        if (cli.is_file() and os.access(cli, os.X_OK) and cli.resolve() == cli
+                and not _looks_like_managed_codex_wrapper(str(cli))):
+            return str(cli)
     return ""  # не найден — _install_one_wrapper покажет WARN
 
 
@@ -239,11 +276,12 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
                     return (f"Codex {wrapper_path.name}: существует без srouter-маркера — не трогаем "
                             f"(удали вручную, если это твой старый wrapper).")
                 # legacy-маркер найден → мигрируем (продолжаем к рендеру, atomic write обновит файл).
-        codex_bin = _codex_bin_path()
-        if not codex_bin:
+        client = _WRAPPER_CLIENTS.get(template_name)
+        if not (client == "chatgpt_app" and _has_launchable_desktop_app()) and not _codex_bin_path():
+            if client == "chatgpt_app":
+                return f"Codex {wrapper_path.name}: ChatGPT.app/Codex.app и codex не найдены."
             return f"Codex {wrapper_path.name}: codex binary не найден — wrapper не установлен (установи codex)."
         template = (env.root / "launchagents" / template_name).read_text(encoding="utf-8")
-        client = _WRAPPER_CLIENTS.get(template_name)
         warn = ""
         if client is not None:
             proxy_url, warn = _client_proxy(env, client, _CODEX_PROXY_URL)
@@ -256,12 +294,12 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
         wrapper_path.chmod(0o755)
         if wrapper_path.name == CODEX_CLI_WRAPPER_NAME:
             # CLI-wrapper: best-effort layer (#144). Не fail-closed — честная граница = PF kill-switch.
-            note = (f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy). "
+            note = (f"Codex {wrapper_path.name}: установлен ({wrapper_path} — напрямую в xray, минуя privoxy). "
                     f"Best-effort (НЕ fail-closed): runtime-резолвит codex по PATH вызывающего. "
                     f"НЕ перехватывает прямой абсолютный путь к binary, `node codex.js` и вызов с "
                     f"другим PATH — настоящая fail-closed граница = PF kill-switch (isolate_firewall.py).")
         else:
-            note = f"Codex {wrapper_path.name}: установлен ({wrapper_path} — SOCKS5 минуя privoxy)."
+            note = f"Codex {wrapper_path.name}: установлен ({wrapper_path} — напрямую в xray, минуя privoxy)."
         return f"{note} ВНИМАНИЕ: {warn}" if warn else note
     except (OSError, ValueError, TypeError) as exc:
         # Файловые операции + PATH-манипуляции → OSError, ValueError, TypeError

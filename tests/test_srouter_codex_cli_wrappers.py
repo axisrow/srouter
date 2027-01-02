@@ -1,6 +1,7 @@
 """Общие test-cases srouter codex SOCKS5-wrappers + launchctl env + PATH.
 
-Codex (CLI + App) работает стабильно только через SOCKS5 (xray 10808) минуя privoxy (портит WS).
+Codex (CLI + App) идёт напрямую в xray (10808), минуя privoxy (портит WS): ALL_PROXY — SOCKS5,
+HTTP(S)_PROXY — HTTP-плечо того же входа, NODE_USE_ENV_PROXY=1 (#499).
 srouter install ставит ~/bin/codex-srouter + ~/bin/codex-app-proxy + LaunchAgent env-plist + ~/bin в PATH;
 uninstall убирает. Канон — _install_ppp_hook/_remove_ppp_hook (best-effort, marker-gate «чужое не
 трогать», строка-статус).
@@ -77,6 +78,8 @@ def test_install_creates_wrappers(monkeypatch, tmp_path):
     note = srouter._install_codex_wrappers(env)
 
     assert "установ" in note.lower(), f"install должен éxito: {note}"
+    assert "минуя privoxy" in note and "SOCKS5 минуя" not in note, \
+        f"статус install описывает текущий транспорт (HTTP-плечо + SOCKS5h, #499): {note}"
     for name, marker in markers.items():
         w = bin_dir / name
         assert w.exists(), f"~/bin/{name} создан"
@@ -87,20 +90,24 @@ def test_install_creates_wrappers(monkeypatch, tmp_path):
     assert _cli_wrapper_name() == "codex-srouter", "CLI-wrapper переименован в codex-srouter (#169)"
     assert (bin_dir / "codex-srouter").exists(), "wrapper под именем codex-srouter"
     assert not (bin_dir / "codex").exists(), "старого ~/bin/codex НЕТ (rename, коллизия устранена)"
-    # CLI wrapper: socks5h (DNS via proxy для GFW) + env -u санирует унаследованный прокси
-    # (от ~/.claude/settings.json env) + exec реального codex. Issue #96: без очистки privoxy
-    # из окружения Codex идёт через 8118 → privoxy режёт WS → "Falling back to HTTPS".
+    # CLI wrapper: контракт один для любого вызова (#499) — HTTP(S)_PROXY = HTTP-плечо того же входа
+    # xray, ALL_PROXY = socks5h (DNS via proxy для GFW), NODE_USE_ENV_PROXY=1 задан явно; env -u
+    # санирует унаследованный прокси (от ~/.claude/settings.json env) + exec реального codex.
+    # Issue #96: без очистки privoxy из окружения Codex идёт через 8118 → privoxy режёт WS →
+    # "Falling back to HTTPS".
     cli_text = (bin_dir / "codex-srouter").read_text(encoding="utf-8")
-    assert "socks5h://" in cli_text, "CLI использует socks5h (DNS via proxy)"
+    assert "socks5h://" in cli_text, "ALL_PROXY использует socks5h (DNS via proxy)"
     assert "exec " in cli_text, "CLI exec'ает реальный codex"
     # env -u для всех 8 прокси-переменных (верхний/нижний регистр + ALL_PROXY + NO_PROXY).
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                 "http_proxy", "https_proxy", "all_proxy",
                 "NO_PROXY", "no_proxy"):
         assert f"-u {var}" in cli_text, f"CLI очищает унаследованную {var} через env -u (#96)"
-    # НИ ОДНОГО упоминания privoxy/8118 — launcher не должен тащить HTTP-прокси.
+    # НИ ОДНОГО упоминания privoxy/8118 — launcher не должен тащить privoxy.
     assert "8118" not in cli_text, "CLI launcher не содержит privoxy-порт (#96)"
-    assert "-u NODE_USE_ENV_PROXY" in cli_text, "Node CLI не принимает SOCKS5h в HTTP_PROXY"
+    assert 'HTTP_PROXY="$HTTP_PROXY_URL" HTTPS_PROXY="$HTTP_PROXY_URL" ALL_PROXY="$PROXY"' in cli_text, \
+        "HTTP(S)_PROXY — HTTP-плечо, SOCKS5h только в ALL_PROXY: Node с флагом не принимает SOCKS (#499)"
+    assert "NODE_USE_ENV_PROXY=1" in cli_text, "флаг задан явно: сетевые Node-клиенты идут через прокси (#499)"
     assert "127.0.0.1:10808" in cli_text, "CLI指向 xray SOCKS5 10808"
     app_text = (bin_dir / "codex-app-proxy").read_text(encoding="utf-8")
     assert 'CHROMIUM_PROXY_URL="socks5://127.0.0.1:10808"' in app_text
@@ -165,8 +172,9 @@ def test_app_wrapper_renders_independent_client_ports(monkeypatch, tmp_path):
     assert "ВНИМАНИЕ" not in note, f"валидные настройки не дают предупреждений: {note}"
     app_text = (home / "bin" / "codex-app-proxy").read_text(encoding="utf-8")
     cli_text = (home / "bin" / "codex-srouter").read_text(encoding="utf-8")
-    # CLI — только свой порт.
+    # CLI — только свой порт, в обеих формах одного входа (#499).
     assert 'PROXY="socks5h://127.0.0.1:11080"' in cli_text
+    assert 'HTTP_PROXY_URL="http://127.0.0.1:11080"' in cli_text, "HTTP-плечо CLI — тот же настроенный порт"
     assert "10808" not in cli_text and "24680" not in cli_text, "CLI изолирован от App-порта"
     # App — три формы одного входа 24680.
     assert 'CHROMIUM_PROXY_URL="socks5://127.0.0.1:24680"' in app_text, \
@@ -269,9 +277,11 @@ def _install_with_fake_codex(monkeypatch, tmp_path, fake_codex):
 
 def test_cli_launcher_clears_inherited_privoxy_env(monkeypatch, tmp_path, fake_codex):
     """Интеграционный (#96 core): запуск ~/bin/codex-srouter с унаследованным privoxy-окружением →
-    дочерний codex видит SOCKS5, privoxy (8118) отсутствует. Доказывает env -u работает.
+    дочерний codex видит контракт xray, privoxy (8118) отсутствует. Доказывает env -u работает.
 
     Fake-codex дампит своё окружение построчно KEY=value — проверяем значения 8 переменных.
+    #499: HTTP(S)_PROXY — HTTP-плечо того же входа (Node с NODE_USE_ENV_PROXY не принимает SOCKS),
+    ALL_PROXY — SOCKS5h.
     """
     out_file = tmp_path / "child-env.txt"
     wrapper = _install_with_fake_codex(monkeypatch, tmp_path, fake_codex)
@@ -289,8 +299,11 @@ def test_cli_launcher_clears_inherited_privoxy_env(monkeypatch, tmp_path, fake_c
     child = dict(
         line.split("=", 1) for line in out_file.read_text(encoding="utf-8").splitlines() if "=" in line
     )
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-              "http_proxy", "https_proxy", "all_proxy"):
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        assert child[k] == "http://127.0.0.1:10808", \
+            f"{k} = HTTP-плечо входа xray в дочернем процессе (#499): {child[k]}"
+        assert "8118" not in child[k], f"{k} не содержит privoxy-порт"
+    for k in ("ALL_PROXY", "all_proxy"):
         assert child[k] == "socks5h://127.0.0.1:10808", \
             f"{k} = SOCKS5 в дочернем процессе (не унаследованный privoxy): {child[k]}"
         assert "8118" not in child[k], f"{k} не содержит privoxy-порт"
@@ -587,3 +600,236 @@ def test_cli_wrapper_loopback_only_no_zai():
         f"CLI-wrapper NO_PROXY loopback-only, БЕЗ z.ai: {srouter.CODEX_NO_PROXY_LOOPBACK}"
     assert "z.ai" in srouter.CODEX_NO_PROXY, \
         f"launchctl-gui NO_PROXY содержит z.ai (moonbridge): {srouter.CODEX_NO_PROXY}"
+
+
+# Три хука Ponytail (session_start, user_prompt_submit, subagent_start) — локальные Node-скрипты
+# одной формы: `node -e … hooks/<script>.js`. Заглушки повторяют форму, не трогая плагин.
+PONYTAIL_HOOKS = ("hooks/ponytail-activate.js", "hooks/ponytail-mode-tracker.js",
+                  "hooks/ponytail-subagent.js")
+_HOOK_STUB = '\'process.stdin.resume();process.stdin.on("end",()=>console.log(process.argv[1]))\''
+# Деревья Codex, где хуки берут env самого процесса app-server (снимок при старте сессии): общий
+# daemon — супервизор наследует env запуска; exec — app-server внутри процесса; TUI --no-daemon.
+_CODEX_TREES = [("app-server", "daemon", "start"), ("app-server", "daemon", "update"),
+                ("exec", "--sandbox", "read-only"), ("--no-daemon",)]
+
+
+def _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body, proxy_url="socks5h://127.0.0.1:10808"):
+    """Обёртка во временный HOME + заглушка codex (body — её тело на sh). Нет сети, модели и Codex.
+    Наследованное окружение — как у потока десктопа: флаг и SOCKS в https_proxy (#499)."""
+    import shutil
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is not installed")
+    # Флаг NODE_USE_ENV_PROXY Node читает с 24: на младшем сетевой тест уходил бы direct, а не в skip.
+    major = subprocess.run([node, "-p", "process.versions.node.split('.')[0]"],
+                           capture_output=True, text=True, timeout=30).stdout.strip()
+    if not major.isdigit() or int(major) < 24:
+        pytest.skip(f"Node {major or '?'} не читает NODE_USE_ENV_PROXY (нужно 24+)")
+    home = _mock_home(monkeypatch, tmp_path)
+    stub = tmp_path / "real" / "codex"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: str(stub))
+    monkeypatch.setattr(codex_wrappers, "_client_proxy", lambda env, client, default: (proxy_url, ""))
+    assert "установлен" in srouter._install_codex_wrappers(_env(tmp_path))
+    inherited = {**os.environ, "PATH": f"{stub.parent}:/usr/bin:/bin", "TEST_NODE": node,
+                 "NODE_USE_ENV_PROXY": "1", "HTTPS_PROXY": "socks5h://127.0.0.1:9",
+                 "https_proxy": "socks5h://127.0.0.1:9"}
+    return home / "bin" / "codex-srouter", inherited
+
+
+@pytest.mark.parametrize("argv", _CODEX_TREES)
+def test_codex_tree_runs_three_local_hooks_with_node_env_proxy(monkeypatch, tmp_path, argv):
+    """#499: в каждом дереве Codex (daemon, exec, TUI --no-daemon) три локальных Node-хука стартуют
+    с NODE_USE_ENV_PROXY=1: HTTP(S)_PROXY — HTTP-плечо, ALL_PROXY — SOCKS5h. С SOCKS в HTTP(S)_PROXY
+    Node падает до исполнения скрипта; без флага хуки идут, но сетевые Node-клиенты уходят direct."""
+    command = " ".join(argv)
+    hooks = " ".join(PONYTAIL_HOOKS)
+    body = (f'test "$*" = "{command}" || exit 55\n'
+            'test "$NODE_USE_ENV_PROXY" = 1 || exit 59\n'
+            'test "$ALL_PROXY" = "socks5h://127.0.0.1:10808" || exit 57\n'
+            + f'for hook in {hooks}; do\n'
+            + f'  "$TEST_NODE" -e {_HOOK_STUB} "$hook" </dev/null || exit 56\n'
+            + 'done\n')
+    wrapper, inherited = _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body)
+    result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == list(PONYTAIL_HOOKS)
+
+
+@pytest.mark.parametrize("argv", _CODEX_TREES)
+def test_codex_tree_node_network_client_only_goes_through_proxy(monkeypatch, tmp_path, argv):
+    """#499: сетевой Node-клиент любого дерева Codex не уходит direct: запрос видит только прокси,
+    недоступный прокси — ошибка, а не прямой выход. Прокси-заглушка вместо живого xray."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.command, self.path))
+            self.send_response(502)
+            self.end_headers()
+
+        def do_CONNECT(self):
+            # Node 24.22 туннелирует даже HTTP. Отвечаем на вложенный GET локально.
+            seen.append((self.command, self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.close_connection = False
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    fetch = ('\'fetch(process.argv[1]).then(r=>console.log("status",r.status))'
+             '.catch(e=>console.log("err",e.cause?e.cause.code||e.cause.message:e.message))\'')
+    target = "http://192.0.2.1/"  # TEST-NET-1: напрямую недостижим, ответить может только прокси
+    command = " ".join(argv)
+    body = (f'test "$*" = "{command}" || exit 55\n'
+            + f'exec "$TEST_NODE" -e {fetch} {target}\n')
+    wrapper, inherited = _install_wrapper_with_fake_codex(
+        monkeypatch, tmp_path, body, proxy_url=f"socks5h://127.0.0.1:{server.server_address[1]}")
+    result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
+    assert (result.returncode, result.stdout.strip()) == (0, "status 502"), result.stderr
+    assert seen in ([("GET", target)], [("CONNECT", "192.0.2.1:80"), ("GET", "/")])
+    server.shutdown()
+    server.server_close()
+    result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0 and result.stdout.strip() == "err ECONNREFUSED", result.stderr
+
+
+@pytest.mark.parametrize("argv", [("exec", "--json", "app-server daemon start"), ("--", "app-server"), ()])
+def test_cli_wrapper_contract_is_the_same_for_every_call(monkeypatch, tmp_path, argv):
+    """#499: контракт не зависит от argv — TUI, exec и полезная нагрузка после -- получают ту же форму,
+    что и daemon. Раньше вне app-server шли шесть SOCKS5h без флага: сетевые Node-клиенты деревьев exec
+    и TUI --no-daemon уходили direct, а daemon, пересозданный из TUI, наследовал этот же env.
+    HTTP-плечо — тот же настроенный порт, что и SOCKS5h; флаг задаёт обёртка, даже если наследовался 0."""
+    http, socks = "http://127.0.0.1:11080", "socks5h://127.0.0.1:11080"
+    loopback = "localhost,127.0.0.1,::1"
+    body = "".join(f'test "${var}" = "{value}" || exit {rc}\n' for var, value, rc in (
+        ("HTTP_PROXY", http, 57), ("HTTPS_PROXY", http, 57), ("http_proxy", http, 57),
+        ("https_proxy", http, 57), ("ALL_PROXY", socks, 57), ("all_proxy", socks, 57),
+        ("NODE_USE_ENV_PROXY", "1", 59), ("NO_PROXY", loopback, 61), ("no_proxy", loopback, 61)))
+    wrapper, inherited = _install_wrapper_with_fake_codex(monkeypatch, tmp_path, body, proxy_url=socks)
+    inherited["NODE_USE_ENV_PROXY"] = "0"
+    result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0, result.stderr
+
+
+def test_repair_desktop_without_cli(monkeypatch, tmp_path, capsys):
+    import plistlib
+
+    import codex_app_launcher
+    import srouter_cli
+
+    home = _mock_home(monkeypatch, tmp_path)
+    bundle = tmp_path / "ChatGPT.app"
+    other = tmp_path / "Codex.app"
+    monkeypatch.setattr(codex_app_launcher, "_APP_CANDIDATES", (str(bundle), str(other)))
+    override = tmp_path / "Other.app"
+    (override / "Contents" / "MacOS").mkdir(parents=True)
+    (override / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.example.other", "CFBundleExecutable": "app"}))
+    foreign_binary = override / "Contents" / "MacOS" / "app"
+    foreign_binary.touch()
+    foreign_binary.chmod(0o755)
+    monkeypatch.setenv("SROUTER_CODEX_APP_BUNDLE", str(override))
+    monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: "")
+    monkeypatch.setattr(srouter_cli, "_env_from_args", lambda args: _env(tmp_path))
+    monkeypatch.setattr(srouter_cli, "_install_claude_app_wrapper", lambda env: "")
+    wrapper = home / "bin/codex-app-proxy"
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    bundle.mkdir()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    contents = bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    info = contents / "Info.plist"
+    info.write_bytes(b"<broken>")
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.example.codex",
+                                     "CFBundleExecutable": "missing"}))
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    binary = contents / "MacOS" / "missing"
+    binary.touch()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    binary.chmod(0o755)
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not _cli_wrapper_path().exists()
+    assert os.access(wrapper, os.X_OK), capsys.readouterr().out
+    assert "__SROUTER_" not in wrapper.read_text()
+    assert "srouter wrappers chatgpt-env install" in wrapper.read_text()
+    assert "маршрут не проверен" in wrapper.read_text()
+
+
+def test_bundled_cli_login_shell(monkeypatch, tmp_path):
+    import shutil
+
+    import socket
+    import threading
+
+    zsh = shutil.which("zsh")
+    if not zsh:
+        pytest.skip("requires zsh")
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(codex_wrappers, "_APPLICATIONS", home / "Applications")
+    render = codex_wrappers._render_codex_wrapper
+    monkeypatch.setattr(codex_wrappers, "_render_codex_wrapper",
+                        lambda t, url: render(t.replace("/Applications/", f"{home}/Applications/"), url))
+    cli = home / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('#!/bin/sh\necho "bundle $1 $HTTPS_PROXY"\n')
+    assert not codex_wrappers._codex_bin_path()
+    cli.write_bytes(cli.read_bytes() + b"# \xff\n")
+    cli.chmod(0o755)
+    assert codex_wrappers._codex_bin_path() == str(cli)
+    _, template, marker = srouter.CODEX_WRAPPERS[0]
+    codex_wrappers._install_one_wrapper(env, _cli_wrapper_path(), template, marker)
+    codex_wrappers._install_codex_zsh_function(env)
+
+    def run():
+        return subprocess.run([zsh, "-lic", "codex --version"], timeout=5, capture_output=True,
+                              text=True, env={"PATH": f"{home}/bin:/usr/bin:/bin", "HOME": str(home)})
+
+    assert run().stdout.strip() == "bundle --version http://127.0.0.1:10808"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        requests = []
+
+        def accept():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(3)
+                requests.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+
+        proxy = f"socks5h://127.0.0.1:{listener.getsockname()[1]}"
+        monkeypatch.setattr(codex_wrappers, "_client_proxy", lambda *args: (proxy, ""))
+        codex_wrappers._install_one_wrapper(env, _cli_wrapper_path(), template, marker)
+        cli.write_text("#!/bin/sh\nexec curl -qsS --max-time 3 http://127.0.0.2:1/test\n")
+        worker = threading.Thread(target=accept, daemon=True)
+        worker.start()
+        assert run().stdout == "OK"
+        worker.join(timeout=5)
+        assert requests[0].startswith(b"GET http://127.0.0.2:1/test ")
+    standalone = home / "bin/codex"
+    standalone.write_text("#!/bin/sh\necho standalone\n")
+    standalone.chmod(0o755)
+    assert run().stdout.strip() == "standalone"
+    cli.rename(cli.with_name("codex-new"))
+    standalone.unlink()
+    assert run().returncode == 127
+    cli.symlink_to(_cli_wrapper_path())
+    assert not codex_wrappers._codex_bin_path()
+    assert run().returncode == 127

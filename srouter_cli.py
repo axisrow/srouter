@@ -70,6 +70,7 @@ import go_proxy  # 2026-09-30: тумблер Go-модулей в обход GF
 import isolate_firewall  # protect: вкл/откл PF-изоляции Anthropic (strict-подсети, 2026-10-09)
 import vscode_proxy  # issue #185: scoped SOCKS5 для codex-расширения через VSCode http.proxy
 import ao_proxy  # issue #436: scmProxyUrl AO-демона синхронен с эффективным прокси srouter
+import node_repl_proxy  # issue #492: прокси окружения MCP node_repl (config.toml · mcp_servers.node_repl.env)
 import health  # doctor-проверки стека
 import privoxy_audit  # пассивный root-owned аудит lifecycle-команд Privoxy (#122)
 import privoxy_system  # root-gated system LaunchDaemon для Privoxy (#122)
@@ -402,7 +403,32 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
             f"{path_note}\n"
             f"{codex_iso_note}\n"
             f"{claude_note}\n"
+            "Если чат идёт через ChatGPT, ассистент не должен закрывать его или запускать скрипт перезапуска.\n"
+            "Для применения новых параметров сохраните итог и шаги отката. Если обёртка установлена, "
+            "сами выйдите из ChatGPT (⌘Q) и запустите ~/bin/codex-app-proxy.\n"
+            "Автовозврат не гарантирован. После возврата проверьте srouter doctor и маршрут запроса приложения.\n"
             f"Дашборд: http://127.0.0.1:8787  (srouter status — проверить)")
+
+
+def _runtime_ready(env):
+    import shutil
+    import subprocess
+    import install_runtime
+
+    python = getattr(env, "python_bin", sys.executable)
+    try:
+        # Keep the venv symlink intact. launchd cannot rely on the shell PATH.
+        env.python_bin = os.path.abspath(shutil.which(python) or python)
+        result = subprocess.run([env.python_bin, "-I", install_runtime.__file__],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            return True
+        reason = result.stderr.strip() or f"exit {result.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc)
+    print(f"install: {python}: {reason}. Нужны Python 3.11+ и flask. "
+          "Создайте venv по README и укажите --python .venv/bin/python", file=sys.stderr)
+    return False
 
 
 def cmd_install(args) -> int:
@@ -414,6 +440,9 @@ def cmd_install(args) -> int:
     """
     env = _env_from_args(args)
     runner = make_privileged_runner(run)
+
+    if not _runtime_ready(env):
+        return 2
 
     # 1) Discovery (ничего не пишет).
     try:
@@ -456,6 +485,11 @@ def cmd_install(args) -> int:
         print("install отменён.")
         return 1
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_install(args, env, choices, runner), execute=run)
+
+
+def _apply_confirmed_install(args, env, choices, runner):
     # record-режим истории install_restore — из PRE-apply state (после apply сам этап уже
     # создал бы install_files, и legacy-различие стёрлось бы; см. should_record_install_files).
     record = should_record_install_files(env)
@@ -534,6 +568,112 @@ def cmd_wrappers_codex_app(args) -> int:
     return 0 if st["status"] == "ok" else 1
 
 
+_NODE_REPL_STATES = {"managed-on": "корректно", "absent": "отсутствует", "foreign": "чужая",
+                     "mixed": "частично", "unknown": "неизвестно"}
+
+
+def _print_node_repl_native(report):
+    """Результат для нативного MCP — по конфигурации, без выводов из песочницы дочернего JS."""
+    foreign = ", ".join(f"{key}={value}" for key, value in report["foreign"].items())
+    if report["state"] == "managed-on":
+        return f"{len(report['managed'])} из {len(node_repl_proxy.KEYS)} ключей на месте — новые экземпляры node_repl получат маршрут"
+    if report["managed"]:
+        return (f"на месте {len(report['managed'])} из {len(node_repl_proxy.KEYS)}; "
+                + ("чужие: " + foreign if foreign else "отсутствуют: " + ", ".join(report["absent"])))
+    if foreign:
+        return f"чужие значения: {foreign} — srouter их не перезаписывает без --force"
+    detail = f"; {report['detail']}" if report["detail"] else ""
+    if report["server"] is False:
+        return f"ключи прокси отсутствуют{detail}"
+    return "ключи прокси отсутствуют — новые экземпляры node_repl идут напрямую" + detail
+
+
+def _print_node_repl_status(report, processes):
+    state = report["state"]
+    print(f"node-repl-proxy: {_NODE_REPL_STATES[state]} ({state})")
+    print(f"  источник: {report['config']} → {node_repl_proxy.SOURCE}")
+    print(f"  владелец секции: {report['owner']}")
+    if state == "unknown":
+        print(f"  причина: {report['detail'] or report['proxy_err']}")
+    else:
+        print(f"  значения: clients.{node_repl_proxy.CLIENT} ({report['proxy_source']}) → "
+              f"HTTP(S)_PROXY {report['proxy']}, ALL_PROXY {report['socks']}, NO_PROXY loopback, "
+              "NODE_USE_ENV_PROXY=1")
+        print(f"  нативный MCP: {_print_node_repl_native(report)}")
+        print(f"  дочерний JS: {node_repl_proxy.JS_NOTE}")
+        print("  применено srouter: rollback вернёт прежние значения" if report["lease"] else
+              "  srouter значения не записывал: rollback снимет ключи по совпадению значения")
+    if processes["error"] or processes["partial"]:
+        print(f"  процессы: снимок неполный ({processes['error'] or 'частичный снимок'})")
+    for title, group in (("нативный MCP", "native"), ("дочерний JS", "js")):
+        if not processes[group]:
+            state_text = "неизвестно" if processes["error"] or processes["partial"] else "не запущены"
+            print(f"  процессы · {title}: {state_text}")
+        for row in processes[group]:
+            env = "неизвестно"
+            if row["node_env_proxy"] is not None:
+                flag = "NODE_USE_ENV_PROXY=1" if row["node_env_proxy"] else "NODE_USE_ENV_PROXY не задан"
+                env = f"{', '.join(row['proxy']) or 'без прокси-переменных'}; {flag}"
+            empty = "неизвестно" if processes["error"] or processes["partial"] else "нет"
+            print(f"  процессы · {title} PID {row['pid']}: env {env}; сокеты: {', '.join(row['sockets']) or empty}")
+    if state == "managed-on":
+        print("  после обновления или перезапуска Codex проверь снова: "
+              "srouter node-repl-proxy status")
+    elif state != "unknown":
+        if report["server"] is False:
+            print("  секцию создаёт ChatGPT.app/Codex при запуске; затем: srouter node-repl-proxy restore")
+        elif report["foreign"]:
+            print("  восстановление: srouter node-repl-proxy restore --force "
+                  "(чужие строки сохраняются в лизинг, их вернёт rollback)")
+        else:
+            print("  восстановление: srouter node-repl-proxy restore")
+
+
+def cmd_node_repl_proxy(args) -> int:
+    """status|restore|rollback прокси окружения MCP node_repl (node_repl_proxy, #492).
+
+    status — диагностика [mcp_servers.node_repl.env] отдельно от desktop-node и глобального
+    окружения: rc 0 — корректна, 1 — отсутствует/чужая, 2 — нечитаема. restore/rollback —
+    явные действия с бэкапом и атомарной записью; работающие сессии не прерывают — маршрут
+    получают только новые экземпляры node_repl после перечитывания конфигурации.
+    """
+    paths = {"path": getattr(args, "config", None),
+             "state_path": getattr(args, "state", None) or InstallEnv.from_env().state_path}
+    action = getattr(args, "node_repl_action", "status")
+    if action == "status":
+        report = node_repl_proxy.status(**paths)
+        import proxy_routes
+        snapshot = proxy_routes.snapshot()
+        _print_node_repl_status(report, node_repl_proxy.live(snapshot))
+        check = node_repl_proxy.helper_check(snapshot, report)
+        if check:
+            print("  нативный MCP · " + check["detail"])
+        return {"managed-on": 0, "unknown": 2}.get(report["state"], 1)
+    if action == "restore":
+        result = node_repl_proxy.restore(force=bool(getattr(args, "force", False)), **paths)
+    else:
+        result = node_repl_proxy.rollback(**paths)
+    if not result["ok"]:
+        print(f"node-repl-proxy: отказ — {result['err']}")
+        if result.get("conflict"):
+            print("  перезаписать осознанно: srouter node-repl-proxy restore --force "
+                  "(прежние строки сохраняются в лизинг, их вернёт rollback)")
+        return 1
+    if not result["changed"]:
+        print("node-repl-proxy: " + ("откатывать нечего — ключей srouter в конфиге нет."
+                                     if action == "rollback" else "настройка уже корректна — ничего не изменено."))
+    elif action == "restore":
+        print(f"node-repl-proxy: восстановлено — {len(node_repl_proxy.KEYS)} ключей прокси в "
+              f"{node_repl_proxy.SOURCE}. Бэкап: {result['backup']}")
+        print("  Работающие сессии не прерываются: маршрут получат новые экземпляры node_repl после "
+              "перечитывания конфигурации. Проверка новых процессов: srouter node-repl-proxy status")
+    else:
+        kept = f"; сохранены изменённые после restore: {', '.join(result['kept'])}" if result["kept"] else ""
+        print(f"node-repl-proxy: откат — снято {len(result['removed'])}, возвращено прежних "
+              f"{len(result['restored'])}{kept}." + (f" {result['err']}" if result.get("err") else ""))
+    return 0
+
+
 def cmd_uninstall(args, *, runner=None) -> int:
     """Вернуть прежние настройки; данные и зависимости удалять только по отдельному выбору."""
     env = _env_from_args(args)
@@ -568,15 +708,18 @@ def cmd_uninstall(args, *, runner=None) -> int:
         print("uninstall отменён.")
         return 1
 
-    stopped = stop_uninstall_agents(env, runner)
-    if not stopped.get("ok"):
-        print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
-        return 2
-    try:
-        optional = _remove_optional_features(env, runner)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        optional = {"ok": False, "errors": ["Дополнительные интеграции: " + str(exc)]}
+    # The scoped ticket deliberately cannot authorize the protected helper,
+    # which requires fresh authentication. Refuse before any teardown or sudo.
+    if (getattr(runner, "terminal_auth", False) and sys.stdin.isatty()
+            and _protected_privoxy_for_uninstall(env, state_path)):
+        return _refuse_protected_uninstall()
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_uninstall(
+        args, env, state_path, runner, purge, remove_deps), execute=run)
+
+
+def _protected_privoxy_for_uninstall(env, state_path):
     protected_state = bool(state_path) and privoxy_system.state_protected(state_path)
     physical_protected = False
     if isinstance(env, InstallEnv) and state_path:
@@ -587,8 +730,30 @@ def cmd_uninstall(args, *, runner=None) -> int:
             )
         except OSError:
             pass
-    if physical_protected or protected_state:
-        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=run,
+    return physical_protected or protected_state
+
+
+def _refuse_protected_uninstall():
+    print("uninstall остановлен: сначала выполните отдельную команду srouter privoxy unprotect. "
+          "Агенты и настройки не изменены.", file=sys.stderr)
+    return 2
+
+
+def _apply_confirmed_uninstall(args, env, state_path, runner, purge, remove_deps):
+    # Recheck after authorization: protection may have appeared while waiting.
+    if privileged_ops.terminal_admin.get() is not None and _protected_privoxy_for_uninstall(env, state_path):
+        return _refuse_protected_uninstall()
+    stopped = stop_uninstall_agents(env, runner)
+    if not stopped.get("ok"):
+        print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
+        return 2
+    try:
+        optional = _remove_optional_features(env, runner)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        optional = {"ok": False, "errors": ["Дополнительные интеграции: " + str(exc)]}
+
+    if _protected_privoxy_for_uninstall(env, state_path):
+        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=runner,
                                              require_tty=not getattr(args, "yes", False))
         if not protected.get("ok"):
             print(f"uninstall остановлен: защищённый privoxy не восстановлен ({protected.get('error', 'unknown')})",
@@ -636,8 +801,11 @@ def cmd_uninstall(args, *, runner=None) -> int:
     # issue #436: снять НАШЕ scmProxyUrl AO-демона (xray остановлен — мёртвый socks в
     # настройке демона ломал бы его SCM-клиентов). Value-match: чужое не трогаем (#112).
     ap = ao_proxy.disable()
+    # issue #492: снять НАШИ ключи прокси из [mcp_servers.node_repl.env] — после остановки xray
+    # мёртвый прокси в окружении MCP ломал бы node_repl. Value-match: чужое не трогаем (#112).
+    np_ = node_repl_proxy.rollback(state_path=state_path)
     for label, status in (("Claude Code", cp), ("git github-proxy", gp), ("VSCode", vp),
-                          ("AO scm-proxy", ap)):
+                          ("AO scm-proxy", ap), ("node_repl MCP", np_)):
         if not status.get("ok") or status.get("err"):
             errors.append(f"{label} не восстановлен: {status.get('err', 'unknown')}")
 
@@ -1107,7 +1275,7 @@ def cmd_proxy_policy(args) -> int:
         snap = proxy_routes.snapshot()
         report["observed"] = proxy_policy.observed(snap)
         report["observation_error"] = snap.error
-        report["partial"] = bool(snap.partial)
+        report["partial"] = snap.partial or any(p.get("role_unconfirmed") for p in snap.processes.values())
         report["roles_confirmed"] = bool(snap.roles_confirmed)
         observation_error = snap.error
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1116,11 +1284,47 @@ def cmd_proxy_policy(args) -> int:
 
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
+    if getattr(args, "browsers", None) is not None:
+        import browser_diagnostics
+
+        try:
+            report = browser_diagnostics.report(args.browsers)
+        except (OSError, ValueError, RecursionError):
+            print("Не удалось прочитать замеры браузеров. Проверьте JSON по примеру в README.", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0
+    if getattr(args, "cached", False):
+        event = health.cached_health_transition()
+        print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
+        return 0 if event["status"] == "ok" else 1
     state = getattr(args, "state", None)
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
+    if getattr(args, "json", False):
+        event = health.health_transition(result, time.time())
+        # Не экспортируем произвольные сообщения проб, окружение и снимки процессов.
+        checks = []
+        for check in result["checks"]:
+            row = {key: check[key] for key in ("id", "name", "ok", "info") if key in check}
+            if "detail" in check and (check.get("id") in ("service", "production", "diagnostic")
+                                      or check["name"].startswith(("DNS ", "dashboard ("))):
+                row["detail"] = check["detail"]
+            checks.append(row)
+        print(json.dumps(dict(event, source="doctor", checks=checks), sort_keys=True, ensure_ascii=False))
+        return 0 if event["status"] == "ok" else 1
     health._print_report(result)
     health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
+
+
+def _print_github_policy():
+    import local_state_routing
+
+    policy = local_state_routing.github_proxy_policy(git_proxy._PROXY)
+    print(f"  Xray · github.com: {policy} (конфигурация локального SOCKS, без проверки трафика)")
+    if not policy.startswith("upstream"):
+        print("  ВНИМАНИЕ: туннель не подтверждён. Проверь srouter routing list и порядок правил. "
+              "Если нужен туннель, добавь domain:github.com в разрешённые домены upstream.")
 
 
 def cmd_git_proxy(args) -> int:
@@ -1156,6 +1360,8 @@ def cmd_git_proxy(args) -> int:
         else:
             print(f"Вердикт: git→github идёт через {eff.get('proxy')} "
                   f"(слой {eff['layer']}: {eff.get('detail')}).")
+        if st.get("state") == "managed-on" or eff.get("proxy") == git_proxy._PROXY:
+            _print_github_policy()
         print("Управление: srouter git-proxy enable [--force] / disable [--full]")
         return 0
 
@@ -1171,6 +1377,7 @@ def cmd_git_proxy(args) -> int:
                 print(f"git-proxy: не включён ({r.get('err')}).")
             return 1
         print(f"git-proxy: включён ({r.get('proxy')}) — ключ {git_proxy.KEY} в ~/.gitconfig.")
+        _print_github_policy()
         lo = git_proxy.local_override()
         if lo["present"]:
             print(f"  ВНИМАНИЕ: локальный override .git/config ЭТОГО репо ({lo['values']}) "
@@ -1908,9 +2115,27 @@ def cmd_ssh_status(args):
             "НЕТ — включи `srouter ssh route on`"
     else:
         state_txt = f"неизвестно ({st.get('err', 'failed')})"
-    print(f"ssh route: правило port 22: {state_txt}")
+    print(f"ssh route: правило port 22 внутри Xray: {state_txt}")
     import ssh_client_config
-    audit_res = ssh_client_config.audit(config_path=getattr(args, "config", None))
+    config = getattr(args, "config", None)
+    snapshot = getattr(args, "ssh_g", None)
+    interface = getattr(args, "route_interface", None)
+    stderr_path = getattr(args, "ssh_stderr", None)
+    if stderr_path is not None and snapshot is None:
+        print("--ssh-stderr требует --ssh-g", file=sys.stderr)
+        return 2
+    if snapshot is not None:
+        detail = ssh_client_config.effective_transport(snapshot, interface, stderr_path=stderr_path)
+        print(f"Снимок ssh -G: {detail}")
+        return 0
+    if config == "/dev/null":
+        print("ssh -F /dev/null: конфиги игнорируются. Без явного ProxyCommand или "
+              f"ProxyJump — {ssh_client_config.system_route(interface)}.")
+        return 0
+    if interface is not None:
+        print("--route-interface требует --ssh-g или --config /dev/null", file=sys.stderr)
+        return 2
+    audit_res = ssh_client_config.audit(config_path=config)
     print(f"ssh аудит: {audit_res.get('status')} — {audit_res.get('detail', '')}")
     return 0
 
@@ -2005,6 +2230,11 @@ def build_parser() -> argparse.ArgumentParser:
     ]:
         p = sub.add_parser(name, help=help_text)
         add_env_flags(p)
+        if name == "doctor":
+            p.add_argument("--json", action="store_true", help="Вывести статус и проверки как JSON.")
+            p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
+            p.add_argument("--browsers", nargs="?", const="", metavar="JSON",
+                           help="Только снимок Chromium и WebKit, дополнительно файл замеров из README.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "
@@ -2122,6 +2352,27 @@ def build_parser() -> argparse.ArgumentParser:
     ao_codex = sub.add_parser("ao-codex-proxy", help="Прокси новых процессов Codex в AO, отдельно от SCM.")
     ao_codex.add_argument("action", choices=("status", "sync", "clear"))
     ao_codex.set_defaults(func=cmd_ao_codex_proxy)
+
+    # node-repl-proxy (#492): прокси окружения MCP node_repl живёт только в таблице env самого
+    # сервера; ChatGPT.app перезаписывает таблицу при запуске — настройку проверяем и восстанавливаем явно.
+    p_nrp = sub.add_parser(
+        "node-repl-proxy",
+        help="Прокси окружения MCP node_repl (Codex/ChatGPT.app): status | restore | rollback.")
+    p_nrp_sub = p_nrp.add_subparsers(dest="node_repl_action", required=True)
+    for sub_name, sub_help in (
+        ("status", "Диагностика [mcp_servers.node_repl.env]: отсутствует / корректно / чужая."),
+        ("restore", "Восстановить ключи прокси (бэкап, атомарная запись; чужие — только --force)."),
+        ("rollback", "Точечный откат: снять только ключи srouter, вернуть прежние строки."),
+    ):
+        sp = p_nrp_sub.add_parser(sub_name, help=sub_help)
+        sp.add_argument("--config", default=None,
+                        help="Путь к config.toml (по умолчанию $CODEX_HOME/config.toml или ~/.codex/config.toml).")
+        sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
+        if sub_name == "restore":
+            sp.add_argument("--force", action="store_true",
+                            help="Перезаписать ЧУЖИЕ значения ключей прокси (#307); прежние строки "
+                                 "сохраняются в лизинг и возвращаются rollback.")
+        sp.set_defaults(func=cmd_node_repl_proxy)
 
     # go-proxy (2026-09-30): тумблер Go-модулей в обход GFW. proxy.golang.org — чёрная дыра
     # напрямую; транспортного конфига у Go нет → режимы mirror (GOPROXY=goproxy.cn) и
@@ -2295,7 +2546,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
     sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                     help="Путь к production xray-config.json.")
-    sp.add_argument("--config", default=None, help="Путь к ssh-конфигу (по умолчанию ~/.ssh/config).")
+    source = sp.add_mutually_exclusive_group()
+    source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
+    source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
+    sp.add_argument("--ssh-stderr", metavar="FILE",
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для различения локального SOCKS5, SSH подключения, identification, ключа и аутентификации.")
+    sp.add_argument("--route-interface", metavar="IFACE",
+                    help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)
 
     # speedtest (2026-10-12): ручной замер скорости с записью в журнал

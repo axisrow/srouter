@@ -950,6 +950,7 @@ def _metrics_payload(hours):
         payload["status"] = "disabled"
         return payload
     payload["attribution"] = health.cached_attribution()
+    payload["throughput"] = health.cached_throughput()
     events = metrics_store.read_timing_events(hours=None)  # весь retention для baseline
     if events:
         # Legacy top-level summary — ТОЛЬКО канареечная серия (+None): деградация

@@ -158,14 +158,40 @@ srouter следит за связностью активного интерфе
 
 ## Установка (локальная часть, macOS)
 
+### Если установку ведёт ассистент
+
+1. Назовите уже известные адрес и порт один раз. Пароли в чат не отправляйте.
+   Штатный Xray принимает SOCKS5 локально и использует узел VLESS/Reality для туннеля.
+   Одного адреса удалённого SOCKS5 с паролем для такой установки недостаточно.
+2. Посмотрите план `srouter install`. Он затрагивает службы, DNS, автозапуск и настройки
+   отдельных программ. Через туннель идут выбранные правилами назначения. Выбирать между
+   Terminal и всем Mac не нужно. Если заняты порты, затронут действующий VPN, ручной прокси
+   или текущая связь, ответьте **N**. Иначе подтвердите план один раз (**y**).
+   macOS может отдельно запросить права администратора.
+3. Если локальный Xray недоступен, оставьте системный прокси как есть. Проверьте
+   `./install.sh plan` и восстановите стек через `srouter install` после устранения конфликта.
+   Не подставляйте удалённый сервер вместо локального входа. Для отката управляемых
+   изменений проверьте план `srouter uninstall` и сохраните резервные копии.
+4. Уже открытый ChatGPT может не получить новые параметры до следующего запуска.
+   Ассистент не закрывает свой клиент. Сохраните итог и шаги отката. Когда удобно,
+   сами завершите ChatGPT через ⌘Q и запустите `~/bin/codex-app-proxy` в Terminal,
+   если обёртка установлена. После возвращения проверьте флаг запуска через
+   `srouter wrappers codex-app status`, затем `srouter doctor`
+   (есть активные сетевые пробы) и маршрут нового запроса из приложения.
+   До проверки связь через нужный маршрут не подтверждена.
+
 > Нужен Homebrew. Часть действий (DNS на :53, маршруты) требует пароль администратора.
-> Два пути: **sudo** (один пароль, потом ноль диалогов) или **osascript** (GUI-диалог при каждом
-> привилегированном действии). Выбирайте под свои условия.
+> Запускайте install и uninstall от своего пользователя в Terminal. После подтверждения
+> плана srouter один раз вызывает sudo -v, затем использует sudo -n и в конце sudo -k.
+> При истечении прав повторите команду. Если Privoxy требует свежую авторизацию,
+> выполните его отдельную команду до удаления. Без TTY остаётся GUI-режим.
 
 ```bash
-# 1. Поставить команду srouter (в активный python3 — в нём же лежит flask как зависимость):
-python3 -m pip install --upgrade pip          # нужен pip ≥ 21.3 для PEP 660 editable-install
-pip install -e .
+# Python 3.11+ (tomllib). Apple Python 3.9.6 не подходит. Сохраните venv для launchd.
+brew install python@3.11
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 
 # 2. Создать локальный конфиг из шаблона и вписать свои адреса (иначе дашборд упадёт
 #    с понятной ошибкой — srouter_config.py не в репозитории):
@@ -173,9 +199,6 @@ cp srouter_config.example.py srouter_config.py
 #    → открыть srouter_config.py и заполнить GATEWAY / VPN_SERVER / VPN_EXIT_IP.
 
 # 3. Полная установка стека одной командой:
-#    Сценарий A — sudo (один ввод пароля, потом ноль osascript-диалогов; для серверов/dev):
-sudo srouter install --python $(which python3) -y
-#    Сценарий B — osascript (GUI-диалог при каждом привилегированном действии; для user-mac):
 srouter install
 #   • ставит brew-сервисы xray/privoxy/dnsmasq и пишет их конфиги;
 #   • настраивает DNS, устанавливает LaunchAgent дашборда и watchdog;
@@ -264,6 +287,39 @@ System Settings → Privacy & Security → Full Disk Access; `audit status` яв
 сохраняет `/Library/Logs/srouter/privoxy-audit/command-audit.jsonl`; удалить его можно только явным
 `audit uninstall --purge-log`.
 
+## Видео в Chromium и Safari (#520)
+
+Во время просмотра выполните `srouter doctor --browsers`. Этот режим только читает
+системные флаги прокси и считает сокеты Chrome/Chromium и Safari/WebKit. Он
+не запускает обычные сетевые пробы, не меняет настройки и не перезапускает браузеры.
+`xray/ESTABLISHED` означает соединение с локальным портом Xray.
+`direct/SYN_SENT` означает попытку подключения к внешнему адресу. WebKit может
+обслуживать и другие приложения. Снимок не определяет вкладку, маршрут конкретного
+видео или выход через VPN. При `partial` часть сокетов могла не попасть в отчёт.
+`null` означает отсутствие данных.
+
+Для проверки без автоматизации откройте один и тот же ролик в двух браузерах.
+В каждом отдельно проверьте главную страницу и замерьте её загрузку в миллисекундах
+(`page_ms`, можно пропустить). Отметьте появление готового плеера. Нажмите Play и
+запишите показания счётчика в секундах сразу, через 5 и через 10 секунд.
+Не делайте пауз и перемоток. Если видео закончилось, повторите на более длинном.
+Сохраните свои результаты в `video.json` по примеру.
+
+```json
+{
+  "chromium": {"homepage":"reachable", "page_ms":220, "player":"initialized", "seconds":[0,5,10]},
+  "webkit": {"homepage":"reachable", "page_ms":920, "player":"initialized", "seconds":[0,2,2]}
+}
+```
+
+Запустите `srouter doctor --browsers video.json`. В этом примере Chromium
+покажет `advancing`, WebKit — `stalled` (в конце счётчик остановился).
+Оба результата основаны на ваших замерах. При ошибке страницы или плеера укажите
+`failed` в соответствующем поле. Непроверенные поля пропустите (`unknown`).
+Поле `dns` заполняйте только при независимой проверке режима в браузере
+(`system`, `proxy` или `secure`). Системный SOCKS сам по себе не доказывает
+способ разрешения имён. Код 0 означает, что отчёт сформирован.
+
 ## VPN и split-route
 
 При активном VPN команды `srouter system-proxy status` и `srouter doctor`
@@ -307,14 +363,24 @@ VPN и добавляет split-route (от root, без osascript). Дашбо�
 
 ### Пуши деградации и атрибуция сегмента
 
-Watchdog пушит события деградации, и каждый пуш отвечает на два вопроса: **что** произошло и
-**почему** (какой участок сети виноват).
+Watchdog подтверждает сбой и восстановление двумя последовательными пробами
+(`SROUTER_WATCHDOG_DEGRADED_CONFIRM`). Внутри эпизода повторно сообщает только о
+новых сбоях компонентов или первом переходе в DOWN. Частичное восстановление
+видно в журнале. Возврат в OK даёт один пуш, если osascript принял предупреждение.
+Нулевой код osascript не гарантирует показ баннера. Состояние хранится в
+`~/Library/Logs/srouter-watchdog.last` и переживает перезагрузку.
 
-События (звук): «Упало: …» (Basso) — всё мертво; «Деградация N/M: …» (Ping) — упали
-driver-проверки (порты/туннель/маршруты), а не метрика скорости; «Восстановлено» и «Деградация
-прошла (было: …)» (Glass) — возврат в ok, второй только если деградация была уведомлена пушем
-(симметрия против спама осцилляции, #315). Частоту держат cooldown 900с + гистерезис 2 пробы +
-флап-гейт туннеля (50% фейлов за 15м).
+Для локального агента при настройке доступен `srouter doctor --json` с полными
+проверками doctor. После установки агент может опрашивать `srouter doctor --cached`
+без запуска проб. Watchdog обновляет снимок автоматически каждые 20 секунд.
+В JSON есть источник, статус, предыдущий статус, `checked_at` и `changed_at`
+(Unix-секунды), сбои `failed`, маршрут по умолчанию, предупреждение VPN/SOCKS
+и пути наблюдаемых соединений `observed_paths`. Пустой набор путей ничего не
+доказывает. Watchdog не запускает активные тесты doctor. Если результаты расходятся,
+учитывайте сбой doctor. Без свежего снимка (по умолчанию 300 с) ответ содержит
+`status=unknown` и `fresh=false`. Только OK возвращает код 0. Для автоматического
+получения изменений агенту нужен локальный доступ к CLI и настроенный опрос.
+Доставка в чат отсутствует. Между опросами сохраняется последний переход.
 
 Формат пушей — под баннер macOS (~90 видимых символов, инверсия пирамиды): `Деградация 1/9:
 туннель — connection-failed, rc=28 SSL connection timeout, 6/12 фейлов/15м; транзит до VPS (RTT
@@ -334,6 +400,18 @@ TLS при чистом connect → **DPI/потери на пути**. Поро
 `SROUTER_WATCHDOG_DEGRADED_{COOLDOWN,CONFIRM}`, `SROUTER_WATCHDOG_TUNNEL_FAIL_RATE`.
 
 ## ChatGPT.app из Dock и чаты durable (#468)
+
+`srouter wrappers repair` устанавливает `~/bin/codex-app-proxy` и без CLI, если
+есть ChatGPT.app или Codex.app. После запуска откройте историю и проверьте
+`srouter doctor` и `srouter proxy-policy observed`. Принятый запрос запуска
+и доступный порт не подтверждают маршрут Chromium, NodeService или Rust.
+
+Если при VPN в `srouter system-proxy status` Wi-Fi настроен правильно, а
+`scutil --proxy` не видит SOCKS, не перезаписывайте Wi-Fi. Если в настройках
+сети macOS доступна отдельная активная служба VPN, запишите её исходные
+настройки прокси. Только для неё при необходимости задайте SOCKS Xray
+(по умолчанию `127.0.0.1:10808` без авторизации). Повторите обе проверки
+после штатного запуска из Dock. Для отката верните настройки этой службы.
 
 При запуске из Dock Chromium зависит от эффективного SOCKS в macOS. При включении
 VPN проверьте его доступность отдельно (#470). За WebSocket чата `durable` в ChatGPT.app
@@ -383,14 +461,16 @@ wrapper (например, launchd-служба, а не wrapper-команда)
 защита от прямого выхода — wrappers + scoped VSCode env (слой 2; codenv с контракта 2026-10-07 — только residual-чистка gui-домена, прокси не сеет). Полные детали — в разделе «🔒 PF codex-изоляция».
 
 **2. SOCKS5-wrappers — defense-in-depth / best-effort переход.** Прокладки, которые выставляют
-codex'у env на SOCKS5, чтобы трафик шёл правильным путём *до того*, как PF его всё равно защитит.
+codex'у env на вход xray (SOCKS5h — в `ALL_PROXY`), чтобы трафик шёл правильным путём *до того*, как PF его всё равно защитит.
 Wrappers **не являются границей изоляции** — у них нет замкнутого инварианта (обходятся PATH/чужим
 binary/exec.LookPath), поэтому границей служит именно PF. Wrappers остаются как переходный слой и
 оптимизация (направляют трафик по нужному каналу без необходимости полагаться на блок):
 
-- **`~/bin/codex-srouter`** — wrapper CLI: выставляет `HTTP_PROXY/HTTPS_PROXY` = `clients.codex_cli.proxy`
-  из `srouter.local.json` (#465; дефолт `socks5h://127.0.0.1:10808`) перед вызовом реального codex
-  (`socks5h` = DNS резолвится прокси, важно за GFW). Имя `codex-srouter`
+- **`~/bin/codex-srouter`** — wrapper CLI: перед вызовом реального codex задаёт один контракт для любого
+  вызова — TUI, `exec`, `app-server`, daemon (#465, #499; см. «Один контракт» ниже): `HTTP_PROXY`/`HTTPS_PROXY`
+  в обоих регистрах — HTTP-плечо настройки `clients.codex_cli.proxy` из `srouter.local.json` (дефолт
+  `http://127.0.0.1:10808`, тот же вход xray), `ALL_PROXY` — `socks5h://127.0.0.1:10808` (`socks5h` = DNS
+  резолвится прокси, важно за GFW), `NO_PROXY` — только loopback, `NODE_USE_ENV_PROXY=1`. Имя `codex-srouter`
   (не `codex`) убирает коллизию неймспейса wrapper↔real-binary (issue #169). В интерактивном zsh
   shell-функция `codex()` зовёт его по абсолютному пути — привычный `codex …` сохранён.
 - **`~/bin/codex-app-proxy`** направляет ChatGPT.app на один вход `clients.chatgpt_app.proxy` из
@@ -426,6 +506,54 @@ binary/exec.LookPath), поэтому границей служит именно
   повторите `srouter install` после установки редактора.
 - **`~/bin` в `~/.zshrc`** — чтобы wrapper был раньше системного codex в PATH.
 
+**Один контракт для всех вызовов Codex (#499).** Обёртка задаёт любому вызову — TUI, `exec`, `app-server`,
+daemon — одно и то же окружение: `HTTP(S)_PROXY` в обоих регистрах — HTTP-плечо того же входа xray (его
+socks-вход принимает и HTTP CONNECT), `ALL_PROXY` — SOCKS5h, `NO_PROXY` — loopback, `NODE_USE_ENV_PROXY=1`.
+Это контракт дерева ChatGPT.app и MCP `node_repl` (#492). Причина: Node 24+ с этим флагом падает до
+исполнения скрипта, если в `HTTP(S)_PROXY` лежит SOCKS (`UND_ERR_INVALID_ARG`), а без флага локальные
+хуки идут, зато сетевые Node-клиенты дерева уходят direct. Хуки получают снимок env процесса app-server,
+а общий daemon наследует env запуска, создавшего его супервизор — в том числе `app-server daemon update`
+из TUI. Поэтому контракт не зависит от того, какой вызов создал дерево. Rust-клиент читает `HTTPS_PROXY`
+раньше `ALL_PROXY`, поэтому https-запросы идут через HTTP CONNECT того же входа xray; privoxy по-прежнему
+минуется. Настраиваемый порт `codex_cli` поэтому должен быть входом xray, принимающим HTTP CONNECT:
+HTTP-плечо выводится из той же настройки, отдельной настройки HTTP-прокси нет.
+
+**Что доказано исходниками Codex `rust-v0.179.0` и `rust-v0.180.0`.** Код `app-server-daemon` флаг не
+пишет: супервизор и daemon наследуют env запустившего процесса, сняв только
+`CODEX_DAEMON_TELEMETRY_HANDOFF` (`codex-rs/app-server-daemon/src/backend/pid_start.rs`; crate одинаков в
+обоих релизах). `codex exec` исполняет app-server в собственном процессе (`AppServerClient::InProcess`,
+`codex-rs/exec/src/lib.rs`), а хуки получают снимок env этого процесса (`codex-rs/hooks/src/registry.rs`,
+`Hooks::new`) — окружение обёртки и есть окружение хуков. Порядок выбора прокси Rust-клиентом из
+окружения задан в `codex-rs/http-client/src/outbound_proxy.rs`: `resolve_env_proxy_route` — https:
+`HTTPS_PROXY`, затем `ALL_PROXY`; wss: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`; при заданных обоих
+`HTTP_PROXY` и `HTTPS_PROXY` на macOS повторно используемый клиент уходит в поведение reqwest по
+умолчанию (`reusable_default_proxy`), где https-запросы также берутся из `HTTPS_PROXY`. Единственное
+место, где Codex ставит `NODE_USE_ENV_PROXY=1`, — управляемый network-proxy для дочерних процессов
+(`codex-rs/network-proxy/src/proxy.rs`, `apply_proxy_env_overrides`): HTTP-плечо в `HTTP(S)_PROXY`, SOCKS
+только в `ALL_PROXY` и своя метка `CODEX_NETWORK_PROXY_ACTIVE`.
+
+**Наблюдение 2026-12-25 — не доказано.** Живые супервизор `pid-update-loop` и daemon несли
+`NODE_USE_ENV_PROXY=1` вместе с SOCKS5h во всех шести переменных, без сентинела обёртки
+`SROUTER_CODEX_WRAPPER_V1` и с ключами tool-shell Codex desktop (`CODEX_SHELL=1`, originator
+`codex_work_desktop`). По исходникам такое env только наследуется, а обёртка всегда ставит сентинел:
+дерево создано из tool-shell десктопа мимо обёртки. Флаг в окружение десктопа выставляет srouter (блок
+`srouter-managed-chatgpt-env-v1`, #468, или обёртка `~/bin/codex-app-proxy`), но команда запуска не
+восстановлена и источник SOCKS5h в том запуске не установлен. HTTP-плечо делает флаг безвредным, откуда бы
+он ни пришёл, но только в деревьях, созданных через обёртку. Дерево, созданное мимо неё с флагом и SOCKS,
+показывает `srouter doctor`: «Codex app-server: Node proxy env» для daemon и клиентского app-server,
+«Codex CLI: Node proxy env» для `exec` и TUI `--no-daemon`. TUI с общим daemon и неявные уходы от него
+(например `-c`) не помечаются. Лечение — сначала переустановить обёртку (`srouter install`), затем
+пересоздать супервизор: `~/bin/codex-srouter app-server daemon stop`, затем `start`; клиентские деревья —
+перезапустить с теми же аргументами.
+
+Не проверено живьём: Rust-часть CLI-деревьев (`exec`, TUI, CLI-демон) по HTTP CONNECT того же входа — до
+#499 они шли по SOCKS5h. У дерева ChatGPT.app такое же окружение (`HTTP_PROXY=http://127.0.0.1:10808`,
+флаг), сам HTTP CONNECT входа отвечает (проверено `curl -x`), стриминг Codex по нему из CLI не проверялся.
+Эффект наступает после переустановки обёртки и пересоздания супервизора: работающий daemon не меняет env
+от нового клиента. При приёмке маршрут CLI-дерева подтверждайте по сокетам PID (`srouter doctor`:
+соединения с Xray 10808, не с privoxy 8118), а не по значениям env: при включённом фиче-флаге Codex
+`RespectSystemProxy` (`core/src/config/mod.rs`) Rust-клиент читает системный прокси macOS раньше env.
+
 Всё ставит/убирает `srouter install`/`uninstall` (marker-gate: чужой wrapper/плагин не трогает).
 Проверка wrappers: `which codex` → `/opt/homebrew/bin/codex` (real binary); `which codex-srouter` →
 `~/bin/codex-srouter`; `codex doctor` → `proxy env vars: HTTP_PROXY, HTTPS_PROXY`.
@@ -438,7 +566,8 @@ binary/exec.LookPath), поэтому границей служит именно
 > клиента работает только env (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`).
 > Почему не отдельный WS-proxy env? `WS_PROXY`/`WSS_PROXY` тоже игнорируются (проверено в 0.142.5).
 > Профиль `openai-http` с `supports_websockets=false` даёт 401 с ChatGPT-подпиской. Поэтому — SOCKS5
-> напрямую, единый рабочий путь. **Гарантию блокировки прямого TCP-выхода codex на en0–en6/ppp0–ppp1/ipsec0–2
+> напрямую, единый рабочий путь; с #499 обёртка CLI несёт SOCKS5h в `ALL_PROXY`, а в `HTTP(S)_PROXY` —
+> HTTP-плечо того же входа xray (см. «Один контракт для всех вызовов Codex»). **Гарантию блокировки прямого TCP-выхода codex на en0–en6/ppp0–ppp1/ipsec0–2
 > даст PF kill-switch — но только когда codex запущен под uid 503 независимо от wrapper'а (не командой
 > wrapper'а `sudo -u`, а, например, launchd-службой), плюс доменная изоляция и TCP на en/ppp/ipsec; пользователь
 > uid 503 уже создаётся install, #186.** env/wrapper обходятся PATH; PF сильнее — но лишь для процесса
@@ -490,15 +619,26 @@ query/fragment; для `claude_*` socks-схема запрещена (#127/#130
 канонический блок на месте (соседние правки и бэкап сохраняются; ручные правки и
 дубли — отказ). Команда `wrappers codex-app install` больше не создаёт дубликат приложения.
 Важно: при запуске из Dock Chromium-оболочка следует СИСТЕМНОМУ macOS SOCKS активного
-network service (`srouter doctor`/`system-proxy repair` чинят выключенный endpoint);
-флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+network service.
+Флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+
+Перед изменением SOCKS команда `srouter system-proxy repair` проверяет управляемый
+Xray, KeepAlive, PID слушателя и HTTPS через SOCKS к контрольной цели из правила active.
+Успешный HTTPS сам по себе не подтверждает выход: нужна уникальная свежая запись
+Xray access для этого подключения (локальный порт, вход, назначение и active).
+Если доказательства нет, журнал не настроен или конфиг изменился, команда отказывает
+без изменения SOCKS. Она не включает журнал автоматически.
+После входа и пробуждения запуском управляет launchd. Watchdog и `srouter doctor`
+проверяют сохранённые настройки и маршрут. При сбое SOCKS остаётся включённым,
+чтобы не открыть прямой доступ. Проверьте `srouter system-proxy status`.
+Для возврата к сохранённым настройкам выполните `srouter system-proxy restore`.
 
 ## Интеграции
 
 | Инструмент | Подключение |
 |---|---|
 | **Claude Code** | `HTTPS_PROXY` = `clients.claude_code.proxy` из `srouter.local.json` (#465; дефолт privoxy HTTP `http://127.0.0.1:8118`; SOCKS5 CC не умеет) в `~/.claude/settings.json` (переключатель «Прокси Claude Code» в панели дашборда; CLI-подкоманды переключения нет) |
-| **Codex CLI/App** | **Xray на одном порту** (дефолт `127.0.0.1:10808`; независимые `clients.chatgpt_app`/`clients.codex_cli` в `srouter.local.json`, #465). CLI использует SOCKS5h, Chromium использует SOCKS5, Node и Rust получают HTTP-прокси на том же входе Xray, LaunchAgent `com.srouter.codenv` (residual-чистка gui-домена — контракт 2026-10-07: ambient-прокси не сеется; исторически #189/#190 — gui-SOCKS5 env для Rust app-server), scoped VSCode `http.proxy` (расширение `openai.chatgpt`, #185/#459 — канонический вход xray, кастом `codex_cli` не наследует; только если install обновил существующий settings.json); + **PF kill-switch в ядре** (#168) как будущая fail-closed граница (режет прямой TCP-выход codex на en0–en6/ppp0–ppp1/ipsec0–2, разрешая loopback SOCKS5 по TCP; пока дормантен — пользователь uid 503 уже создаётся install (#186), активируется после полной активации: запуск codex под uid 503 **независимо от wrapper'а** (не sudo -u в wrapper) + доменная изоляция + TCP на en/ppp/ipsec, отдельный follow-up). privoxy портит WS-стриминг Codex (`Reconnecting`/`request timed out`); `[network] proxy_url` в `~/.codex/config.toml` мёртв в codex 0.146 (управляет execution-scoped sandbox-прокси для субпроцессов, не клиентом) — поэтому CLI-wrapper `~/bin/codex-srouter` (имя убирает коллизию wrapper↔real-binary #169) + App-wrapper `~/bin/codex-app-proxy` + scoped VSCode `http.proxy` (расширение). Для запуска оригинального App используйте `~/bin/codex-app-proxy` после штатного закрытия уже работающего приложения. См. раздел «Изоляция Codex». |
+| **Codex CLI/App** | **Xray на одном порту** (дефолт `127.0.0.1:10808`; независимые `clients.chatgpt_app`/`clients.codex_cli` в `srouter.local.json`, #465). CLI-обёртка задаёт `HTTP(S)_PROXY` = HTTP-плечо и `ALL_PROXY` = SOCKS5h того же входа, `NODE_USE_ENV_PROXY=1` (#499); Chromium использует SOCKS5, Node и Rust получают HTTP-прокси на том же входе Xray, LaunchAgent `com.srouter.codenv` (residual-чистка gui-домена — контракт 2026-10-07: ambient-прокси не сеется; исторически #189/#190 — gui-SOCKS5 env для Rust app-server), scoped VSCode `http.proxy` (расширение `openai.chatgpt`, #185/#459 — канонический вход xray, кастом `codex_cli` не наследует; только если install обновил существующий settings.json); + **PF kill-switch в ядре** (#168) как будущая fail-closed граница (режет прямой TCP-выход codex на en0–en6/ppp0–ppp1/ipsec0–2, разрешая loopback SOCKS5 по TCP; пока дормантен — пользователь uid 503 уже создаётся install (#186), активируется после полной активации: запуск codex под uid 503 **независимо от wrapper'а** (не sudo -u в wrapper) + доменная изоляция + TCP на en/ppp/ipsec, отдельный follow-up). privoxy портит WS-стриминг Codex (`Reconnecting`/`request timed out`); `[network] proxy_url` в `~/.codex/config.toml` мёртв в codex 0.146 (управляет execution-scoped sandbox-прокси для субпроцессов, не клиентом) — поэтому CLI-wrapper `~/bin/codex-srouter` (имя убирает коллизию wrapper↔real-binary #169) + App-wrapper `~/bin/codex-app-proxy` + scoped VSCode `http.proxy` (расширение). Для запуска оригинального App используйте `~/bin/codex-app-proxy` после штатного закрытия уже работающего приложения. См. раздел «Изоляция Codex». |
 | **git / gh** | scoped git-прокси `http.https://github.com.proxy → socks5h://127.0.0.1:10808` (xray, `git_proxy.py`); gh работает **напрямую** через Go-стек (GFW не режет) → для VPS-независимости: `gh` через `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy` (оба регистра), `git` через `git -c http.https://github.com.proxy=` (env -u НЕ трогает git-config) — см. раздел «gh / git: прямой доступ» |
 | **Браузер** | системный SOCKS5 `127.0.0.1:10808` (вайтлист разруливает сам) |
 
@@ -611,6 +751,14 @@ srouter git-proxy disable --full    # + снять бесхозные ГЛОБА
                                     # (чужие значения — только с --full --force)
 ```
 
+Для управляемого SOCKS команды `enable` и `status` отдельно показывают политику Xray
+для github.com. Это проверка файла, фактический выход процесса она не подтверждает.
+При `direct` или `unknown` сначала проверьте `srouter routing list`, `srouter github-direct status`
+и порядок правил. Если прямой путь выбран намеренно, оставьте его. Если нужен туннель,
+добавьте github.com в список разрешённых доменов источника генерации. Для уже управляемого
+правила hybrid-adopt используйте `srouter routing add-domain github.com` после проверки
+правил и в окно обслуживания (применение перезапускает Xray). Сам git-proxy политику не меняет.
+
 Прецедент 2026-09-30: doctor показывал «github идёт напрямую», пока бесхозный глобальный
 `http.proxy = 8118` реально проксировал git, а локальные `proxy = ""` в `.git/config` отдельных
 репо молча глушили глобальный ключ. Теперь `status` вычисляет ЭФФЕКТИВНОЕ значение лестницы git
@@ -643,6 +791,21 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 `Include` в конце: наш `Host *` работает как дефолт (first-obtained-wins) — явные настройки
 кастомных секций сохраняются, но секция с `ProxyCommand none`/чужим прокси будет видна в
 аудите как `down`. `setup` идемпотентен и не переписывает ваш конфиг целиком.
+
+Для AO с `-F /dev/null` проверьте `srouter ssh status --config /dev/null`.
+Файл из `setup` в этом режиме не читается. Для сравнения терминала и AO передайте
+по одному полному сохранённому выводу `ssh -G` с флагами соответствующего запуска
+в `srouter ssh status --ssh-g FILE`. В обоих режимах можно добавить
+`--route-interface ipsec0`, если это интерфейс из `route -n get` для той же цели.
+Вместе с `--ssh-g` можно передать `--ssh-stderr FILE` одной соответствующей попытки.
+Для штатного ProxyCommand распознаётся английское сообщение nc об отказе подключения
+к локальному порту SOCKS5; отдельно — отказ/таймаут SSH подключения к указанной цели,
+закрытие/сброс при SSH identification, отказ проверки ключа или аутентификации.
+Чужой хост, порт или известный другой пользователь делают привязку stderr ненадежной.
+При ProxyJump/чужом ProxyCommand общий сбой identification/ключа нельзя приписать
+конечному хосту. Противоречивые или неизвестные сообщения не считаются диагнозом, а успешный TCP
+сам по себе не подтверждает SSH. Снимки храните локально. Команда не запускает SSH,
+не проверяет текущую доступность SOCKS5 и не подтверждает выход Xray. Правило порта 22 действует только внутри Xray.
 
 ## Codex в Agent Orchestrator (#467)
 
@@ -711,24 +874,29 @@ srouter doctor
 
 `observed` показывает только текущие соединения по компонентам; прямые IP скрыты,
 неоднозначные цели Xray остаются неизвестными, данные не сохраняются.
-Отчёт различает сбой и пустой результат: при сбое снимка поле `observation_error`
-непустое и команда возвращает код 1; при частичном снимке (таймаут или ненулевой
-код второго `ps` либо `lsof`) поля `partial` и `roles_confirmed` показывают, что
-роли не подтверждены, а уже собранные сокеты сохраняются в массиве. Пустой
-массив без помечек — соединений действительно нет.
+Отчёт различает сбой и пустой результат. При сбое снимка (первый `ps` или `lsof`
+не ответил, в том числе не стартовал, #487) поле `observation_error` непустое
+и команда возвращает код 1. При деградации второго `ps` (таймаут, ненулевой код,
+незапуск) или `lsof` (таймаут, неполный список) поле `partial` истинно, а уже
+собранные сокеты сохраняются в массиве. Роли не подтверждены (`roles_confirmed`
+ложен), когда деградировал второй `ps`. Пустой массив без пометок — соединений
+действительно нет.
+См. [шаблон аудита профилей и 30-минутной проверки в VM](docs/routes-vm.md).
+
 Команда `inventory` выводит список клиентов, источники настроек по профилям и
 счётчики наблюдаемых путей и решений без аргументов, адресов и значений env.
 Источник показывает, где искать настройку. Фактический маршрут определяют
 сокеты. Например, `desktop-node` и `tool-node_repl` могут работать одновременно
 по разным маршрутам. При прямой попытке watchdog указывает профиль и состояние.
 Соединение самого AO попадает в инвентарь, но тревогой обхода не считается:
-без `scmProxyUrl` его трафик к SCM идёт напрямую (#199, #473).
+без `scmProxyUrl` его трафик к SCM идёт напрямую (#199, #473). Исключение
+безусловное: `scmProxyUrl` по дизайну покрывает только SCM-клиенты демона
+(#436), а остальной его исходящий трафик — например экспорт телеметрии
+PostHog — идёт напрямую всегда (#491); право AO не распространяется на потомков, прямой
+сокет дочернего Codex остаётся обходом (профиль `codex-ao`, строка `codex`).
 Соединение с прокси само по себе не подтверждает доставку. Проверки в одном
 отчёте используют один снимок правил. Неподтверждённая роль не получает разрешений.
 Вне AO у `exec-server` нет самостоятельного разрешённого профиля.
-Если `ps` или `lsof` не удалось запустить, команды `observed` и `inventory`
-возвращают код 1 с `observation_error` и `partial=true`. Watchdog отмечает сбой
-сбора данных отдельно. Уже обнаруженные соединения остаются в отчёте.
 Собирайте таблицу после запуска нужных компонентов и не превращайте наблюдения
 в разрешения автоматически.
 
@@ -792,6 +960,45 @@ loopback-порты и отдельный Xray. Штатный запуск че
 До включения на рабочей машине нужны проверка на сетевом интерфейсе, независимый
 локальный способ вернуть последнюю рабочую конфигурацию и успешный тест связи в
 новой сессии. Текущая сессия не получает скрытого исключения.
+
+## Прокси окружения MCP node_repl (#492)
+
+Codex не передаёт прокси-переменные родителя в окружение MCP-сервера. `node_repl` (профиль
+`tool-node_repl`) берёт их только из таблицы `[mcp_servers.node_repl.env]` в `config.toml`
+(`$CODEX_HOME`, по умолчанию `~/.codex`) — это отдельный источник от `desktop-node` (NodeService
+приложения, блок `~/.zshrc`) и от глобального окружения. Секцию пишет само ChatGPT.app:
+`config/batchWrite` с `replace` подставляет заново собранную таблицу при запуске, поэтому
+дописанные ключи могут пропасть после обновления или перезапуска приложения.
+
+```bash
+srouter node-repl-proxy status              # rc 0 — корректно, 1 — отсутствует или чужая, 2 — нечитаема
+srouter node-repl-proxy restore [--force]   # восстановить девять ключей: бэкап, атомарная запись
+srouter node-repl-proxy rollback            # точечный откат: только ключи srouter
+```
+
+`status` различает отсутствующую, корректную и чужую настройку и показывает живые процессы
+раздельно: нативный MCP (`node_repl`) и дочерний JS (worker инструмента `js`). Значения берутся
+из существующей настройки `clients.chatgpt_app` (`srouter.local.json`): `HTTP_PROXY` и
+`HTTPS_PROXY` — HTTP-форма входа Xray, `ALL_PROXY` — SOCKS5h, `NO_PROXY` — loopback, оба регистра,
+`NODE_USE_ENV_PROXY=1`. Глобальные переменные не добавляются. `--config` и `--state` задают
+другой профиль и state.
+
+`restore` идемпотентен: на корректной настройке ничего не пишет. Перед записью создаёт поколение
+бэкапа `config.toml.srouter-backup-<время>` и лизинг с прежними строками ключей
+(`config.toml.srouter-proxy-backup.json`). Правятся только строки этих девяти ключей: права
+файла и остальной TOML сохраняются, результат сверяется разбором. Чужие значения перезаписываются
+только с `--force`. `rollback` снимает лишь ключи, равные управляемым значениям, и возвращает
+прежние строки из лизинга; изменённые после `restore` ключи остаются. `srouter uninstall`
+вызывает тот же откат.
+
+Ограничения. Работающие процессы не прерываются: маршрут получают только новые экземпляры
+`node_repl` после перечитывания конфигурации. Сам `node_repl` использует прокси из своей таблицы,
+а worker инструмента `js` запускается с минимальным окружением, и его `fetch` идёт напрямую
+(в песочнице Codex — `EPERM`); это не доказывает маршрут MCP, srouter песочницу не меняет.
+Codex пишет `config.toml` без общего файлового замка: его запись сразу после `restore` может
+снять ключи — следующая проверка `status` это покажет. Если `env` задан inline-таблицей или
+точечными ключами, srouter отказывается без записи. Живая проверка на временном профиле —
+[tests/macos/README.md](tests/macos/README.md) (`SROUTER_NODE_REPL_LAB=1`).
 
 ## Ручная отметка качества интернета `srouter mark`
 
@@ -953,13 +1160,17 @@ on the dashboard's recommendation.
 ## Install (local, macOS)
 
 > Requires Homebrew. Some steps (DNS on :53, routes) need an administrator password.
-> Two paths: **sudo** (one password, then zero dialogs) or **osascript** (GUI prompt on each
-> privileged action). Choose what fits your setup.
+> Run install and uninstall as your own user in Terminal. After confirmation,
+> srouter runs sudo -v once, uses sudo -n, then clears the ticket with sudo -k.
+> Retry if authorization expires. Handle Privoxy features requiring fresh authorization
+> separately before uninstall. Without a TTY, the GUI path remains in use.
 
 ```bash
-# 1. Install the srouter command (into the active python3 — it holds flask as a dependency):
-python3 -m pip install --upgrade pip          # needs pip >= 21.3 for PEP 660 editable install
-pip install -e .
+# Python 3.11+ (tomllib). Apple Python 3.9.6 is unsupported. Keep the venv for launchd.
+brew install python@3.11
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 
 # 2. Create the local config from the template and fill in your addresses (otherwise the
 #    dashboard exits with a friendly error — srouter_config.py is not in the repo):
@@ -967,9 +1178,6 @@ cp srouter_config.example.py srouter_config.py
 #    → open srouter_config.py and fill GATEWAY / VPN_SERVER / VPN_EXIT_IP.
 
 # 3. Install the full stack with one command:
-#    Scenario A — sudo (one password entry, then zero osascript dialogs; for servers/dev):
-sudo srouter install --python $(which python3) -y
-#    Scenario B — osascript (GUI dialog on each privileged action; for user mac):
 srouter install
 #   • installs brew services xray/privoxy/dnsmasq and writes their configs;
 #   • sets DNS, installs the dashboard LaunchAgent and watchdog;
@@ -1016,11 +1224,28 @@ SROUTER_PRIVOXY_DEBUG=2 srouter privoxy protect --strict   # debug 2 = connectio
 
 # Tunnel quality trend (observe-only): the watchdog already curls the tunnel every ~20s;
 # it records that same request's timing split (connect / path+TLS / server response /
-# total) to ~/Library/Logs/srouter-watchdog.metrics.jsonl once a minute — ZERO extra network
-# traffic. The dashboard "Tunnel quality (trend)" panel compares the 15-min median against a
+# total) to ~/Library/Logs/srouter-watchdog.metrics.jsonl once a minute.
+# The dashboard "Tunnel quality (trend)" panel compares the 15-min median against a
 # "same hour, past days" baseline and shows degradation without acting on it (automation
 # ladder: observe first). Config (srouter.local.json -> probes): metrics_enabled (default
 # true), metrics_interval_sec (60), metrics_retention_days (7).
+# Synthetic download (#522): doctor and the same panel show the last five watchdog
+# bulk samples per path, oldest first. Mbps = downloaded bits / total seconds / 1e6.
+# The separate body estimate starts at first response byte. Only complete HTTP 200/206
+# samples enter the median. DNS is local, TCP ends at the first hop, tunnel+TLS can
+# include proxy negotiation, remote DNS and transit. TTFB includes server wait.
+# These samples do not measure app traffic or identify a route or bottleneck.
+#
+# probes.metrics_bulk_bytes (16 KiB–1 MiB, default 262144) must match metrics_bulk_target
+# response size or an accepted byte range. Existing HTTP bridge probe: 15 s timeout,
+# ~15 MiB/hour at defaults. Set metrics_min_mbps (e.g. 2 or 5) to enable speed alerts.
+# Two poor transfers in three including the latest trigger a warning, two consecutive
+# complete samples at >=120% recover. Only HTTP bridge transitions send notifications.
+# metrics_compare_inlets=true adds production SOCKS and enabled node probe ports.
+# metrics_compare_direct=true explicitly allows the same target outside the proxy.
+# Both default off. Together they rotate one extra download per >=5 min (~3 MiB/hour
+# at default size). Compare ages: probes are sequential. A manual suggestion requires
+# slow bridge AND slow active probe, plus two good samples on an alternative node.
 # The passive 5xx-rate row needs the privoxy access log (debug 1, see the note above);
 # without it the row just shows "disabled".
 
@@ -1174,14 +1399,17 @@ live guard against direct egress is the wrappers + scoped VSCode env (layer 2; c
 isolation" section below.
 
 **2. SOCKS5 wrappers — defense-in-depth / best-effort transition.** Shims that set Codex's env to
-SOCKS5 so traffic takes the correct path *before* PF guards it anyway. Wrappers **are not the
+the xray listener (SOCKS5h in `ALL_PROXY`) so traffic takes the correct path *before* PF guards it anyway. Wrappers **are not the
 isolation boundary** — they have no closed invariant (bypassed via PATH / foreign binary /
 exec.LookPath), which is why PF is the real boundary. Wrappers remain as a transition layer and an
 optimization (they route traffic through the right channel without relying on the block):
 
-- **`~/bin/codex-srouter`** — CLI wrapper: sets `HTTP_PROXY/HTTPS_PROXY` to `clients.codex_cli.proxy`
-  from `srouter.local.json` (#465; default `socks5h://127.0.0.1:10808`) before
-  calling the real codex (`socks5h` = DNS resolved by the proxy, matters behind GFW). The name
+- **`~/bin/codex-srouter`** — CLI wrapper: before calling the real codex it gives every call — TUI, `exec`,
+  `app-server`, daemon — one contract (#465, #499; see "One contract" below): `HTTP_PROXY`/`HTTPS_PROXY`
+  in both letter cases — the HTTP shoulder of `clients.codex_cli.proxy` from `srouter.local.json`
+  (default `http://127.0.0.1:10808`, the same xray listener), `ALL_PROXY` — `socks5h://127.0.0.1:10808`
+  (`socks5h` = DNS resolved by the proxy, matters behind GFW), `NO_PROXY` — loopback only,
+  `NODE_USE_ENV_PROXY=1`. The name
   `codex-srouter` (not `codex`) removes the wrapper↔real-binary namespace collision (issue #169). In
   interactive zsh a shell function `codex()` calls it by absolute path — the familiar `codex …` stays.
 - **`~/bin/codex-app-proxy`** points ChatGPT.app at one listener, `clients.chatgpt_app.proxy` from
@@ -1218,6 +1446,58 @@ optimization (they route traffic through the right channel without relying on th
   (`srouter doctor` will show this); re-run `srouter install` after installing the editor.
 - **`~/bin` in `~/.zshrc`** — so the wrapper precedes the system codex in PATH.
 
+**One contract for every Codex call (#499).** The wrapper gives every call — TUI, `exec`, `app-server`,
+daemon — the same environment: `HTTP(S)_PROXY` in both letter cases — the HTTP shoulder of the same xray
+listener (its socks listener accepts HTTP CONNECT too), `ALL_PROXY` — SOCKS5h, `NO_PROXY` — loopback,
+`NODE_USE_ENV_PROXY=1`. This is the contract of the ChatGPT.app tree and of the `node_repl` MCP (#492).
+The reason: Node 24+ with this flag dies before running the script when `HTTP(S)_PROXY` holds a SOCKS URL
+(`UND_ERR_INVALID_ARG`), while without the flag local hooks run but the tree's network Node clients go
+direct. Hooks receive a snapshot of the app-server process environment, and the shared daemon inherits
+the environment of the launch that created its supervisor — including `app-server daemon update` from the
+TUI. So the contract does not depend on which call created the tree. The Rust client reads `HTTPS_PROXY`
+before `ALL_PROXY`, so https requests go through HTTP CONNECT of the same xray listener; privoxy is still
+bypassed. A custom `codex_cli` port must therefore be an xray listener that accepts HTTP CONNECT: the
+HTTP shoulder is derived from the same setting, there is no separate HTTP proxy setting.
+
+**Proven by the Codex sources `rust-v0.179.0` and `rust-v0.180.0`.** The `app-server-daemon` code does
+not write the flag: the supervisor and the daemon inherit the environment of the launching process, minus
+`CODEX_DAEMON_TELEMETRY_HANDOFF` only (`codex-rs/app-server-daemon/src/backend/pid_start.rs`; the crate is
+identical in both releases). `codex exec` runs the app-server inside its own process
+(`AppServerClient::InProcess`, `codex-rs/exec/src/lib.rs`), and hooks get a snapshot of that process's
+environment (`codex-rs/hooks/src/registry.rs`, `Hooks::new`) — the wrapper's environment is the hooks'
+environment. The Rust client's proxy order from the environment is set in
+`codex-rs/http-client/src/outbound_proxy.rs`: `resolve_env_proxy_route` — https: `HTTPS_PROXY`, then
+`ALL_PROXY`; wss: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`; with both `HTTP_PROXY` and `HTTPS_PROXY` set
+on macOS the reusable client falls back to reqwest's default behavior (`reusable_default_proxy`), where
+https requests are also taken from `HTTPS_PROXY`. The only place where Codex sets `NODE_USE_ENV_PROXY=1`
+is the managed network proxy for
+child processes (`codex-rs/network-proxy/src/proxy.rs`, `apply_proxy_env_overrides`): the HTTP shoulder in
+`HTTP(S)_PROXY`, SOCKS in `ALL_PROXY` only, plus its own marker `CODEX_NETWORK_PROXY_ACTIVE`.
+
+**Observation of 2026-12-25 — not proven.** The live `pid-update-loop` supervisor and the daemon carried
+`NODE_USE_ENV_PROXY=1` together with SOCKS5h in all six variables, without the wrapper sentinel
+`SROUTER_CODEX_WRAPPER_V1` and with Codex desktop tool-shell keys (`CODEX_SHELL=1`, originator
+`codex_work_desktop`). By the sources such an environment can only be inherited, and the wrapper always
+sets its sentinel: the tree was created from a desktop tool shell, bypassing the wrapper. srouter sets
+the flag in the desktop environment (the `srouter-managed-chatgpt-env-v1` block, #468, or the
+`~/bin/codex-app-proxy` wrapper), but the launch command was not recovered and the source of the SOCKS5h
+values in that launch is not established. The HTTP shoulder makes the flag harmless wherever it
+came from, but only in trees created through the wrapper. A tree created bypassing it with the flag and
+SOCKS is reported by `srouter doctor`: "Codex app-server: Node proxy env" for the daemon and a client
+app-server, "Codex CLI: Node proxy env" for `exec` and TUI `--no-daemon`. A TUI on the shared daemon and
+implicit departures from it (for example `-c`) are not marked. The fix is to reinstall the wrapper first
+(`srouter install`), then recreate the supervisor — `~/bin/codex-srouter app-server daemon stop`, then
+`start`; client trees are restarted with the same arguments.
+
+Not verified live: the Rust part of the CLI trees (`exec`, TUI, CLI daemon) over HTTP CONNECT of the same
+listener — before #499 they went over SOCKS5h. The ChatGPT.app tree has the same environment
+(`HTTP_PROXY=http://127.0.0.1:10808`, the flag), the listener's HTTP CONNECT answers (checked with
+`curl -x`), Codex streaming over it from the CLI was not checked. The effect comes after reinstalling the
+wrapper and recreating the supervisor: a running daemon does not change its environment because of a new
+client. During acceptance confirm the route of a CLI tree by PID sockets (`srouter doctor`: connections
+to Xray 10808, not privoxy 8118), not by env values: with the Codex feature `RespectSystemProxy` enabled
+(`core/src/config/mod.rs`) the Rust client reads the macOS system proxy before the environment.
+
 All installed/removed by `srouter install`/`uninstall` (marker-gate: a foreign wrapper/plugin is left
 untouched). Verify wrappers: `which codex` → `/opt/homebrew/bin/codex` (real binary);
 `which codex-srouter` → `~/bin/codex-srouter`; `codex doctor` → `proxy env vars: HTTP_PROXY, HTTPS_PROXY`.
@@ -1230,7 +1510,8 @@ lease, does not call `pfctl`, and does not verify codex actually runs under uid 
 > `chatgpt.com`. For that client, only env works (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`).
 > Why not a separate WS-proxy env? `WS_PROXY`/`WSS_PROXY` are also ignored (verified in 0.142.5).
 > The `openai-http` profile with `supports_websockets=false` 401s on a ChatGPT subscription. So —
-> SOCKS5 directly, the one working path. **The guarantee of blocking codex direct TCP egress on
+> SOCKS5 directly, the one working path; since #499 the CLI wrapper keeps SOCKS5h in `ALL_PROXY` and puts
+> the HTTP shoulder of the same xray listener into `HTTP(S)_PROXY` (see "One contract for every Codex call"). **The guarantee of blocking codex direct TCP egress on
 > en0–en6/ppp0–ppp1/ipsec0–2 will come from the PF kill-switch — but only once codex is launched under uid 503
 > independently of the wrapper (not via the wrapper's own `sudo -u` — e.g. a launchd service), plus
 > domain isolation and TCP on en/ppp/ipsec; the uid 503 user is already created by install, #186.** env/wrappers
@@ -1288,8 +1569,7 @@ rewrites a recognized canonical block in place (neighboring edits and the backup
 survive; manual edits and duplicates refuse). The legacy command
 `wrappers codex-app install` no longer creates a second application.
 Note: on a Dock launch the Chromium shell follows the SYSTEM macOS SOCKS of the
-active network service (`srouter doctor`/`system-proxy repair` fix a disabled
-endpoint); the `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
+active network service. The `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
 wrapper.
 
 ## Rollback
@@ -1437,6 +1717,21 @@ custom-section settings are preserved, but a section with `ProxyCommand none`/a 
 proxy shows up in the audit as `down`. `setup` is idempotent and never rewrites your
 config wholesale.
 
+For AO with `-F /dev/null`, use `srouter ssh status --config /dev/null`.
+This mode ignores the file written by `setup`. To compare terminal and AO options,
+give `srouter ssh status --ssh-g FILE` one complete saved `ssh -G` output at a
+time, with the flags for the corresponding invocation. Either mode accepts
+`--route-interface ipsec0` if that was the interface from `route -n get` for the
+same target. With `--ssh-g`, optionally supply `--ssh-stderr FILE` from one matching
+attempt. For the managed ProxyCommand, status recognizes English nc connection
+refusals at the configured local SOCKS5 port; it separately reports SSH connection
+refusal/timeout for the recorded target, identification close/reset, host-key and
+authentication refusal. A different host, port or known user invalidates the association
+with that attempt. With ProxyJump/another ProxyCommand, generic identification/key
+errors cannot be attributed to the final host. Ambiguous or unrecognized messages are not a diagnosis,
+and TCP success alone does not establish SSH success. Keep snapshots local. Status does
+not run SSH or verify current SOCKS5 availability or actual Xray egress. The port 22 rule only applies inside Xray.
+
 ## Agent Orchestrator Codex proxy (#467)
 
 With a compatible AO daemon, `srouter ao-codex-proxy status` reads the Codex
@@ -1486,7 +1781,11 @@ process count, observed socket paths and decisions. The report excludes raw
 arguments, addresses and environment values. Unconfirmed roles cannot authorize
 connections. An exec-server without a confirmed AO parent has no grant. Sockets
 of AO itself are listed but never raise the bypass alarm: without `scmProxyUrl`
-its SCM traffic goes direct (#199, #473).
+its SCM traffic goes direct (#199, #473). The exemption is unconditional:
+by design `scmProxyUrl` covers only the daemon's SCM clients (#436), while its
+other outbound traffic — such as PostHog telemetry export — always goes direct
+(#491); the grant does not extend to children, and a direct socket of a child
+Codex remains a bypass (profile `codex-ao`, row `codex`).
 
 Audit only. Run `srouter proxy-policy candidates` to review possible destinations
 and `srouter proxy-policy check` to validate the manually selected rules in
@@ -1498,6 +1797,45 @@ invalidates the whole list. See [PolicyLab](macos/PolicyLab/README.md) for
 the separate experimental VM filter.
 The panel and doctor show the matching rule number or rejection reason.
 No live enforcement is enabled. See the [isolated macOS test](tests/macos/README.md).
+
+## Proxy environment of the node_repl MCP (#492)
+
+Codex does not pass the parent's proxy variables into the environment of an MCP server.
+`node_repl` (profile `tool-node_repl`) takes them only from the `[mcp_servers.node_repl.env]`
+table in `config.toml` (`$CODEX_HOME`, `~/.codex` by default). That is a separate source from
+`desktop-node` (the app's NodeService, the `~/.zshrc` block) and from the global environment.
+ChatGPT.app owns the section: `config/batchWrite` with `replace` substitutes a rebuilt table at
+launch, so added keys can disappear after an app update or restart.
+
+```bash
+srouter node-repl-proxy status              # rc 0 — correct, 1 — missing or foreign, 2 — unreadable
+srouter node-repl-proxy restore [--force]   # restore the nine keys: backup, atomic write
+srouter node-repl-proxy rollback            # targeted rollback: only the srouter keys
+```
+
+`status` tells a missing, correct and foreign setting apart and shows live processes
+separately: the native MCP (`node_repl`) and the child JS (the worker of the `js` tool). The
+values come from the existing `clients.chatgpt_app` setting (`srouter.local.json`):
+`HTTP_PROXY` and `HTTPS_PROXY` in the HTTP form of the Xray listener, `ALL_PROXY` as SOCKS5h,
+`NO_PROXY` with loopback, both letter cases, `NODE_USE_ENV_PROXY=1`. No global variables are
+added. `--config` and `--state` select another profile and state.
+
+`restore` is idempotent: it writes nothing when the setting is already correct. Before writing
+it creates a backup generation `config.toml.srouter-backup-<time>` and a lease with the previous
+key lines (`config.toml.srouter-proxy-backup.json`). Only the lines of these nine keys are
+edited: file permissions and the rest of the TOML are preserved, and the result is verified by
+parsing. Foreign values are overwritten only with `--force`. `rollback` removes only keys equal
+to the managed values and returns the previous lines from the lease; keys changed after
+`restore` stay. `srouter uninstall` calls the same rollback.
+
+Limitations. Running processes are not interrupted: only new `node_repl` instances get the route
+after the configuration is re-read. `node_repl` itself uses the proxy from its table, while the
+worker of the `js` tool starts with a minimal environment and its `fetch` goes direct (`EPERM`
+inside the Codex sandbox); that does not prove the MCP route, and srouter leaves the sandbox
+alone. Codex writes `config.toml` without a shared file lock: its write right after `restore`
+can drop the keys — the next `status` shows that. If `env` is an inline table or dotted keys,
+srouter refuses without writing. The live check on a temporary profile is in
+[tests/macos/README.md](tests/macos/README.md) (`SROUTER_NODE_REPL_LAB=1`).
 
 ## Manual internet-quality mark `srouter mark`
 
@@ -1608,7 +1946,7 @@ remove it).
 | Tool | Wiring |
 |---|---|
 | **Claude Code** | `HTTPS_PROXY` = `clients.claude_code.proxy` from `srouter.local.json` (#465; default privoxy HTTP `http://127.0.0.1:8118`; CC cannot do SOCKS5) in `~/.claude/settings.json` (the "Claude Code proxy" card in the dashboard proxy panel; no CLI toggle subcommand) |
-| **Codex** | **One Xray port** (default `127.0.0.1:10808`; independent `clients.chatgpt_app`/`clients.codex_cli` in `srouter.local.json`, #465). The CLI uses SOCKS5h, Chromium uses SOCKS5, and Node and Rust use the same listener as an HTTP proxy, the `com.srouter.codenv` LaunchAgent (gui-domain residual cleanup — 2026-10-07 contract: ambient proxy is seeded in no layer; historically #189/#190 gui-SOCKS5 env for ChatGPT.app's Rust app-server), and scoped VSCode `http.proxy` (the `openai.chatgpt` extension, #185/#459 — the canonical xray listener, a custom `codex_cli` is NOT inherited; only if install updated an existing settings.json); + **a PF kill-switch in the kernel** (#168) as the future fail-closed boundary (cuts codex direct TCP egress on en0–en6/ppp0–ppp1/ipsec0–2, allowing TCP to loopback SOCKS5; dormant today — the uid 503 user is already created by install (#186), and activation requires full activation: launching codex under uid 503 **independently of the wrapper** (not via wrapper sudo -u) + domain isolation + TCP on en/ppp/ipsec, a separate follow-up). `[network] proxy_url` in `~/.codex/config.toml` is dead in codex 0.146 (it configures the execution-scoped sandbox proxy for spawned `codex` subprocesses, not the client) — hence the CLI wrapper + `~/bin/codex-app-proxy` + VSCode http.proxy. Launch the original app with `~/bin/codex-app-proxy` after normally quitting an already running instance. See the "Codex isolation" section. |
+| **Codex** | **One Xray port** (default `127.0.0.1:10808`; independent `clients.chatgpt_app`/`clients.codex_cli` in `srouter.local.json`, #465). The CLI wrapper sets `HTTP(S)_PROXY` to the HTTP shoulder and `ALL_PROXY` to SOCKS5h of the same listener with `NODE_USE_ENV_PROXY=1` (#499); Chromium uses SOCKS5, and Node and Rust use the same listener as an HTTP proxy, the `com.srouter.codenv` LaunchAgent (gui-domain residual cleanup — 2026-10-07 contract: ambient proxy is seeded in no layer; historically #189/#190 gui-SOCKS5 env for ChatGPT.app's Rust app-server), and scoped VSCode `http.proxy` (the `openai.chatgpt` extension, #185/#459 — the canonical xray listener, a custom `codex_cli` is NOT inherited; only if install updated an existing settings.json); + **a PF kill-switch in the kernel** (#168) as the future fail-closed boundary (cuts codex direct TCP egress on en0–en6/ppp0–ppp1/ipsec0–2, allowing TCP to loopback SOCKS5; dormant today — the uid 503 user is already created by install (#186), and activation requires full activation: launching codex under uid 503 **independently of the wrapper** (not via wrapper sudo -u) + domain isolation + TCP on en/ppp/ipsec, a separate follow-up). `[network] proxy_url` in `~/.codex/config.toml` is dead in codex 0.146 (it configures the execution-scoped sandbox proxy for spawned `codex` subprocesses, not the client) — hence the CLI wrapper + `~/bin/codex-app-proxy` + VSCode http.proxy. Launch the original app with `~/bin/codex-app-proxy` after normally quitting an already running instance. See the "Codex isolation" section. |
 | **git / gh** | scoped git proxy `http.https://github.com.proxy → socks5h://127.0.0.1:10808` (xray, `git_proxy.py`); gh works **direct** via its Go stack (GFW does not cut it) → for VPS-independence: `gh` with `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy` (both cases), `git` with `git -c http.https://github.com.proxy=` (env -u does NOT touch git-config) — see "gh / git: direct access" |
 | **Browser** | system SOCKS5 `127.0.0.1:10808` |
 

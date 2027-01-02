@@ -68,7 +68,8 @@ XRAY_SOCKS_ADDR = ("127.0.0.1", XRAY_SOCKS_PORT)
 PRIVOXY = PRIVOXY_ADDR
 XRAY_SOCKS = XRAY_SOCKS_ADDR
 HTTP_PROXY_URL = f"http://{PRIVOXY_ADDR[0]}:{PRIVOXY_ADDR[1]}"
-# SOCKS5 напрямую в xray (минуя privoxy) — для клиентов, умеющих SOCKS нативно (Codex).
+# SOCKS5 напрямую в xray (минуя privoxy) — для клиентов, умеющих SOCKS нативно (Codex — в ALL_PROXY;
+# HTTP(S)_PROXY Codex получает HTTP-плечо того же входа, #499).
 # socks5h:// = DNS резолвится прокси (важно за GFW); socks5:// — для Chromium --proxy-server (не понимает socks5h).
 SOCKS_PROXY_URL = f"socks5h://{XRAY_SOCKS_ADDR[0]}:{XRAY_SOCKS_ADDR[1]}"
 SOCKS_PROXY_URL_CHROMIUM = f"socks5://{XRAY_SOCKS_ADDR[0]}:{XRAY_SOCKS_ADDR[1]}"
