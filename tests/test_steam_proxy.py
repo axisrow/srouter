@@ -135,7 +135,8 @@ def test_only_non_network_steam_helpers_do_not_run_lsof(config, monkeypatch, rol
 
     monkeypatch.setattr(proxy_routes.sys_probe, "run", guarded)
     snap = proxy_routes.snapshot()
-    assert snap.processes == {} and snap.connections == [] and snap.error == ""
+    assert snap.processes == {} and snap.connections == []
+    assert snap.error == ("ps (роли) недоступен" if role_failed else "")
     assert snap.roles_confirmed is not role_failed
     assert snap.partial is role_failed
 
