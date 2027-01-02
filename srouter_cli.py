@@ -2054,9 +2054,27 @@ def cmd_ssh_status(args):
             "НЕТ — включи `srouter ssh route on`"
     else:
         state_txt = f"неизвестно ({st.get('err', 'failed')})"
-    print(f"ssh route: правило port 22: {state_txt}")
+    print(f"ssh route: правило port 22 внутри Xray: {state_txt}")
     import ssh_client_config
-    audit_res = ssh_client_config.audit(config_path=getattr(args, "config", None))
+    config = getattr(args, "config", None)
+    snapshot = getattr(args, "ssh_g", None)
+    interface = getattr(args, "route_interface", None)
+    stderr_path = getattr(args, "ssh_stderr", None)
+    if stderr_path is not None and snapshot is None:
+        print("--ssh-stderr требует --ssh-g", file=sys.stderr)
+        return 2
+    if snapshot is not None:
+        detail = ssh_client_config.effective_transport(snapshot, interface, stderr_path=stderr_path)
+        print(f"Снимок ssh -G: {detail}")
+        return 0
+    if config == "/dev/null":
+        print("ssh -F /dev/null: конфиги игнорируются. Без явного ProxyCommand или "
+              f"ProxyJump — {ssh_client_config.system_route(interface)}.")
+        return 0
+    if interface is not None:
+        print("--route-interface требует --ssh-g или --config /dev/null", file=sys.stderr)
+        return 2
+    audit_res = ssh_client_config.audit(config_path=config)
     print(f"ssh аудит: {audit_res.get('status')} — {audit_res.get('detail', '')}")
     return 0
 
@@ -2465,7 +2483,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
     sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                     help="Путь к production xray-config.json.")
-    sp.add_argument("--config", default=None, help="Путь к ssh-конфигу (по умолчанию ~/.ssh/config).")
+    source = sp.add_mutually_exclusive_group()
+    source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
+    source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
+    sp.add_argument("--ssh-stderr", metavar="FILE",
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для различения локального SOCKS5, SSH подключения, identification, ключа и аутентификации.")
+    sp.add_argument("--route-interface", metavar="IFACE",
+                    help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)
 
     # speedtest (2026-10-12): ручной замер скорости с записью в журнал
