@@ -155,10 +155,10 @@ def is_managed_artifact(path: Union[str, Path], markers: Union[str, Iterable[str
     if not marker_list:
         return False
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        content = Path(path).read_bytes()  # кандидат может быть нативным CLI (#517)
     except OSError:
         return False
-    return any(m in text for m in marker_list)
+    return any(m.encode("utf-8") in content for m in marker_list)
 
 
 def validate_target_installed(path: Union[str, Path], marker: str) -> bool:

@@ -544,25 +544,35 @@ def _route_error(path, runner, *, start=False):
     import health_probes
     import install_config
     import local_state_xray
+    import proxy_routes
+    from urllib.parse import urlsplit
 
     config_path = Path(local_state_xray.XRAY_CONFIG_PATH)
     try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config_text = config_path.read_text(encoding="utf-8")
+        config = json.loads(config_text)
         if not install_config._json_has_marker(config_path):
             return "xray: нет маркера srouter"
-        if not any(i.get("tag") == "srouter-socks" and i.get("protocol") == "socks"
-                   and i.get("listen") == TARGET_SERVER and i.get("port") == TARGET_PORT
-                   for i in config["inbounds"]):
-            return "xray: SOCKS отсутствует в конфиге"
+        inlets = [i for i in config["inbounds"] if i.get("port") == TARGET_PORT]
+        if (len(inlets) != 1 or inlets[0].get("tag") != "srouter-socks"
+                or inlets[0].get("protocol") != "socks" or inlets[0].get("listen") != TARGET_SERVER):
+            return "xray: управляемый SOCKS отсутствует или неоднозначен"
+        active = [o for o in config["outbounds"] if o.get("tag") == "active"]
         endpoint = local_state.compare_endpoint_with_xray(state_path=path, xray_config_path=config_path)
         if (not endpoint["synced"] or not endpoint["local"] or endpoint["placeholder"]
                 or local_state_xray._routing_outbound_tag(path) != "active"
-                or not any(o.get("tag") == "active" and o.get("protocol") == "vless"
-                           for o in config["outbounds"])):
+                or len(active) != 1 or active[0].get("protocol") != "vless"):
             return "xray: активный upstream не подтверждён"
         url = _canary(config, health.TUNNEL_TARGETS)
         if not url:
             return "xray: ни одна контрольная цель не направлена через active"
+        target = urlsplit(url)
+        if (target.scheme != "https" or not target.hostname or target.port not in (None, 443)
+                or target.username is not None or target.password is not None):
+            return "xray: контрольная HTTPS-цель не подтверждена"
+        access = config.get("log", {}).get("access")
+        if not isinstance(access, str) or not access or not Path(access).is_absolute() or Path(access).is_symlink():
+            return "xray: журнал access недоступен, выход active не подтверждён"
     except (OSError, ValueError, AttributeError, KeyError, TypeError, IndexError):
         return "xray: конфиг недоступен или повреждён"
 
@@ -600,15 +610,27 @@ def _route_error(path, runner, *, start=False):
     if health._xray_config_freshness_check()["status"] != "ok":
         return "xray: загрузка текущего конфига не подтверждена"
     # No curlrc, no NO_PROXY bypass, DNS through SOCKS, TLS verification enabled.
+    started = time.time()
     response = runner(["/usr/bin/curl", "-q", "--noproxy", "", "--proxy",
                        f"socks5h://{TARGET_SERVER}:{TARGET_PORT}", "--max-time", "6",
-                       "-sS", "-o", "/dev/null", "-w", "%{http_code}", url], 8)
-    code = (response.get("out") or "").strip()
-    if (response.get("timeout") or response.get("rc") != 0 or not code.isdecimal()
-            or len(code) != 3 or not 200 <= int(code) < 500):
-        return f"xray: маршрут active → {url} недоступен (curl rc={response.get('rc')})"
+                       "-sS", "-o", "/dev/null", "-w", "%{http_code} %{local_port}", url], 8)
+    tokens = (response.get("out") or "").split()
+    if (response.get("timeout") or response.get("rc") != 0 or len(tokens) != 2
+            or not tokens[0].isdecimal() or len(tokens[0]) != 3 or not 200 <= int(tokens[0]) < 500):
+        return f"xray: HTTPS через SOCKS недоступен (curl rc={response.get('rc')})"
+    source = proxy_routes._endpoint(f"{TARGET_SERVER}:{tokens[1]}")
+    recent = proxy_routes._xray_destinations(config=config, inlet_port=TARGET_PORT,
+                                            since=started, include_tag=True)
+    if not source or recent.get(source) != (f"{target.hostname}:443", "tunnel", "active"):
+        return "xray: выход active не подтверждён уникальной свежей записью access"
     if health._launchd_pid(label, domain) != pid or health._listener_pid(TARGET_PORT) != pid:
         return "xray: владелец порта изменился во время проверки"
+    try:
+        if (config_path.read_text(encoding="utf-8") != config_text
+                or health._xray_config_freshness_check()["status"] != "ok"):
+            return "xray: конфиг изменился во время проверки"
+    except (OSError, ValueError, TypeError, KeyError):
+        return "xray: конфиг недоступен после проверки"
     return ""
 
 
