@@ -719,6 +719,56 @@ def test_cli_wrapper_contract_is_the_same_for_every_call(monkeypatch, tmp_path, 
     assert result.returncode == 0, result.stderr
 
 
+def test_repair_desktop_without_cli(monkeypatch, tmp_path, capsys):
+    import plistlib
+
+    import codex_app_launcher
+    import srouter_cli
+
+    home = _mock_home(monkeypatch, tmp_path)
+    bundle = tmp_path / "ChatGPT.app"
+    other = tmp_path / "Codex.app"
+    monkeypatch.setattr(codex_app_launcher, "_APP_CANDIDATES", (str(bundle), str(other)))
+    override = tmp_path / "Other.app"
+    (override / "Contents" / "MacOS").mkdir(parents=True)
+    (override / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.example.other", "CFBundleExecutable": "app"}))
+    foreign_binary = override / "Contents" / "MacOS" / "app"
+    foreign_binary.touch()
+    foreign_binary.chmod(0o755)
+    monkeypatch.setenv("SROUTER_CODEX_APP_BUNDLE", str(override))
+    monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: "")
+    monkeypatch.setattr(srouter_cli, "_env_from_args", lambda args: _env(tmp_path))
+    monkeypatch.setattr(srouter_cli, "_install_claude_app_wrapper", lambda env: "")
+    wrapper = home / "bin/codex-app-proxy"
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    bundle.mkdir()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    contents = bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    info = contents / "Info.plist"
+    info.write_bytes(b"<broken>")
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.example.codex",
+                                     "CFBundleExecutable": "missing"}))
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    binary = contents / "MacOS" / "missing"
+    binary.touch()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    binary.chmod(0o755)
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not _cli_wrapper_path().exists()
+    assert os.access(wrapper, os.X_OK), capsys.readouterr().out
+    assert "__SROUTER_" not in wrapper.read_text()
+    assert "srouter wrappers chatgpt-env install" in wrapper.read_text()
+    assert "маршрут не проверен" in wrapper.read_text()
+
+
 def test_bundled_cli_login_shell(monkeypatch, tmp_path):
     import shutil
 
