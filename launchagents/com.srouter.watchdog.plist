@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- __SROUTER_WATCHDOG_MARKER__ -->
-<!-- Watchdog: раз в 90с пингует туннель (через прокси). При переходе ok→down — macOS-нотификация
-     + звук («туннель/стек упал»). При восстановлении — тихое уведомление. State в /tmp.
+<!-- Watchdog: раз в 20с пингует туннель (через прокси). При переходе ok→down — macOS-нотификация
+     + звук («туннель/стек упал»). При восстановлении — тихое уведомление. State в ~/Library/Logs.
      Нотификация только при ПЕРЕХОДЕ (не спамит каждый прогон).
      CLI: python3 health.py watchdog (работает и без plist — autoload-подключение это follow-up). -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"

@@ -32,7 +32,7 @@ def _listen(family, host):
     return sock, sock.getsockname()[1]
 
 
-def _launcher(tmp_path, proxy_url):
+def _launcher(tmp_path, proxy_url, *, second_bundle=False):
     """(launch, marker): шаблон с фиктивным ChatGPT.app и заглушкой open; nc и порт настоящие."""
     contents = tmp_path / "ChatGPT.app/Contents"
     exe = contents / "MacOS/ChatGPT"
@@ -40,6 +40,13 @@ def _launcher(tmp_path, proxy_url):
     exe.touch(mode=0o755)
     (contents / "Info.plist").write_bytes(plistlib.dumps(
         {"CFBundleIdentifier": "test.srouter", "CFBundleExecutable": "ChatGPT"}))
+    second = tmp_path / "Codex.app"
+    if second_bundle:
+        second_exe = second / "Contents" / "MacOS" / "Codex"
+        second_exe.parent.mkdir(parents=True)
+        second_exe.touch(mode=0o755)
+        (second / "Contents" / "Info.plist").write_bytes(plistlib.dumps(
+            {"CFBundleIdentifier": "test.second", "CFBundleExecutable": "Codex"}))
     marker = tmp_path / "opened"
     fake_open = tmp_path / "open"
     fake_open.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{marker}"\n')
@@ -47,7 +54,7 @@ def _launcher(tmp_path, proxy_url):
 
     template = (TEMPLATE.read_text()
                 .replace("/Applications/ChatGPT.app", str(contents.parent))
-                .replace("/Applications/Codex.app", str(tmp_path / "missing.app"))
+                .replace("/Applications/Codex.app", str(second))
                 .replace("/usr/bin/pgrep", "/usr/bin/false")
                 .replace("/usr/bin/open", f'"{fake_open}"')
                 .replace("/tmp/codex-app-proxy.log", str(tmp_path / "wrapper.log")))
@@ -130,3 +137,29 @@ def test_ipv6_listener_is_rendered_without_url_brackets():
     script = codex_wrappers._render_codex_wrapper(TEMPLATE.read_text(), "socks5h://[::1]:23456")
     assert '/usr/bin/nc -z -G 3 "::1" "23456"' in script
     assert 'CHROMIUM_PROXY_URL="socks5://[::1]:23456"' in script
+
+
+@pytest.mark.parametrize("invalid", ["directory", "traversal", "nonstring-id", "blank-id"])
+def test_managed_launch_skips_invalid_first_bundle(tmp_path, invalid):
+    sock, port = _listen(socket.AF_INET, "127.0.0.1")
+    try:
+        launch, marker = _launcher(tmp_path, f"socks5h://127.0.0.1:{port}", second_bundle=True)
+        contents = tmp_path / "ChatGPT.app" / "Contents"
+        info = {"CFBundleIdentifier": "test.srouter", "CFBundleExecutable": "ChatGPT"}
+        exe = contents / "MacOS" / "ChatGPT"
+        if invalid == "directory":
+            exe.unlink()
+            exe.mkdir()
+        elif invalid == "traversal":
+            info["CFBundleExecutable"] = "../outside"
+            (contents / "outside").touch(mode=0o755)
+        elif invalid == "nonstring-id":
+            info["CFBundleIdentifier"] = 123
+        else:
+            info["CFBundleIdentifier"] = " \t"
+        (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+        result = launch()
+        assert result.returncode == 0, result.stderr
+        assert marker.read_text().splitlines()[:2] == ["-a", str(tmp_path / "Codex.app")]
+    finally:
+        sock.close()

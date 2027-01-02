@@ -335,6 +335,28 @@ def test_outbound_requires_recent_unique_access_record(monkeypatch, tmp_path, ex
     assert proxy_routes._xray_destinations()[source] is None
 
 
+@pytest.mark.parametrize(("suffix", "accepted"), [
+    ("", False), (".249999", False), (".250000", False), (".250001", True),
+    (".500000000", True), (".900000", False),
+])
+def test_probe_access_requires_strict_post_start_time(monkeypatch, tmp_path, suffix, accepted):
+    instant = datetime(2026, 12, 16, 14, 5, 45)
+    second = instant.timestamp()
+    monkeypatch.setattr(proxy_routes, "time", SimpleNamespace(time=lambda: second + 0.75))
+    access = tmp_path / "access.log"
+    config = {"log": {"access": str(access)}, "inbounds": [{"tag": "entry", "port": 10808}],
+              "outbounds": [{"tag": "reality", "protocol": "vless"}]}
+    stamp = instant.strftime("%Y/%m/%d %H:%M:%S") + suffix
+    line = f"{stamp} from 127.0.0.1:50200 accepted tcp:example.org:443 [entry -> reality]\n"
+    access.write_text(line)
+    matches = proxy_routes._xray_destinations(config=config, since=second + 0.25, include_tag=True)
+    source = proxy_routes._endpoint("127.0.0.1:50200")
+    assert matches == ({source: ("example.org:443", "tunnel", "reality")} if accepted else {})
+    if accepted:
+        access.write_text(line + line)
+        assert proxy_routes._xray_destinations(config=config, since=second + 0.25)[source] is None
+
+
 def _still_log_clock(monkeypatch):
     """Часы _workspace_result стоят: каталог дня и штамп не разъезжаются на границе суток UTC."""
     instant = datetime(2026, 12, 16, 14, 5, 45, tzinfo=timezone.utc)
