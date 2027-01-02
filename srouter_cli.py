@@ -1254,6 +1254,16 @@ def cmd_proxy_policy(args) -> int:
 
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
+    if getattr(args, "browsers", None) is not None:
+        import browser_diagnostics
+
+        try:
+            report = browser_diagnostics.report(args.browsers)
+        except (OSError, ValueError, RecursionError):
+            print("Не удалось прочитать замеры браузеров. Проверьте JSON по примеру в README.", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0
     if getattr(args, "cached", False):
         event = health.cached_health_transition()
         print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
@@ -2185,6 +2195,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "doctor":
             p.add_argument("--json", action="store_true", help="Краткий JSON без адресов и настроек.")
             p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
+            p.add_argument("--browsers", nargs="?", const="", metavar="JSON",
+                           help="Только снимок Chromium и WebKit, дополнительно файл замеров из README.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "
