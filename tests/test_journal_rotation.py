@@ -174,8 +174,15 @@ def test_metrics_hourly_gate_calls_journal_rotation(tmp_path, monkeypatch):
                  "timing": {"connect_ms": 1, "tls_ms": 2, "ttfb_ms": 3, "total_ms": 4}}
     metrics_log = tmp_path / "metrics.jsonl"
     monkeypatch.setattr(metrics_store, "METRICS_LOG", metrics_log)
-    monkeypatch.setattr(health, "_metrics_probe_options",
-                        lambda: {"enabled": True, "interval_sec": 60, "retention_days": 7})
+    # Форма опций — из настоящей _metrics_probe_options: ручная заглушка отстала от контракта
+    # (health читает opts["bulk_bytes"] до часового гейта, KeyError глотался внешним
+    # fail-soft, и ротация не вызывалась). Здесь меняются только ручки самого гейта.
+    real_options = health._metrics_probe_options
+    monkeypatch.setattr(health, "_metrics_probe_options", lambda: {
+        **real_options(), "enabled": True, "interval_sec": 60, "retention_days": 7})
+    # Классы direct/bulk — настоящие сетевые пробы; для гейта достаточно пустого результата.
+    monkeypatch.setattr(health, "_direct_up", lambda **_: (None, None, []))
+    monkeypatch.setattr(health, "_bulk_probe", lambda **_: None)
 
     health._record_watchdog_metrics({"checks": [tun_check]})
 

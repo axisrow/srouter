@@ -23,6 +23,12 @@ def candidates():
     ]
 
 
+def _confirmed_profile(process, confirmed):
+    if not confirmed or process.get("role_unconfirmed"):
+        return "unknown"
+    return process.get("profile", "unknown")
+
+
 def observed(snapshot=None):
     """Текущие назначения по компонентам; прямые IP маскируются, данные не сохраняются."""
     if snapshot is None:
@@ -49,7 +55,8 @@ def observed(snapshot=None):
                 host = "<unknown>"
         elif via in ("private", "loopback"):
             host = f"<{via}>"
-        rows.add((process.get("profile", "unknown"), process.get("component", "unknown"), host,
+        profile = _confirmed_profile(process, snapshot.roles_confirmed)
+        rows.add((profile, process.get("component", "unknown"), host,
                   connection["protocol"], port, via, connection["state"]))
     return [{"client": client, "component": component, "host": host, "protocol": protocol,
              "port": port, "via": via, "state": state}
@@ -188,7 +195,7 @@ def audit(rows, *, policy, confirmed):
         for process in row["processes"]:
             if "profile" not in process:
                 continue
-            profile = process["profile"] if confirmed and not process.get("role_unconfirmed") else "unknown"
+            profile = _confirmed_profile(process, confirmed)
             if process.get("role_unconfirmed"):
                 row["partial"] = True
             process["policy_profile"] = profile

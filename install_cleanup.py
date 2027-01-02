@@ -271,7 +271,7 @@ def user_data_paths(env):
     logs = Path.home() / "Library/Logs"
     for name in ("srouter-watchdog.metrics.jsonl", "srouter-net-marks.jsonl", "srouter-netprobe.jsonl",
                  "srouter-speedtest.jsonl", "srouter-watchdog.notify.log", "srouter-watchdog.lifecycle.jsonl",
-                 "srouter-watchdog.status.jsonl"):
+                 "srouter-watchdog.status.jsonl", "srouter-watchdog.last", "srouter-watchdog.keeper.json"):
         paths.append(logs / name)
         paths.extend(logs.glob(name + ".*"))
     paths.extend(Path("/tmp") / name for name in (
@@ -928,6 +928,8 @@ def main(argv=None, *, runner=run):
         # делегации uninstall-apply в srouter_cli.cmd_uninstall ниже.
         import srouter_cli
         cli = srouter_cli
+        if not cli._runtime_ready(env):
+            return 2
         post_install_record = cli.should_record_install_files(env)
     result = apply_install(env=env, confirm=args.yes, choices=choices,
                             install_launchagent=install_launchagent, runner=runner)

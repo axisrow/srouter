@@ -689,3 +689,38 @@ def live(snapshot=None) -> dict:
             result[group].append({"pid": pid, "proxy": sorted(set(process["settings"].values())),
                                   "node_env_proxy": process.get("node_env_proxy"), "sockets": sockets})
     return result
+
+
+def helper_check(snapshot, report):
+    """Сравниваем только видимые адреса и флаг Node. Сокеты и JS — отдельные наблюдения.
+
+    Определённый вердикт «требуется перезапуск» (и деградация health) — только при managed-on:
+    сохранённая секция верна, а живой helper её не содержит. При absent (после rollback или
+    если не включали) / foreign / mixed перезапуск helper перечитает тот же неуправляемый
+    конфиг — маршрут вернёт только restore, поэтому вердикт информационный, с подсказкой."""
+    details = []
+    stale = False
+    for pid, proc in snapshot.processes.items():
+        if proc.get("profile") != "tool-node_repl":
+            continue
+        state = report["state"]
+        if proc.get("node_env_proxy") is None or state == _contract.UNKNOWN:
+            verdict = "окружение неизвестно"
+        elif state != _contract.MANAGED_ON:
+            verdict = "перезапуск не поможет — сначала `srouter node-repl-proxy restore`"
+        elif not proc["node_env_proxy"] or any(
+            proc["settings"].get(key) != proxy_routes.safe_proxy(
+                report["socks"] if key.lower() == "all_proxy" else report["proxy"])
+            for key in KEYS if key not in NO_PROXY_KEYS and key != "NODE_USE_ENV_PROXY"
+        ):
+            stale = True
+            verdict = "требуется перезапуск или перезагрузка существующего MCP после проверки настроек"
+        else:
+            verdict = "прокси настроен по видимым адресам и флагу Node"
+        details.append(f"PID {pid}: {verdict}")
+    if snapshot.error or snapshot.partial:
+        details.append("неполный снимок, состояние остальных процессов неизвестно")
+    if details:
+        details.insert(0, f"config.toml: {report['state']}")
+        details.append("сквозной маршрут не подтверждён")
+        return {"name": "node_repl MCP", "ok": False, "info": not stale, "detail": ". ".join(details)}
