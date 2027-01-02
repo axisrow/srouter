@@ -736,7 +736,12 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 `--route-interface ipsec0`, если это интерфейс из `route -n get` для той же цели.
 Вместе с `--ssh-g` можно передать `--ssh-stderr FILE` одной соответствующей попытки.
 Для штатного ProxyCommand распознаётся английское сообщение nc об отказе подключения
-к локальному порту SOCKS5. Снимки храните локально. Команда не запускает SSH,
+к локальному порту SOCKS5; отдельно — отказ/таймаут SSH подключения к указанной цели,
+закрытие/сброс при SSH identification, отказ проверки ключа или аутентификации.
+Чужой хост, порт или известный другой пользователь делают привязку stderr ненадежной.
+При ProxyJump/чужом ProxyCommand общий сбой identification/ключа нельзя приписать
+конечному хосту. Противоречивые или неизвестные сообщения не считаются диагнозом, а успешный TCP
+сам по себе не подтверждает SSH. Снимки храните локально. Команда не запускает SSH,
 не проверяет текущую доступность SOCKS5 и не подтверждает выход Xray. Правило порта 22 действует только внутри Xray.
 
 ## Codex в Agent Orchestrator (#467)
@@ -1658,7 +1663,12 @@ time, with the flags for the corresponding invocation. Either mode accepts
 `--route-interface ipsec0` if that was the interface from `route -n get` for the
 same target. With `--ssh-g`, optionally supply `--ssh-stderr FILE` from one matching
 attempt. For the managed ProxyCommand, status recognizes English nc connection
-refusals at the configured local SOCKS5 port. Keep snapshots local. Status does
+refusals at the configured local SOCKS5 port; it separately reports SSH connection
+refusal/timeout for the recorded target, identification close/reset, host-key and
+authentication refusal. A different host, port or known user invalidates the association
+with that attempt. With ProxyJump/another ProxyCommand, generic identification/key
+errors cannot be attributed to the final host. Ambiguous or unrecognized messages are not a diagnosis,
+and TCP success alone does not establish SSH success. Keep snapshots local. Status does
 not run SSH or verify current SOCKS5 availability or actual Xray egress. The port 22 rule only applies inside Xray.
 
 ## Agent Orchestrator Codex proxy (#467)

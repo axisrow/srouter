@@ -2487,7 +2487,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
     source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
     sp.add_argument("--ssh-stderr", metavar="FILE",
-                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для проверки отказа подключения к SOCKS5.")
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для различения локального SOCKS5, SSH подключения, identification, ключа и аутентификации.")
     sp.add_argument("--route-interface", metavar="IFACE",
                     help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)

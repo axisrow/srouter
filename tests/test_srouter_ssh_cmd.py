@@ -186,3 +186,84 @@ def test_status_explicit_ao_proxy_refusal(tmp_path, capsys, diagnostic, refused)
     assert "выход Xray не подтверждён" in captured.out
     for sensitive in ("private.invalid", "/usr/bin/nc", "ipsec0", diagnostic):
         assert sensitive not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("command,diagnostic,category", [
+    ("none", "ssh: connect to host private.invalid port 22: Connection refused",
+     "отказе подключения к указанной цели"),
+    ("none", "ssh: connect to host private.invalid port 22: Operation timed out",
+     "таймауте подключения к указанной цели"),
+    ("/usr/bin/nc -x 127.0.0.1:10808 -X 5 %h %p",
+     "kex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535",
+     "закрыто на этапе SSH identification"),
+    ("none", "kex_exchange_identification: read: Connection reset by peer",
+     "сброшено на этапе SSH identification"),
+    ("none", "Host key verification failed.", "не подтвердил ключ хоста"),
+    ("none", "private@private.invalid: Permission denied (publickey).",
+     "отказе аутентификации"),
+    ("none", "ssh: connect to host another.invalid port 22: Connection refused",
+     "доступность по stderr неизвестна"),
+    ("none", "ssh: connect to host private.invalid port 23: Connection refused",
+     "доступность по stderr неизвестна"),
+    ("none", "nc: connect to 127.0.0.1 port 10808 (tcp) failed: Connection refused",
+     "доступность по stderr неизвестна"),
+    ("/usr/bin/nc -x 127.0.0.1:10808 -X 5 %h %p",
+     "nc: connect to 127.0.0.1 port 10808 (tcp) failed: Connection refused\nkex_exchange_identification: Connection closed by remote host",
+     "отказ подключения к локальному SOCKS5"),
+    ("none", "Host key verification failed.\nprivate@private.invalid: Permission denied (publickey).",
+     "неоднозначный stderr"),
+    ("none", "TCP connection succeeded", "доступность по stderr неизвестна"),
+])
+def test_status_distinguishes_saved_ssh_failure(tmp_path, capsys, command, diagnostic, category):
+    snapshot = tmp_path / "effective"
+    snapshot.write_text("host private.invalid\nhostname private.invalid\nport 22\n"
+                        f"proxycommand {command}\n")
+    stderr = tmp_path / "stderr"
+    stderr.write_text(diagnostic + "\n")
+    rc = srouter.main(["ssh", "status", "--ssh-g", str(snapshot), "--ssh-stderr", str(stderr),
+                       "--route-interface", "ipsec0", "--xray-config", str(tmp_path / "absent")])
+    captured = capsys.readouterr()
+    assert rc == 0 and category in captured.out
+    assert "private.invalid" not in captured.out + captured.err
+    assert "another.invalid" not in captured.out + captured.err
+    assert diagnostic not in captured.out + captured.err
+    assert "SSH успеш" not in captured.out
+    if command == "none":
+        assert "системный маршрут через VPN (ipsec0)" in captured.out
+    else:
+        assert "выход Xray не подтверждён" in captured.out
+
+
+@pytest.mark.parametrize("extra,diagnostic,category", [
+    ("", "ssh: connect to host another.invalid port 22: Connection refused\nHost key verification failed.",
+     "неоднозначный stderr"),
+    ("", "ssh: connect to host private.invalid port 23: Connection refused\n"
+         "ssh: connect to host private.invalid port 22: Operation timed out",
+     "неоднозначный stderr"),
+    ("", "another@private.invalid: Permission denied (publickey).",
+     "параметры попытки не совпадают"),
+    ("proxyjump jump.invalid\n", "Host key verification failed.",
+     "не установлено, относится ли это к конечному хосту"),
+    ("proxyjump jump.invalid\n", "kex_exchange_identification: Connection closed by remote host",
+     "не установлено, относится ли это к конечному хосту"),
+    ("proxycommand helper %h %p\n", "Host key verification failed.",
+     "не установлено, относится ли это к конечному хосту"),
+    ("", "fixture@private.invalid: Permission denied (publickey).",
+     "отказе аутентификации"),
+])
+def test_status_refuses_mixed_target_identity_and_unknown_jump(tmp_path, capsys, extra, diagnostic, category):
+    snapshot = tmp_path / "effective"
+    snapshot.write_text("host private.invalid\nhostname private.invalid\nport 22\nuser fixture\n" + extra)
+    stderr = tmp_path / "stderr"
+    stderr.write_text(diagnostic + "\n")
+    rc = srouter.main(["ssh", "status", "--ssh-g", str(snapshot), "--ssh-stderr", str(stderr),
+                       "--route-interface", "ipsec0", "--xray-config", str(tmp_path / "absent")])
+    captured = capsys.readouterr()
+    assert rc == 0 and category in captured.out
+    for private in ("private.invalid", "another.invalid", "jump.invalid", "fixture@", diagnostic):
+        assert private not in captured.out + captured.err
+    if "неоднозначный" in category:
+        assert "ключ хоста" not in captured.out
+        assert "таймауте подключения" not in captured.out
+    if "параметры попытки" in category:
+        assert "отказе аутентификации" not in captured.out
