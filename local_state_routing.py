@@ -705,3 +705,64 @@ def _ssh_route_locked(action, config_path, runner, port_checker, outbound):
         return {"ok": False, "changed": False, "step": "restart",
                 "err": f"restart_failed:{restart.get('err') or restart.get('rc')}"}
     return {"ok": True, "changed": True, "step": "done", "on": action == "on"}
+
+
+def github_proxy_policy(proxy, config_path=None):
+    """Статический путь github.com для SOCKS-входа Git. Сложные условия не угадываем."""
+    from urllib.parse import urlsplit
+
+    try:
+        addr = urlsplit(proxy)
+        data = json.loads(Path(config_path or local_state.XRAY_CONFIG_PATH).read_text(encoding="utf-8"))
+        inputs = [i for i in data["inbounds"] if i["protocol"] == "socks" and i["port"] == addr.port
+                  and i.get("listen", "0.0.0.0") in (addr.hostname, "0.0.0.0")]
+        routing = data["routing"]
+        outputs = data["outbounds"]
+        if (len(inputs) != 1 or routing.get("domainStrategy", "AsIs") != "AsIs"
+                or not isinstance(outputs, list) or not isinstance(routing["rules"], list)):
+            return "unknown"
+        selected = outputs[0]
+        explicit = False
+        for rule in routing["rules"]:
+            tags = rule.get("inboundTag")
+            if tags is not None:
+                if not isinstance(tags, list) or not inputs[0].get("tag"):
+                    return "unknown"
+                if inputs[0]["tag"] not in tags:
+                    continue
+            if set(rule) - {"type", "inboundTag", "domain", "outboundTag", GITHUB_RULE_MARKER,
+                            STRICT_RULE_MARKER, ROUTING_MARKER, "ruleTag"}:
+                return "unknown"
+            if "domain" in rule:
+                domains = rule["domain"]
+                if not isinstance(domains, list) or not domains:
+                    return "unknown"
+                for entry in domains:
+                    prefix, sep, name = entry.lower().partition(":")
+                    if not sep and prefix and prefix in "github.com":
+                        break
+                    if sep and prefix == "full" and name == "github.com":
+                        break
+                    if sep and prefix == "domain" and local_state._traffic_guard_domain_matches("github.com", name):
+                        break
+                    if sep and prefix not in ("domain", "full"):
+                        return "unknown"
+                else:
+                    continue
+            elif not tags:
+                return "unknown"
+            matches = [ob for ob in outputs if ob.get("tag") == rule["outboundTag"]]
+            if len(matches) != 1:
+                return "unknown"
+            selected = matches[0]
+            explicit = True
+            break
+        if selected["protocol"] == "freedom":
+            return "direct (явное правило)" if explicit else "direct (по умолчанию, нет правила upstream)"
+        if selected["protocol"] == "vless":
+            return "upstream" if explicit else "upstream (по умолчанию)"
+        if selected["protocol"] == "blackhole":
+            return "blocked"
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return "unknown"
+    return "unknown"
