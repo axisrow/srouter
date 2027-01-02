@@ -35,6 +35,7 @@ from pathlib import Path  # noqa: F401 — публичный контракт s
 
 import diag_netprobe  # mark: контекст сети на момент ручной отметки (fail-soft контракт)
 import local_state
+import xray_recovery
 import install_restore
 import metrics_store  # mark: append_timing_event + MARKS_LOG (владелец — модуль, тесты мокают его)
 import speedtest_store  # speedtest: журнал ручных замеров скорости (владелец — модуль)
@@ -273,6 +274,27 @@ def should_record_install_files(env) -> bool:
     return not legacy_files
 
 
+def _activate_xray_recovery(env, runner):
+    """Install the independent start-only keeper, then arm verified ownership."""
+    target = xray_recovery.target_for_env(env)
+    if target is None or not xray_recovery.managed_xray_target(target):
+        return False, "managed Xray ownership not verified"
+    recovery_env = replace(env, log_out=env.log_out.parent / "srouter-xray-recovery.out.log",
+                           log_err=env.log_err.parent / "srouter-xray-recovery.err.log")
+    ok, err = _install_generic_launchagent(
+        recovery_env, runner,
+        template_name="com.srouter.xray-recovery.plist",
+        label="com.srouter.xray-recovery",
+        marker="srouter-managed-xray-recovery-v1",
+        script_path=env.root / "xray_recovery.py",
+    )
+    if not ok:
+        return False, err
+    if not xray_recovery.set_env_desired(env, True):
+        return False, "recovery desired state unavailable"
+    return True, ""
+
+
 def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
     """Общий post-install этап (#410): proxies, watchdog'и, ppp-hook, codex-wrappers/zsh,
     codenv, VSCode, PATH, PF-изоляция, claude-app wrapper, marker-миграции.
@@ -337,6 +359,9 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
     wk_note = ("Watchdog-keeper: установлен (пуш при потере heartbeat watchdog'а, "
                "раз в 5 мин)." if wk_ok else
                f"Watchdog-keeper: не установлен ({wk_err}).")
+    recovery_ok, recovery_error = _activate_xray_recovery(env, runner)
+    recovery_note = ("Xray recovery: armed" if recovery_ok else
+                     f"Xray recovery: unavailable ({recovery_error})")
     # ppp-hook: мгновенный split-route при VPN up (/etc/ppp/ip-up, от root, без osascript).
     ppp_note = _install_ppp_hook(env, runner)
     # Codex SOCKS5-wrappers (~/.local/bin wrappers через ~/bin) + launchctl env + PATH +
@@ -398,6 +423,7 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
             f"{gp_note}\n"
             f"{wd_note}\n"
             f"{wk_note}\n"
+            f"{recovery_note}\n"
             f"{ppp_note}\n"
             f"{codex_note}\n"
             f"{codex_func_note}\n"
@@ -487,6 +513,11 @@ def cmd_install(args) -> int:
         print("install отменён.")
         return 1
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_install(args, env, choices, runner), execute=run)
+
+
+def _apply_confirmed_install(args, env, choices, runner):
     # record-режим истории install_restore — из PRE-apply state (после apply сам этап уже
     # создал бы install_files, и legacy-различие стёрлось бы; см. should_record_install_files).
     record = should_record_install_files(env)
@@ -705,15 +736,18 @@ def cmd_uninstall(args, *, runner=None) -> int:
         print("uninstall отменён.")
         return 1
 
-    stopped = stop_uninstall_agents(env, runner)
-    if not stopped.get("ok"):
-        print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
-        return 2
-    try:
-        optional = _remove_optional_features(env, runner)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        optional = {"ok": False, "errors": ["Дополнительные интеграции: " + str(exc)]}
+    # The scoped ticket deliberately cannot authorize the protected helper,
+    # which requires fresh authentication. Refuse before any teardown or sudo.
+    if (getattr(runner, "terminal_auth", False) and sys.stdin.isatty()
+            and _protected_privoxy_for_uninstall(env, state_path)):
+        return _refuse_protected_uninstall()
 
+    from srouter_privileged import confirmed_operation
+    return confirmed_operation(runner, lambda: _apply_confirmed_uninstall(
+        args, env, state_path, runner, purge, remove_deps), execute=run)
+
+
+def _protected_privoxy_for_uninstall(env, state_path):
     protected_state = bool(state_path) and privoxy_system.state_protected(state_path)
     physical_protected = False
     if isinstance(env, InstallEnv) and state_path:
@@ -724,8 +758,30 @@ def cmd_uninstall(args, *, runner=None) -> int:
             )
         except OSError:
             pass
-    if physical_protected or protected_state:
-        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=run,
+    return physical_protected or protected_state
+
+
+def _refuse_protected_uninstall():
+    print("uninstall остановлен: сначала выполните отдельную команду srouter privoxy unprotect. "
+          "Агенты и настройки не изменены.", file=sys.stderr)
+    return 2
+
+
+def _apply_confirmed_uninstall(args, env, state_path, runner, purge, remove_deps):
+    # Recheck after authorization: protection may have appeared while waiting.
+    if privileged_ops.terminal_admin.get() is not None and _protected_privoxy_for_uninstall(env, state_path):
+        return _refuse_protected_uninstall()
+    stopped = stop_uninstall_agents(env, runner)
+    if not stopped.get("ok"):
+        print("uninstall остановлен: агенты не выгружены: " + ", ".join(stopped.get("blocked") or []), file=sys.stderr)
+        return 2
+    try:
+        optional = _remove_optional_features(env, runner)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        optional = {"ok": False, "errors": ["Дополнительные интеграции: " + str(exc)]}
+
+    if _protected_privoxy_for_uninstall(env, state_path):
+        protected = privoxy_system.unprotect(state_path=state_path, restore=True, runner=runner,
                                              require_tty=not getattr(args, "yes", False))
         if not protected.get("ok"):
             print(f"uninstall остановлен: защищённый privoxy не восстановлен ({protected.get('error', 'unknown')})",
@@ -862,6 +918,9 @@ def cmd_start(args) -> int:
     loaded = _is_loaded()
     if loaded is True:
         print(f"Демон уже запущен: {LAUNCHAGENT_LABEL}")
+        ok, reason = _activate_xray_recovery(env, run)
+        if not ok:
+            print(f"Xray recovery: unavailable ({reason})", file=sys.stderr)
         return 0
     if loaded is None:
         # launchctl list таймаутит — состояние неизвестно. Не делаем bootout (он убил бы работающий
@@ -876,11 +935,18 @@ def cmd_start(args) -> int:
         print(f"Не удалось запустить демон: {res.get('last_err') or 'unknown error'}", file=sys.stderr)
         return 2
     print(f"Демон запущен: {LAUNCHAGENT_LABEL}")
+    ok, reason = _activate_xray_recovery(env, run)
+    if not ok:
+        print(f"Xray recovery: unavailable ({reason})", file=sys.stderr)
     return 0
 
 
 def cmd_stop(args) -> int:
     """Остановить демон, сохранив plist (в отличие от uninstall)."""
+    env = _env_from_args(args)
+    if not xray_recovery.set_env_desired(env, False):
+        print("Xray recovery: cannot persist explicit stop", file=sys.stderr)
+        return 2
     loaded = _is_loaded()
     if loaded is False:
         print(f"Демон не запущен: {LAUNCHAGENT_LABEL}")
@@ -1256,6 +1322,16 @@ def cmd_proxy_policy(args) -> int:
 
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
+    if getattr(args, "browsers", None) is not None:
+        import browser_diagnostics
+
+        try:
+            report = browser_diagnostics.report(args.browsers)
+        except (OSError, ValueError, RecursionError):
+            print("Не удалось прочитать замеры браузеров. Проверьте JSON по примеру в README.", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0
     if getattr(args, "cached", False):
         event = health.cached_health_transition()
         print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
@@ -1264,11 +1340,29 @@ def cmd_doctor(args) -> int:
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
     if getattr(args, "json", False):
         event = health.health_transition(result, time.time())
-        print(json.dumps(dict(event, source="doctor"), sort_keys=True))
+        # Не экспортируем произвольные сообщения проб, окружение и снимки процессов.
+        checks = []
+        for check in result["checks"]:
+            row = {key: check[key] for key in ("id", "name", "ok", "info") if key in check}
+            if "detail" in check and (check.get("id") in ("service", "production", "diagnostic")
+                                      or check["name"].startswith(("DNS ", "dashboard ("))):
+                row["detail"] = check["detail"]
+            checks.append(row)
+        print(json.dumps(dict(event, source="doctor", checks=checks), sort_keys=True, ensure_ascii=False))
         return 0 if event["status"] == "ok" else 1
     health._print_report(result)
     health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
+
+
+def _print_github_policy():
+    import local_state_routing
+
+    policy = local_state_routing.github_proxy_policy(git_proxy._PROXY)
+    print(f"  Xray · github.com: {policy} (конфигурация локального SOCKS, без проверки трафика)")
+    if not policy.startswith("upstream"):
+        print("  ВНИМАНИЕ: туннель не подтверждён. Проверь srouter routing list и порядок правил. "
+              "Если нужен туннель, добавь domain:github.com в разрешённые домены upstream.")
 
 
 def cmd_git_proxy(args) -> int:
@@ -1304,6 +1398,8 @@ def cmd_git_proxy(args) -> int:
         else:
             print(f"Вердикт: git→github идёт через {eff.get('proxy')} "
                   f"(слой {eff['layer']}: {eff.get('detail')}).")
+        if st.get("state") == "managed-on" or eff.get("proxy") == git_proxy._PROXY:
+            _print_github_policy()
         print("Управление: srouter git-proxy enable [--force] / disable [--full]")
         return 0
 
@@ -1319,6 +1415,7 @@ def cmd_git_proxy(args) -> int:
                 print(f"git-proxy: не включён ({r.get('err')}).")
             return 1
         print(f"git-proxy: включён ({r.get('proxy')}) — ключ {git_proxy.KEY} в ~/.gitconfig.")
+        _print_github_policy()
         lo = git_proxy.local_override()
         if lo["present"]:
             print(f"  ВНИМАНИЕ: локальный override .git/config ЭТОГО репо ({lo['values']}) "
@@ -2056,9 +2153,27 @@ def cmd_ssh_status(args):
             "НЕТ — включи `srouter ssh route on`"
     else:
         state_txt = f"неизвестно ({st.get('err', 'failed')})"
-    print(f"ssh route: правило port 22: {state_txt}")
+    print(f"ssh route: правило port 22 внутри Xray: {state_txt}")
     import ssh_client_config
-    audit_res = ssh_client_config.audit(config_path=getattr(args, "config", None))
+    config = getattr(args, "config", None)
+    snapshot = getattr(args, "ssh_g", None)
+    interface = getattr(args, "route_interface", None)
+    stderr_path = getattr(args, "ssh_stderr", None)
+    if stderr_path is not None and snapshot is None:
+        print("--ssh-stderr требует --ssh-g", file=sys.stderr)
+        return 2
+    if snapshot is not None:
+        detail = ssh_client_config.effective_transport(snapshot, interface, stderr_path=stderr_path)
+        print(f"Снимок ssh -G: {detail}")
+        return 0
+    if config == "/dev/null":
+        print("ssh -F /dev/null: конфиги игнорируются. Без явного ProxyCommand или "
+              f"ProxyJump — {ssh_client_config.system_route(interface)}.")
+        return 0
+    if interface is not None:
+        print("--route-interface требует --ssh-g или --config /dev/null", file=sys.stderr)
+        return 2
+    audit_res = ssh_client_config.audit(config_path=config)
     print(f"ssh аудит: {audit_res.get('status')} — {audit_res.get('detail', '')}")
     return 0
 
@@ -2154,8 +2269,10 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text)
         add_env_flags(p)
         if name == "doctor":
-            p.add_argument("--json", action="store_true", help="Краткий JSON без адресов и настроек.")
+            p.add_argument("--json", action="store_true", help="Вывести статус и проверки как JSON.")
             p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
+            p.add_argument("--browsers", nargs="?", const="", metavar="JSON",
+                           help="Только снимок Chromium и WebKit, дополнительно файл замеров из README.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "
@@ -2467,7 +2584,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
     sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                     help="Путь к production xray-config.json.")
-    sp.add_argument("--config", default=None, help="Путь к ssh-конфигу (по умолчанию ~/.ssh/config).")
+    source = sp.add_mutually_exclusive_group()
+    source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
+    source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
+    sp.add_argument("--ssh-stderr", metavar="FILE",
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для различения локального SOCKS5, SSH подключения, identification, ключа и аутентификации.")
+    sp.add_argument("--route-interface", metavar="IFACE",
+                    help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)
 
     # speedtest (2026-10-12): ручной замер скорости с записью в журнал

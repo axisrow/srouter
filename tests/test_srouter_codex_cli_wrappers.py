@@ -717,3 +717,119 @@ def test_cli_wrapper_contract_is_the_same_for_every_call(monkeypatch, tmp_path, 
     inherited["NODE_USE_ENV_PROXY"] = "0"
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr
+
+
+def test_repair_desktop_without_cli(monkeypatch, tmp_path, capsys):
+    import plistlib
+
+    import codex_app_launcher
+    import srouter_cli
+
+    home = _mock_home(monkeypatch, tmp_path)
+    bundle = tmp_path / "ChatGPT.app"
+    other = tmp_path / "Codex.app"
+    monkeypatch.setattr(codex_app_launcher, "_APP_CANDIDATES", (str(bundle), str(other)))
+    override = tmp_path / "Other.app"
+    (override / "Contents" / "MacOS").mkdir(parents=True)
+    (override / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "com.example.other", "CFBundleExecutable": "app"}))
+    foreign_binary = override / "Contents" / "MacOS" / "app"
+    foreign_binary.touch()
+    foreign_binary.chmod(0o755)
+    monkeypatch.setenv("SROUTER_CODEX_APP_BUNDLE", str(override))
+    monkeypatch.setattr(codex_wrappers, "_codex_bin_path", lambda: "")
+    monkeypatch.setattr(srouter_cli, "_env_from_args", lambda args: _env(tmp_path))
+    monkeypatch.setattr(srouter_cli, "_install_claude_app_wrapper", lambda env: "")
+    wrapper = home / "bin/codex-app-proxy"
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    bundle.mkdir()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    contents = bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    info = contents / "Info.plist"
+    info.write_bytes(b"<broken>")
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.example.codex",
+                                     "CFBundleExecutable": "missing"}))
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    binary = contents / "MacOS" / "missing"
+    binary.touch()
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not wrapper.exists()
+    binary.chmod(0o755)
+    assert srouter.main(["wrappers", "repair"]) == 0
+    assert not _cli_wrapper_path().exists()
+    assert os.access(wrapper, os.X_OK), capsys.readouterr().out
+    assert "__SROUTER_" not in wrapper.read_text()
+    assert "srouter wrappers chatgpt-env install" in wrapper.read_text()
+    assert "маршрут не проверен" in wrapper.read_text()
+
+
+def test_bundled_cli_login_shell(monkeypatch, tmp_path):
+    import shutil
+
+    import socket
+    import threading
+
+    zsh = shutil.which("zsh")
+    if not zsh:
+        pytest.skip("requires zsh")
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(codex_wrappers, "_APPLICATIONS", home / "Applications")
+    render = codex_wrappers._render_codex_wrapper
+    monkeypatch.setattr(codex_wrappers, "_render_codex_wrapper",
+                        lambda t, url: render(t.replace("/Applications/", f"{home}/Applications/"), url))
+    cli = home / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('#!/bin/sh\necho "bundle $1 $HTTPS_PROXY"\n')
+    assert not codex_wrappers._codex_bin_path()
+    cli.write_bytes(cli.read_bytes() + b"# \xff\n")
+    cli.chmod(0o755)
+    assert codex_wrappers._codex_bin_path() == str(cli)
+    _, template, marker = srouter.CODEX_WRAPPERS[0]
+    codex_wrappers._install_one_wrapper(env, _cli_wrapper_path(), template, marker)
+    codex_wrappers._install_codex_zsh_function(env)
+
+    def run():
+        return subprocess.run([zsh, "-lic", "codex --version"], timeout=5, capture_output=True,
+                              text=True, env={"PATH": f"{home}/bin:/usr/bin:/bin", "HOME": str(home)})
+
+    assert run().stdout.strip() == "bundle --version http://127.0.0.1:10808"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        requests = []
+
+        def accept():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(3)
+                requests.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+
+        proxy = f"socks5h://127.0.0.1:{listener.getsockname()[1]}"
+        monkeypatch.setattr(codex_wrappers, "_client_proxy", lambda *args: (proxy, ""))
+        codex_wrappers._install_one_wrapper(env, _cli_wrapper_path(), template, marker)
+        cli.write_text("#!/bin/sh\nexec curl -qsS --max-time 3 http://127.0.0.2:1/test\n")
+        worker = threading.Thread(target=accept, daemon=True)
+        worker.start()
+        assert run().stdout == "OK"
+        worker.join(timeout=5)
+        assert requests[0].startswith(b"GET http://127.0.0.2:1/test ")
+    standalone = home / "bin/codex"
+    standalone.write_text("#!/bin/sh\necho standalone\n")
+    standalone.chmod(0o755)
+    assert run().stdout.strip() == "standalone"
+    cli.rename(cli.with_name("codex-new"))
+    standalone.unlink()
+    assert run().returncode == 127
+    cli.symlink_to(_cli_wrapper_path())
+    assert not codex_wrappers._codex_bin_path()
+    assert run().returncode == 127

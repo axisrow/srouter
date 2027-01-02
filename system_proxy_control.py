@@ -511,6 +511,150 @@ def _lock_refusal(path, lock_timeout, status, detail):
 # ============================== repair ==============================
 
 
+def _canary(config, targets):
+    """Only prove generated domain rules. Unknown earlier matches may route direct."""
+    from urllib.parse import urlsplit
+
+    for url in targets:
+        host = urlsplit(url).hostname
+        for rule in config["routing"]["rules"]:
+            tags = rule.get("inboundTag")
+            if isinstance(tags, list) and tags and "srouter-socks" not in tags:
+                continue
+            if (rule.get("type") != "field" or not rule.get("domain")
+                    or set(rule) - {"type", "inboundTag", "domain", "outboundTag"}):
+                break
+            domains = rule["domain"]
+            if not all(d.startswith(("domain:", "full:")) for d in domains):
+                break
+            if any(d == "full:" + host or d == "domain:" + host or
+                   (d.startswith("domain:") and host.endswith("." + d[7:])) for d in domains):
+                if rule.get("outboundTag") == "active":
+                    return url
+                break
+    return None
+
+
+def _route_error(path, runner, *, start=False):
+    """Check a registered Homebrew Xray job, then the actual system SOCKS port."""
+    import json
+    import plistlib
+    from pathlib import Path
+    import health
+    import health_probes
+    import install_config
+    import local_state_xray
+    import proxy_routes
+    from urllib.parse import urlsplit
+
+    config_path = Path(local_state_xray.XRAY_CONFIG_PATH)
+    try:
+        config_text = config_path.read_text(encoding="utf-8")
+        config = json.loads(config_text)
+        if not install_config._json_has_marker(config_path):
+            return "xray: нет маркера srouter"
+        inlets = [i for i in config["inbounds"] if i.get("port") == TARGET_PORT]
+        if (len(inlets) != 1 or inlets[0].get("tag") != "srouter-socks"
+                or inlets[0].get("protocol") != "socks" or inlets[0].get("listen") != TARGET_SERVER):
+            return "xray: управляемый SOCKS отсутствует или неоднозначен"
+        active = [o for o in config["outbounds"] if o.get("tag") == "active"]
+        endpoint = local_state.compare_endpoint_with_xray(state_path=path, xray_config_path=config_path)
+        if (not endpoint["synced"] or not endpoint["local"] or endpoint["placeholder"]
+                or local_state_xray._routing_outbound_tag(path) != "active"
+                or len(active) != 1 or active[0].get("protocol") != "vless"):
+            return "xray: активный upstream не подтверждён"
+        url = _canary(config, health.TUNNEL_TARGETS)
+        if not url:
+            return "xray: ни одна контрольная цель не направлена через active"
+        target = urlsplit(url)
+        if (target.scheme != "https" or not target.hostname or target.port not in (None, 443)
+                or target.username is not None or target.password is not None):
+            return "xray: контрольная HTTPS-цель не подтверждена"
+        access = config.get("log", {}).get("access")
+        if not isinstance(access, str) or not access or not Path(access).is_absolute() or Path(access).is_symlink():
+            return "xray: журнал access недоступен, выход active не подтверждён"
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, IndexError):
+        return "xray: конфиг недоступен или повреждён"
+
+    label = health._xray_service_target()
+    domain = f"gui/{os.getuid()}"
+    job = f"{domain}/{label}"
+    try:
+        plist = plistlib.loads(health._user_launchagent_plist(label).read_bytes())
+        args = plist["ProgramArguments"]
+        if (not isinstance(args, list) or not isinstance(plist, dict) or plist.get("Label") != label or plist.get("KeepAlive") is not True
+                or str(config_path) not in args or args[0] not in
+                ("/opt/homebrew/opt/xray/bin/xray", "/opt/homebrew/bin/xray")
+                or health_probes._launchd_disabled_status(label, domain) != "enabled"):
+            return "xray: автозапуск KeepAlive не подтверждён"
+    except (OSError, ValueError, TypeError, KeyError, IndexError, plistlib.InvalidFileException):
+        return "xray: недоступен plist launchd"
+    info = runner(["/bin/launchctl", "print", job], 3)
+    output = info.get("out") or ""
+    if (info.get("rc") != 0 or info.get("timeout")
+            or health._launchd_field(output, "program") != args[0]
+            or str(config_path) not in output.split()):
+        return "xray: не подтверждена регистрация launchd с управляемым конфигом"
+    pid = health._launchd_field(output, "pid")
+    listener = health._listener_pid(TARGET_PORT)
+    if start and pid is None and listener is None:
+        launched = runner(["/bin/launchctl", "kickstart", job], 5)
+        if launched.get("rc") != 0 or launched.get("timeout"):
+            return "xray: launchd не запустил сервис"
+    if start and listener is None:
+        health._zombie_recheck_delay()
+        pid = health._launchd_pid(label, domain)
+        listener = health._listener_pid(TARGET_PORT)
+    if not pid or not pid.isdigit() or listener != pid:
+        return "xray: нет слушателя SOCKS или PID не совпадает с launchd"
+    if health._xray_config_freshness_check()["status"] != "ok":
+        return "xray: загрузка текущего конфига не подтверждена"
+    # No curlrc, no NO_PROXY bypass, DNS through SOCKS, TLS verification enabled.
+    started = time.time()
+    response = runner(["/usr/bin/curl", "-q", "--noproxy", "", "--proxy",
+                       f"socks5h://{TARGET_SERVER}:{TARGET_PORT}", "--max-time", "6",
+                       "-sS", "-o", "/dev/null", "-w", "%{http_code} %{local_port}", url], 8)
+    tokens = (response.get("out") or "").split()
+    if (response.get("timeout") or response.get("rc") != 0 or len(tokens) != 2
+            or not tokens[0].isdecimal() or len(tokens[0]) != 3 or not 200 <= int(tokens[0]) < 500):
+        return f"xray: HTTPS через SOCKS недоступен (curl rc={response.get('rc')})"
+    source = proxy_routes._endpoint(f"{TARGET_SERVER}:{tokens[1]}")
+    recent = proxy_routes._xray_destinations(config=config, inlet_port=TARGET_PORT,
+                                            since=started, include_tag=True)
+    if not source or recent.get(source) != (f"{target.hostname}:443", "tunnel", "active"):
+        return "xray: выход active не подтверждён уникальной свежей записью access"
+    if health._launchd_pid(label, domain) != pid or health._listener_pid(TARGET_PORT) != pid:
+        return "xray: владелец порта изменился во время проверки"
+    try:
+        if (config_path.read_text(encoding="utf-8") != config_text
+                or health._xray_config_freshness_check()["status"] != "ok"):
+            return "xray: конфиг изменился во время проверки"
+    except (OSError, ValueError, TypeError, KeyError):
+        return "xray: конфиг недоступен после проверки"
+    return ""
+
+
+def owned_route_check(path=None, runner=sys_probe.run):
+    """Watchdog/doctor observe leases. Never disable a privacy control on failure."""
+    try:
+        leases = _load_leases(path)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"name": "system SOCKS", "ok": False, "detail": "Недоступна история восстановления SOCKS"}
+    if not leases:
+        return None
+    error = ""
+    for service, lease in leases.items():
+        current = _read_socks(service, runner)
+        if (lease.get("phase") != _PHASE_ACTIVE or not current or not current["enabled"]
+                or current["authenticated"] or not _is_target_endpoint(current)):
+            error = f"{service}: SOCKS изменён или откат не завершён"
+            break
+    error = error or _route_error(path, runner)
+    return {"name": "system SOCKS", "ok": not error,
+            "detail": (error + ". Настройки сохранены. Проверьте srouter system-proxy status, "
+                       "затем repair или restore.") if error else "launchd → SOCKS → active"}
+
+
 def repair(*, path=None, runner=sys_probe.run, lock_timeout=None):
     """Включить/выставить наш системный SOCKS endpoint на активном network service.
 
@@ -565,7 +709,7 @@ def _repair_locked(path, runner):
                                "err": f"{svc}: не завершён предыдущий restore (crash между шагами?) — "
                                       f"выполните `srouter system-proxy restore`, затем повторите repair"}
             continue
-        if _is_target_endpoint(socks):
+        if _is_target_endpoint(socks) and not socks["authenticated"]:
             # Наш endpoint уже стоит — просто включаем канал, если выключен.
             if socks["enabled"]:
                 # previous = текущее состояние (AO-review 5110061682): restore из идемпотентного
@@ -593,6 +737,16 @@ def _repair_locked(path, runner):
                                TARGET_SERVER, str(TARGET_PORT)],
                               [NETWORKSETUP, "-setsocksfirewallproxystate", svc, "on"]],
                      "previous": previous})
+
+    if plan:
+        error = _route_error(path, runner, start=True)
+        if error:
+            return {"ok": False, "conflict": False,
+                    "err": error + ". SOCKS не изменён. Проверьте srouter doctor и system-proxy status."}
+
+        # A VPN or user may change the endpoint while the TLS probe is in flight.
+        if any(_read_socks(p["service"], runner) != p["previous"] for p in plan):
+            return {"ok": False, "conflict": True, "err": "SOCKS изменён во время проверки"}
 
     # --- PREFLIGHT: все repairing-leases на диске ДО первой мутации (#316-1, батч-версия) ---
     if any(p["kind"] == "endpoint-enable" for p in plan):

@@ -323,6 +323,22 @@ def test_ps_not_started_is_reported_not_empty(monkeypatch, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["observation_error"] == "ps недоступен"
 
 
+@pytest.mark.parametrize("sockets", ["", SOCKS])
+def test_roles_ps_not_started_is_reported_without_discarding_sockets(monkeypatch, tmp_path, capsys, sockets):
+    """#487: второй ps не стартовал; роли неизвестны, сокеты всё ещё наблюдаем."""
+    _not_started(monkeypatch, ("/bin/ps", "-wwE"), sockets=sockets)
+    snap = proxy_routes.snapshot()
+    assert snap.ps_ok and snap.partial and not snap.roles_confirmed
+    assert snap.error == "ps (роли) недоступен"
+    rows = proxy_policy.observed(snap)
+    assert bool(rows) == bool(sockets)
+    assert proxy_routes.probe(("chromium",), "mock")["detail"] == snap.error
+    assert srouter_cli.main(["proxy-policy", "observed", "--state", str(_state(tmp_path, []))]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["observation_error"] == snap.error and report["partial"] and not report["roles_confirmed"]
+    assert report["observed"] == rows
+
+
 def test_lsof_not_started_is_reported_not_zero_sockets(monkeypatch, tmp_path, capsys):
     """#487: lsof не стартовал — пустой вывод не доказывает «сокетов нет»: снимок с ошибкой, а не
     полный и пустой. Отдельно от таймаута (#483): error без partial, сокетов нет вовсе."""

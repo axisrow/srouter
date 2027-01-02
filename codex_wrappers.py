@@ -10,12 +10,15 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import plistlib
 import re
 import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
+from xml.parsers.expat import ExpatError
 
+import codex_app_launcher
 import health
 import install_restore
 import local_state
@@ -155,6 +158,33 @@ def _looks_like_managed_codex_wrapper(path: str) -> bool:
     return marker_block.is_managed_artifact(path, CODEX_WRAPPERS[0][2])
 
 
+_APPLICATIONS = Path("/Applications")
+
+
+def _has_launchable_desktop_app() -> bool:
+    """Match the fixed bundles that codex-app-proxy can actually launch."""
+    for candidate in codex_app_launcher._APP_CANDIDATES:
+        bundle = Path(candidate)
+        try:
+            with (bundle / "Contents" / "Info.plist").open("rb") as stream:
+                info = plistlib.load(stream)
+            if not isinstance(info, dict):
+                continue
+            identifier = info.get("CFBundleIdentifier")
+            executable = info.get("CFBundleExecutable")
+            if not isinstance(identifier, str) or not identifier.strip():
+                continue
+            if (not isinstance(executable, str) or not executable or
+                    Path(executable).name != executable or executable in (".", "..") or "\0" in executable):
+                continue
+            binary = bundle / "Contents" / "MacOS" / executable
+            if binary.is_file() and os.access(binary, os.X_OK):
+                return True
+        except (OSError, ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
+            continue
+    return False
+
+
 def _codex_bin_path() -> str:
     """Абсолютный путь к реальному codex binary (не наш wrapper) — install-time GATE: отвечает только
     на вопрос «есть ли на диске независимый real codex» (если нет → WARN, wrapper не ставится). ПУТЬ сюда НЕ
@@ -170,6 +200,11 @@ def _codex_bin_path() -> str:
     for cand in (str(Path(BREW).parent / "codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex"):
         if Path(cand).exists() and not _looks_like_managed_codex_wrapper(cand):
             return cand
+    for app in ("ChatGPT.app", "Codex.app"):
+        cli = _APPLICATIONS / app / "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        if (cli.is_file() and os.access(cli, os.X_OK) and cli.resolve() == cli
+                and not _looks_like_managed_codex_wrapper(str(cli))):
+            return str(cli)
     return ""  # не найден — _install_one_wrapper покажет WARN
 
 
@@ -241,11 +276,12 @@ def _install_one_wrapper(env, wrapper_path: Path, template_name: str, marker: st
                     return (f"Codex {wrapper_path.name}: существует без srouter-маркера — не трогаем "
                             f"(удали вручную, если это твой старый wrapper).")
                 # legacy-маркер найден → мигрируем (продолжаем к рендеру, atomic write обновит файл).
-        codex_bin = _codex_bin_path()
-        if not codex_bin:
+        client = _WRAPPER_CLIENTS.get(template_name)
+        if not (client == "chatgpt_app" and _has_launchable_desktop_app()) and not _codex_bin_path():
+            if client == "chatgpt_app":
+                return f"Codex {wrapper_path.name}: ChatGPT.app/Codex.app и codex не найдены."
             return f"Codex {wrapper_path.name}: codex binary не найден — wrapper не установлен (установи codex)."
         template = (env.root / "launchagents" / template_name).read_text(encoding="utf-8")
-        client = _WRAPPER_CLIENTS.get(template_name)
         warn = ""
         if client is not None:
             proxy_url, warn = _client_proxy(env, client, _CODEX_PROXY_URL)

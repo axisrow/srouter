@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -898,11 +899,46 @@ def _read_dns_servers(service, runner):
     try:
         if not servers:
             return None
-        for server in servers:
-            ipaddress.ip_address(server)
+        for index, server in enumerate(servers):
+            # networksetup may print a single terminal dot on an IPv4 address.
+            if server.endswith("."):
+                servers[index] = str(ipaddress.IPv4Address(server[:-1]))
+            else:
+                ipaddress.ip_address(server)
     except ValueError:
         return None
     return servers
+
+
+def _dns_restore_preflight(state, service, current):
+    """Check the same restorable baseline before install effects and before DNS write."""
+    if current is None:
+        return "dns_read_failed"
+    network = state.get("network", {})
+    if not isinstance(network, dict):
+        return "dns_backup_invalid"
+    leases = network.get("dns_restore", {})
+    if not isinstance(leases, dict):
+        return "dns_backup_invalid"
+    if service not in leases:
+        # A sole loopback DNS without a lease cannot be safely restored.
+        return "dns_original_unknown" if current == ["127.0.0.1"] else None
+    previous = leases[service]
+    if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
+        return "dns_backup_invalid"
+    try:
+        for server in previous["servers"]:
+            if not isinstance(server, str):
+                return "dns_backup_invalid"
+            ipaddress.ip_address(server)
+    except ValueError:
+        return "dns_backup_invalid"
+    # This lease could never have been captured as a restorable original.
+    if previous["servers"] == ["127.0.0.1"]:
+        return "dns_backup_invalid"
+    if current not in (previous["servers"], ["127.0.0.1"]):
+        return "dns_changed_externally"
+    return None
 
 
 def _apply_dns(env, plan, runner):
@@ -915,21 +951,17 @@ def _apply_dns(env, plan, runner):
     state, readable = local_state.load_state_checked(path=env.state_path)
     if not readable:
         return {"rc": 1, "out": "", "err": "state_unreadable", "timeout": False}
+    error = _dns_restore_preflight(state, service, current)
+    if error:
+        if error == "dns_original_unknown":
+            error += ": сохраните DNS вручную"
+        return {"rc": 1, "out": "", "err": error, "timeout": False}
     network = state.setdefault("network", {})
     leases = network.setdefault("dns_restore", {})
-    previous = leases.get(service)
-    if previous is not None:
-        if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
-            return {"rc": 1, "out": "", "err": "dns_backup_invalid", "timeout": False}
-        if current not in (previous["servers"], ["127.0.0.1"]):
-            return {"rc": 1, "out": "", "err": "dns_changed_externally", "timeout": False}
-    else:
-        # Симметрично legacy-ветке _restore_dns (dns_original_unknown): единственный-DNS-127.0.0.1
-        # без lease — след нашего же сеттинга при потерянном state (reinstall), а не исходный DNS.
-        # Запись его как «оригинала» дала бы uninstall с report ok, молча оставляющий систему
-        # на мёртвом loopback после сноса dnsmasq.
+    if service in leases:
         if current == ["127.0.0.1"]:
-            return {"rc": 1, "out": "", "err": "dns_original_unknown: сохраните DNS вручную", "timeout": False}
+            return {"rc": 0, "out": "", "err": "", "timeout": False}
+    else:
         leases[service] = {"servers": current}
     # Original DNS must be durable before networksetup, including an interrupted install.
     if local_state.save_state(state, path=env.state_path) is None:
@@ -1250,6 +1282,13 @@ def apply_install(env=None, *, confirm=False, choices=None, runner=run, port_che
     if needs_brew and not plan.get("homebrew", {}).get("available"):
         return {"ok": False, "blocked": ["homebrew_missing"], "actions": [], "plan": plan}
 
+    service = plan.get("network", {}).get("channels", {}).get("wifi_service")
+    if service and modes.get("dnsmasq") == "managed":
+        current = _read_dns_servers(service, runner)
+        dns_error = _dns_restore_preflight(_state, service, current)
+        if dns_error:
+            return {"ok": False, "blocked": [dns_error], "actions": [], "plan": plan}
+
     # issue #293 (структурный фикс): discovery-факт (network.channels) фиксируется ПЕРВЫМ — до любых
     # мутаций. Все preflight-гейты выше уже прошли: дальше apply собирается мутировать мир, и знание,
     # нужное rollback'у (канал DNS), обязано быть в state раньше первого side-effect'а.
@@ -1266,117 +1305,121 @@ def apply_install(env=None, *, confirm=False, choices=None, runner=run, port_che
             actions.append({"component": name, "mode": mode, "changed": False})
             continue
 
-        original_error = _record_service_original(env, name, item, runner)
-        if original_error:
-            return {"ok": False, "blocked": [original_error], "actions": actions, "plan": plan}
-        package_error = _record_package_intent(env, name, runner)
-        if package_error:
-            return {"ok": False, "blocked": [package_error], "actions": actions, "plan": plan}
-        installed = _ensure_package(name, runner)
-        package_error = _record_package_result(env, name, runner)
-        if not installed or package_error:
-            return {"ok": False, "blocked": ([f"{name}_install_failed"] if not installed else [])
-                    + ([package_error] if package_error else []), "actions": actions, "plan": plan}
-        ownership_error = _record_brew_service_paths(env, name)
-        if ownership_error:
-            return {"ok": False, "blocked": [ownership_error], "actions": actions, "plan": plan}
-        config_path = Path(item["config_path"])
-        # #416: backup ЛЮБОГО существующего конфига без нашего маркера — единое правило для авто-пути
-        # (foreign/reclaimable), явного overwrite и краёв между ними. Маркерный конфиг — наш
-        # (генератор его писал), его перегенерация не теряет пользовательских данных → без backup.
-        # Прежняя формула (overwrite-ИЛИ-reclaimable) различала «свой старый» и «чужой»; с авторазрешением
-        # #416 различие исчезло, а backup при перезаписи чужого стал обязательным дефолтом.
-        needs_backup = config_path.exists() and not _has_marker(config_path)
-        if needs_backup:
-            backup = _backup(config_path, env)
-            if not backup:
-                return {"ok": False, "blocked": [f"{name}_backup_failed"], "actions": actions, "plan": plan}
-            # state-first (issue #124): порядок «backup на диск → state знает → мутация target»
-            # обязателен без исключений. Между _backup и следующим оператором, способным завершить
-            # функцию (включая xray endpoint-guard ниже — он бэкапится ДО этой проверки), ничего
-            # не должно быть, иначе окно остаётся, просто уже. Fail-closed: не смогли зафиксировать —
-            # не продолжаем, target не мутирован.
-            intent_error = _record_backup_intent(env, name, config_path, backup)
-            if intent_error:
-                return {"ok": False, "blocked": [f"{name}_backup_state_write_failed"],
-                        "error": intent_error, "actions": actions, "plan": plan}
-            backups[name] = backup
-        # #200: защита от перезаписи рабочего xray config placeholder'ом. gen_xray_config генерит из
-        # local_state.active_node() — если state держит placeholder test-IP 203.0.113.x, а существующий
-        # РАБОЧИЙ xray config — реальный VPS-address (вписан руками / старая генерация), apply перезаписал
-        # бы рабочий config placeholder'ом и сломал прокси (когда VPS оживёт). srouter-critical-infra-24-7:
-        # лучше заблокировать apply, чем затереть рабочий конфиг. force_endpoint_overwrite — осознанный
-        # escape-hatch (как adopt для foreign-config): пользователь подтверждает перезапись.
-        # cycle-review Codex critical 0.94: блокируем и когда СУЩЕСТВУЮЩИЙ xray config unreadable/no_active
-        # (битый JSON / без active) при placeholder local — это НЕ fresh install (config существует),
-        # перезапись + restart превратит recoverable on-disk corruption в outage. xray_status=absent
-        # (= fresh install, файла нет) — единственный случай, где apply свободен.
-        if name == "xray" and mode == "managed" and not force_endpoint_overwrite:
-            cmp = local_state.compare_endpoint_with_xray(
-                state_path=env.state_path, xray_config_path=config_path
-            )
-            if cmp["placeholder"] and not cmp["synced"]:
-                xray_status = cmp.get("xray_status", "absent")
-                if xray_status == "absent":
-                    pass  # fresh install — нечего ломать, apply свободен
-                elif xray_status in ("unreadable", "no_active"):
-                    return {"ok": False, "blocked": ["xray_endpoint_overwrite_blocked"],
-                            "error": (f"active_node endpoint_host={cmp['local']!r} — placeholder, а "
-                                      f"СУЩЕСТВУЮЩИЙ xray config {config_path} — {xray_status} (битый/без "
-                                      f"active). xray ещё может крутить ранее загруженный реальный endpoint; "
-                                      f"apply перезапишет config placeholder'ом + restart → outage. "
-                                      f"Почини xray config или --force-endpoint-overwrite для осознанной "
-                                      f"перезаписи."),
-                            "actions": actions, "plan": plan}
-                else:  # ok + drift: рабочий xray держит реальный address, отличающийся от placeholder local
-                    return {"ok": False, "blocked": ["xray_endpoint_overwrite_blocked"],
-                            "error": (f"active_node endpoint_host={cmp['local']!r} — placeholder, а рабочий "
-                                      f"xray config держит реальный address {cmp['xray']!r}. apply перезапишет "
-                                      f"рабочий xray placeholder'ом и сломает прокси. "
-                                      f"Запусти `srouter sync` (импорт address из xray в local.json) "
-                                      f"или --force-endpoint-overwrite для осознанной перезаписи."),
-                            "actions": actions, "plan": plan}
-        if not _write_component_config(name, env):
-            return {"ok": False, "blocked": [f"{name}_config_write_failed"], "actions": actions, "plan": plan}
-        restart = _restart_component(name, runner, port_checker=port_checker)
-        if restart.get("timeout") or restart.get("rc") != 0:
-            return {"ok": False, "blocked": [f"{name}_restart_failed"], "actions": actions, "plan": plan}
-        # issue #293 (структурный фикс): полный эффект компонента (config+restart) фиксирует форму
-        # владения (mode/provenance/created_at/backup) СРАЗУ — до _apply_dns и до следующих
-        # компонентов, не дожидаясь финальной сверки. Записано ровно то, что уже произошло:
-        # маркер на диске подтверждает владение, значит claim managed честен (#110 Дефект 1 не
-        # воспроизводится). Fail-closed: не зафиксировано — не продолжаем.
-        effect_error = _record_component_applied(env, name, item, mode, backups.get(name))
-        if effect_error:
-            return {"ok": False, "blocked": [f"{name}_state_write_failed"], "error": effect_error,
-                    "actions": actions, "plan": plan}
-        # Ротация поколений (PR-2 #339, контракт §3): effect уже зафиксирован, свежее
-        # поколение названо в state — старые сверх окна можно чистить. Поинтеры
-        # неприкосновенны (fail-closed), сбой чистки install не роняет (best-effort).
-        rotation = _rotate_component_backups(env, config_path)
-        if name == "dnsmasq":
-            dns = _apply_dns(env, plan, runner)
-            if dns.get("timeout") or dns.get("rc") != 0:
-                return {"ok": False, "blocked": ["dns_apply_failed"], "error": dns.get("err"),
+        # The recovery keeper must not race an intentional config/service transaction.
+        lock = (local_state._routing_config_lock(Path(item["config_path"]))
+                if name == "xray" else nullcontext())
+        with lock:
+            original_error = _record_service_original(env, name, item, runner)
+            if original_error:
+                return {"ok": False, "blocked": [original_error], "actions": actions, "plan": plan}
+            package_error = _record_package_intent(env, name, runner)
+            if package_error:
+                return {"ok": False, "blocked": [package_error], "actions": actions, "plan": plan}
+            installed = _ensure_package(name, runner)
+            package_error = _record_package_result(env, name, runner)
+            if not installed or package_error:
+                return {"ok": False, "blocked": ([f"{name}_install_failed"] if not installed else [])
+                        + ([package_error] if package_error else []), "actions": actions, "plan": plan}
+            ownership_error = _record_brew_service_paths(env, name)
+            if ownership_error:
+                return {"ok": False, "blocked": [ownership_error], "actions": actions, "plan": plan}
+            config_path = Path(item["config_path"])
+            # #416: backup ЛЮБОГО существующего конфига без нашего маркера — единое правило для авто-пути
+            # (foreign/reclaimable), явного overwrite и краёв между ними. Маркерный конфиг — наш
+            # (генератор его писал), его перегенерация не теряет пользовательских данных → без backup.
+            # Прежняя формула (overwrite-ИЛИ-reclaimable) различала «свой старый» и «чужой»; с авторазрешением
+            # #416 различие исчезло, а backup при перезаписи чужого стал обязательным дефолтом.
+            needs_backup = config_path.exists() and not _has_marker(config_path)
+            if needs_backup:
+                backup = _backup(config_path, env)
+                if not backup:
+                    return {"ok": False, "blocked": [f"{name}_backup_failed"], "actions": actions, "plan": plan}
+                # state-first (issue #124): порядок «backup на диск → state знает → мутация target»
+                # обязателен без исключений. Между _backup и следующим оператором, способным завершить
+                # функцию (включая xray endpoint-guard ниже — он бэкапится ДО этой проверки), ничего
+                # не должно быть, иначе окно остаётся, просто уже. Fail-closed: не смогли зафиксировать —
+                # не продолжаем, target не мутирован.
+                intent_error = _record_backup_intent(env, name, config_path, backup)
+                if intent_error:
+                    return {"ok": False, "blocked": [f"{name}_backup_state_write_failed"],
+                            "error": intent_error, "actions": actions, "plan": plan}
+                backups[name] = backup
+            # #200: защита от перезаписи рабочего xray config placeholder'ом. gen_xray_config генерит из
+            # local_state.active_node() — если state держит placeholder test-IP 203.0.113.x, а существующий
+            # РАБОЧИЙ xray config — реальный VPS-address (вписан руками / старая генерация), apply перезаписал
+            # бы рабочий config placeholder'ом и сломал прокси (когда VPS оживёт). srouter-critical-infra-24-7:
+            # лучше заблокировать apply, чем затереть рабочий конфиг. force_endpoint_overwrite — осознанный
+            # escape-hatch (как adopt для foreign-config): пользователь подтверждает перезапись.
+            # cycle-review Codex critical 0.94: блокируем и когда СУЩЕСТВУЮЩИЙ xray config unreadable/no_active
+            # (битый JSON / без active) при placeholder local — это НЕ fresh install (config существует),
+            # перезапись + restart превратит recoverable on-disk corruption в outage. xray_status=absent
+            # (= fresh install, файла нет) — единственный случай, где apply свободен.
+            if name == "xray" and mode == "managed" and not force_endpoint_overwrite:
+                cmp = local_state.compare_endpoint_with_xray(
+                    state_path=env.state_path, xray_config_path=config_path
+                )
+                if cmp["placeholder"] and not cmp["synced"]:
+                    xray_status = cmp.get("xray_status", "absent")
+                    if xray_status == "absent":
+                        pass  # fresh install — нечего ломать, apply свободен
+                    elif xray_status in ("unreadable", "no_active"):
+                        return {"ok": False, "blocked": ["xray_endpoint_overwrite_blocked"],
+                                "error": (f"active_node endpoint_host={cmp['local']!r} — placeholder, а "
+                                          f"СУЩЕСТВУЮЩИЙ xray config {config_path} — {xray_status} (битый/без "
+                                          f"active). xray ещё может крутить ранее загруженный реальный endpoint; "
+                                          f"apply перезапишет config placeholder'ом + restart → outage. "
+                                          f"Почини xray config или --force-endpoint-overwrite для осознанной "
+                                          f"перезаписи."),
+                                "actions": actions, "plan": plan}
+                    else:  # ok + drift: рабочий xray держит реальный address, отличающийся от placeholder local
+                        return {"ok": False, "blocked": ["xray_endpoint_overwrite_blocked"],
+                                "error": (f"active_node endpoint_host={cmp['local']!r} — placeholder, а рабочий "
+                                          f"xray config держит реальный address {cmp['xray']!r}. apply перезапишет "
+                                          f"рабочий xray placeholder'ом и сломает прокси. "
+                                          f"Запусти `srouter sync` (импорт address из xray в local.json) "
+                                          f"или --force-endpoint-overwrite для осознанной перезаписи."),
+                                "actions": actions, "plan": plan}
+            if not _write_component_config(name, env):
+                return {"ok": False, "blocked": [f"{name}_config_write_failed"], "actions": actions, "plan": plan}
+            restart = _restart_component(name, runner, port_checker=port_checker)
+            if restart.get("timeout") or restart.get("rc") != 0:
+                return {"ok": False, "blocked": [f"{name}_restart_failed"], "actions": actions, "plan": plan}
+            # issue #293 (структурный фикс): полный эффект компонента (config+restart) фиксирует форму
+            # владения (mode/provenance/created_at/backup) СРАЗУ — до _apply_dns и до следующих
+            # компонентов, не дожидаясь финальной сверки. Записано ровно то, что уже произошло:
+            # маркер на диске подтверждает владение, значит claim managed честен (#110 Дефект 1 не
+            # воспроизводится). Fail-closed: не зафиксировано — не продолжаем.
+            effect_error = _record_component_applied(env, name, item, mode, backups.get(name))
+            if effect_error:
+                return {"ok": False, "blocked": [f"{name}_state_write_failed"], "error": effect_error,
                         "actions": actions, "plan": plan}
-        action = {"component": name, "mode": mode, "changed": True}
-        if backups.get(name):
-            # #416: однострочный отчёт «что перезаписано, где backup» — ссылка в action для CLI/скриптов.
-            action["backup"] = backups[name]
-        # noisy-log-better-than-no-log (review #350): best-effort-ротация не роняет install,
-        # но её сбой/пропуск обязан быть виден СРАЗУ — в actions и логе, а не только спустя
-        # циклы в doctor-грани «накопление» (PR-3) без причины.
-        if rotation.get("failed"):
-            _log.warning("%s: ротация бэкапов не удалила %d поколение(й): %s",
-                         name, len(rotation["failed"]),
-                         ", ".join(str(p) for p in rotation["failed"]))
-            action["rotation"] = {"status": "rotation_failed",
-                                  "failed": [str(p) for p in rotation["failed"]]}
-        elif rotation.get("skipped"):
-            _log.warning("%s: ротация бэкапов пропущена (%s) — поколения не тронуты",
-                         name, rotation["skipped"])
-            action["rotation"] = {"status": "rotation_skipped", "reason": rotation["skipped"]}
-        actions.append(action)
+            # Ротация поколений (PR-2 #339, контракт §3): effect уже зафиксирован, свежее
+            # поколение названо в state — старые сверх окна можно чистить. Поинтеры
+            # неприкосновенны (fail-closed), сбой чистки install не роняет (best-effort).
+            rotation = _rotate_component_backups(env, config_path)
+            if name == "dnsmasq":
+                dns = _apply_dns(env, plan, runner)
+                if dns.get("timeout") or dns.get("rc") != 0:
+                    return {"ok": False, "blocked": ["dns_apply_failed"], "error": dns.get("err"),
+                            "actions": actions, "plan": plan}
+            action = {"component": name, "mode": mode, "changed": True}
+            if backups.get(name):
+                # #416: однострочный отчёт «что перезаписано, где backup» — ссылка в action для CLI/скриптов.
+                action["backup"] = backups[name]
+            # noisy-log-better-than-no-log (review #350): best-effort-ротация не роняет install,
+            # но её сбой/пропуск обязан быть виден СРАЗУ — в actions и логе, а не только спустя
+            # циклы в doctor-грани «накопление» (PR-3) без причины.
+            if rotation.get("failed"):
+                _log.warning("%s: ротация бэкапов не удалила %d поколение(й): %s",
+                             name, len(rotation["failed"]),
+                             ", ".join(str(p) for p in rotation["failed"]))
+                action["rotation"] = {"status": "rotation_failed",
+                                      "failed": [str(p) for p in rotation["failed"]]}
+            elif rotation.get("skipped"):
+                _log.warning("%s: ротация бэкапов пропущена (%s) — поколения не тронуты",
+                             name, rotation["skipped"])
+                action["rotation"] = {"status": "rotation_skipped", "reason": rotation["skipped"]}
+            actions.append(action)
 
     launchagent_action = None
     if install_launchagent:
