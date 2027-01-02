@@ -516,6 +516,9 @@ def format_plan(plan):
         f"- state: {plan.get('state_path')}",
         f"- Homebrew: {'ok' if plan.get('homebrew', {}).get('available') else 'missing'} ({BREW})",
         "- apply запишет секции local-state: " + ", ".join(plan.get("state_sections_to_write", [])),
+        "- Стандартная установка настраивает службы, DNS, автозапуск и отдельные приложения.",
+        "- Туннель используется по правилам маршрутизации. При конфликте с VPN или ручным прокси отмените установку.",
+        "- Если от службы зависит текущая сессия ассистента, отложите её перезапуск и установку.",
         "- root/system действия: brew services restart dnsmasq; networksetup DNS для найденного Wi-Fi",
         "- backup при overwrite: <config>" + plan.get("backup_suffix", ""),
         "",
@@ -530,6 +533,13 @@ def format_plan(plan):
             f"managed={item.get('config_managed')}; service={item.get('service')}; "
             f"port_owner={item.get('port_owner') or '-'}"
         )
+        if name == "xray":
+            if "foreign_port" in (item.get("conflicts") or []):
+                lines.append("  Не продолжайте до проверки владельца порта Xray. Не запускайте второй процесс.")
+            elif item.get("listening") is False:
+                port = item.get("port", PORTS["xray"][1])
+                lines.append(f"  Xray не отвечает на 127.0.0.1:{port}. Проверьте конфиг и план srouter install.")
+                lines.append("  Оставьте системный SOCKS без изменений до проверки владельца и маршрута. Начните с srouter doctor.")
         if item.get("conflicts"):
             # #416: авто-конфликты идут дефолтным путём (backup → перегенерация → рестарт) под общее
             # y/N; остальное (non_brew_binary) — только явным флагом, интерактивного квиза больше нет.
@@ -899,6 +909,37 @@ def _read_dns_servers(service, runner):
     return servers
 
 
+def _dns_restore_preflight(state, service, current):
+    """Check the same restorable baseline before install effects and before DNS write."""
+    if current is None:
+        return "dns_read_failed"
+    network = state.get("network", {})
+    if not isinstance(network, dict):
+        return "dns_backup_invalid"
+    leases = network.get("dns_restore", {})
+    if not isinstance(leases, dict):
+        return "dns_backup_invalid"
+    if service not in leases:
+        # A sole loopback DNS without a lease cannot be safely restored.
+        return "dns_original_unknown" if current == ["127.0.0.1"] else None
+    previous = leases[service]
+    if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
+        return "dns_backup_invalid"
+    try:
+        for server in previous["servers"]:
+            if not isinstance(server, str):
+                return "dns_backup_invalid"
+            ipaddress.ip_address(server)
+    except ValueError:
+        return "dns_backup_invalid"
+    # This lease could never have been captured as a restorable original.
+    if previous["servers"] == ["127.0.0.1"]:
+        return "dns_backup_invalid"
+    if current not in (previous["servers"], ["127.0.0.1"]):
+        return "dns_changed_externally"
+    return None
+
+
 def _apply_dns(env, plan, runner):
     service = plan.get("network", {}).get("channels", {}).get("wifi_service") or ""
     if not service:
@@ -909,23 +950,17 @@ def _apply_dns(env, plan, runner):
     state, readable = local_state.load_state_checked(path=env.state_path)
     if not readable:
         return {"rc": 1, "out": "", "err": "state_unreadable", "timeout": False}
+    error = _dns_restore_preflight(state, service, current)
+    if error:
+        if error == "dns_original_unknown":
+            error += ": сохраните DNS вручную"
+        return {"rc": 1, "out": "", "err": error, "timeout": False}
     network = state.setdefault("network", {})
     leases = network.setdefault("dns_restore", {})
-    previous = leases.get(service)
-    if previous is not None:
-        if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
-            return {"rc": 1, "out": "", "err": "dns_backup_invalid", "timeout": False}
+    if service in leases:
         if current == ["127.0.0.1"]:
             return {"rc": 0, "out": "", "err": "", "timeout": False}
-        if current != previous["servers"]:
-            return {"rc": 1, "out": "", "err": "dns_changed_externally", "timeout": False}
     else:
-        # Симметрично legacy-ветке _restore_dns (dns_original_unknown): единственный-DNS-127.0.0.1
-        # без lease — след нашего же сеттинга при потерянном state (reinstall), а не исходный DNS.
-        # Запись его как «оригинала» дала бы uninstall с report ok, молча оставляющий систему
-        # на мёртвом loopback после сноса dnsmasq.
-        if current == ["127.0.0.1"]:
-            return {"rc": 1, "out": "", "err": "dns_original_unknown: сохраните DNS вручную", "timeout": False}
         leases[service] = {"servers": current}
     # Original DNS must be durable before networksetup, including an interrupted install.
     if local_state.save_state(state, path=env.state_path) is None:
@@ -1249,10 +1284,9 @@ def apply_install(env=None, *, confirm=False, choices=None, runner=run, port_che
     service = plan.get("network", {}).get("channels", {}).get("wifi_service")
     if service and modes.get("dnsmasq") == "managed":
         current = _read_dns_servers(service, runner)
-        if current is None:
-            return {"ok": False, "blocked": ["dns_read_failed"], "actions": [], "plan": plan}
-        if current == ["127.0.0.1"] and not _state.get("network", {}).get("dns_restore", {}).get(service):
-            return {"ok": False, "blocked": ["dns_original_unknown"], "actions": [], "plan": plan}
+        dns_error = _dns_restore_preflight(_state, service, current)
+        if dns_error:
+            return {"ok": False, "blocked": [dns_error], "actions": [], "plan": plan}
 
     # issue #293 (структурный фикс): discovery-факт (network.channels) фиксируется ПЕРВЫМ — до любых
     # мутаций. Все preflight-гейты выше уже прошли: дальше apply собирается мутировать мир, и знание,

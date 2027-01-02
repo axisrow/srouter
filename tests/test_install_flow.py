@@ -1039,3 +1039,36 @@ def test_dns_dotted_output_and_partial_rollback(tmp_path):
     runner.dns["Wi-Fi"] = ["192.0.2.53."]
     assert install_cleanup._restore_dns(plan, runner)["rc"] == 0
     assert [cmd[3:] for cmd in runner.calls if "-setdnsservers" in cmd] == [["127.0.0.1"], ["192.0.2.53"]]
+
+def test_dns_restore_preflight_rejects_unsafe_existing_lease(tmp_path):
+    import install_config
+
+    cases = (
+        ("malformed", {"servers": ["invalid"]}, ["127.0.0.1."], "dns_backup_invalid"),
+        ("numeric", {"servers": [1]}, ["127.0.0.1"], "dns_backup_invalid"),
+        ("missing_servers", {}, ["192.0.2.53"], "dns_backup_invalid"),
+        ("null_lease", None, ["192.0.2.53"], "dns_backup_invalid"),
+        ("sole_loopback_lease", {"servers": ["127.0.0.1"]}, ["127.0.0.1."], "dns_backup_invalid"),
+        ("external_change", {"servers": ["192.0.2.53"]}, ["192.0.2.54"], "dns_changed_externally"),
+    )
+    for name, lease, dns, expected in cases:
+        root = tmp_path / name
+        root.mkdir()
+        env = _env(root)
+        state_bytes = json.dumps({"network": {"dns_restore": {"Wi-Fi": lease}}}).encode()
+        env.state_path.write_bytes(state_bytes)
+        runner = FakeRunner({(install_lib.NETWORKSETUP, "-listallnetworkservices"): {"rc": 0, "out": "Wi-Fi"}})
+        runner.dns["Wi-Fi"] = dns[:]
+        result = install_lib.apply_install(env=env, runner=runner, confirm=True,
+                                           choices={}, port_checker=lambda *_: False)
+        assert not result["ok"] and result["blocked"] == [expected], name
+        assert result["actions"] == []
+        assert env.state_path.read_bytes() == state_bytes
+        assert not env.prefix.exists()
+        assert runner.dns["Wi-Fi"] == dns
+        assert not any(set(cmd) & {"install", "start", "-setdnsservers", "-setsocksfirewallproxy"}
+                       for cmd in runner.calls)
+        plan = {"network": {"channels": {"wifi_service": "Wi-Fi"}}}
+        assert install_config._apply_dns(env, plan, runner)["err"] == expected
+        assert env.state_path.read_bytes() == state_bytes
+        assert runner.dns["Wi-Fi"] == dns

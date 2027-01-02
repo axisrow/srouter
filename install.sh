@@ -34,9 +34,10 @@ need_cmd "$PYTHON_BIN"
 # протаскивает тот же неверный интерпретатор).
 case " $* " in
   *" apply "*)
-    if ! "$PYTHON_BIN" -c "import flask" 2>/dev/null; then
-      die "SROUTER_PYTHON=$PYTHON_BIN не может import flask — демон получит CrashLoop. Укажи SROUTER_PYTHON=<python с pip install -e '.[dev]'>"
-    fi ;;
+    if ! "$PYTHON_BIN" -I "$ROOT_DIR/install_runtime.py"; then
+      die "SROUTER_PYTHON=$PYTHON_BIN нужны Python 3.11+ и flask. Создайте venv по README и задайте SROUTER_PYTHON=.venv/bin/python"
+    fi
+    export SROUTER_PYTHON="$PYTHON_BIN" ;;
 esac
 
 exec "$PYTHON_BIN" "$ROOT_DIR/install_lib.py" "$@"
