@@ -164,13 +164,22 @@ def test_status_never_reads_replacement_symlink(config, monkeypatch):
     assert target.read_bytes() == steam_proxy._VDF
 
 
-def test_web_routes_apply_together_without_touching_games(config, monkeypatch, tmp_path):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_web_routes_apply_together_without_touching_games(config, monkeypatch, tmp_path, explicit):
+    from local_state_xray import _routing_outbound_tag, read_xray_active_address
+
     xray = tmp_path / "xray.json"
     state = tmp_path / "state.json"
     existing = ["domain:example.org"]
     rule = {"type": "field", "domain": existing, "outboundTag": "current", "_srouter_managed": True}
     ip_rule = {"type": "field", "ip": ["192.0.2.0/24"], "outboundTag": "current", "_srouter_managed_ips": True}
-    xray.write_text(json.dumps({"routing": {"rules": [rule, ip_rule]}}))
+    strict = {"type": "field", "domain": ["domain:anthropic.com"], "outboundTag": "current", "_srouter_strict": True}
+    github = {"type": "field", "domain": ["domain:github.com"], "outboundTag": "direct", "_srouter_github": True}
+    rules = [strict, github, rule, ip_rule]
+    xray.write_text(json.dumps({"routing": {"rules": rules}, "outbounds": [
+        {"tag": "current", "protocol": "vless", "settings": {"address": "fixture.invalid"}},
+        {"tag": "direct", "protocol": "freedom"},
+    ]}))
     state.write_text("{}")
     calls = []
 
@@ -182,17 +191,66 @@ def test_web_routes_apply_together_without_touching_games(config, monkeypatch, t
     monkeypatch.setattr(srouter_cli, "_ao_scm_proxy_sync", lambda *_: None)
     monkeypatch.setattr(steam_proxy.local_state, "_DEFAULT_PATH", state)
     opts = ["--state", str(state), "--xray-config", str(xray)]
+    if explicit:
+        opts += ["--outbound", "current"]
     domains = ("store.steampowered.com", "steamcommunity.com", "steamstatic.com")
     assert _cli("routing", "add-domain", *domains, *opts) == 0
-    assert json.loads(xray.read_text())["routing"]["rules"][1] == ip_rule
-    assert json.loads(state.read_text())["routing"]["active"] == existing + ["domain:" + d for d in domains]
+    applied = json.loads(xray.read_text())["routing"]["rules"]
+    assert applied[:2] == rules[:2] and applied[3] == ip_rule
+    assert applied[2] == dict(rule, domain=existing + ["domain:" + d for d in domains])
+    assert json.loads(state.read_text())["routing"]["active"] == applied[2]["domain"]
+    assert json.loads(state.read_text())["routing"]["outbound"] == "current"
+    assert _routing_outbound_tag(state) == "current"
+    assert read_xray_active_address(xray, tag=_routing_outbound_tag(state)) == {
+        "status": "ok", "address": "fixture.invalid",
+    }
     assert "add-domain" not in steam_proxy.status()["detail"]
     assert _cli("routing", "add-domain", *domains, *opts) == 0
     assert calls == ["xray"]
     assert _cli("routing", "remove-domain", *domains, *opts) == 0
-    assert json.loads(xray.read_text())["routing"]["rules"] == [rule, ip_rule]
+    assert json.loads(xray.read_text())["routing"]["rules"] == rules
     assert json.loads(state.read_text())["routing"]["active"] == existing
     assert calls == ["xray", "xray"]
+
+    # Other consumers must still use the real adopted route, not reality-out.
+    local = steam_proxy.local_state
+    assert local.ssh_route("on", config_path=xray, state_path=state)["ok"]
+    assert local.github_direct("off", config_path=xray, state_path=state)["ok"]
+    final = json.loads(xray.read_text())["routing"]["rules"]
+    assert next(r for r in final if r.get("_srouter_ssh"))["outboundTag"] == "current"
+    assert next(r for r in final if r.get("_srouter_github"))["outboundTag"] == "current"
+    assert next(r for r in final if r.get("_srouter_strict")) == strict
+    assert next(r for r in final if r.get("_srouter_managed_ips")) == ip_rule
+    assert calls == ["xray"] * 4
+
+    # A real IP set edit may rebuild the IP-only rule; use the same adopted tag.
+    assert _cli("routing", "add-ip", "198.51.100.10", *opts) == 0
+    final = json.loads(xray.read_text())["routing"]["rules"]
+    rebuilt_ip = next(r for r in final if r.get("_srouter_managed_ips"))
+    assert rebuilt_ip["outboundTag"] == "current"
+    assert rebuilt_ip["ip"] == ip_rule["ip"] + ["198.51.100.10"]
+    assert json.loads(state.read_text())["routing"]["outbound"] == "current"
+    assert _cli("routing", "add-ip", "198.51.100.10", *opts) == 0
+    assert calls == ["xray"] * 5
+
+
+@pytest.mark.parametrize("tag,requested", [("current", "other"), (None, None), ("", None)])
+def test_web_routes_refuse_unknown_or_different_managed_outbound(monkeypatch, tmp_path, tag, requested):
+    xray = tmp_path / "xray.json"
+    state = tmp_path / "state.json"
+    rule = {"type": "field", "domain": ["domain:example.org"], "_srouter_managed": True}
+    if tag is not None:
+        rule["outboundTag"] = tag
+    xray.write_text(json.dumps({"routing": {"rules": [rule]}}))
+    state.write_text("{}")
+    before = xray.read_bytes(), state.read_bytes()
+    monkeypatch.setattr(install_lib, "_restart_component", lambda *_a, **_kw: pytest.fail("restart"))
+    monkeypatch.setattr(srouter_cli, "_ao_scm_proxy_sync", lambda *_: pytest.fail("sync"))
+    opts = ["--state", str(state), "--xray-config", str(xray)]
+    if requested is not None:
+        opts += ["--outbound", requested]
+    assert _cli("routing", "add-domain", "store.steampowered.com", "steamcommunity.com", *opts) == 2
+    assert (xray.read_bytes(), state.read_bytes()) == before
 
 
 @pytest.mark.parametrize("replace", [False, True])

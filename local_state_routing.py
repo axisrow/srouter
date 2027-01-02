@@ -159,7 +159,7 @@ def routing_plan_ips(current_ips, ips, action="add"):
 
 
 def routing_apply(hosts=None, *, action="add", ips=None, ip_action="add",
-                  adopt=False, outbound=DEFAULT_ROUTING_OUTBOUND,
+                  adopt=False, outbound=None,
                   config_path=None, state_path=None, runner=None,
                   port_checker=None):
     """Применить изменение routing-матчеров (домены и/или ip) production xray-config + restart xray.
@@ -257,7 +257,8 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
         # нет managed-секции
         if not adopt:
             return {"ok": False, "changed": False, "err": "foreign_config_needs_adopt"}
-        # adopt: найти rule по outboundTag (ровно один)
+        # adopt: искать только явно заданный или исторический default tag.
+        outbound = DEFAULT_ROUTING_OUTBOUND if outbound is None else outbound
         matches = [i for i, r in enumerate(rules)
                    if isinstance(r, dict) and r.get("outboundTag") == outbound
                    and isinstance(r.get("domain"), list)]
@@ -271,6 +272,14 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
         return {"ok": False, "changed": False, "err": "ambiguous_ip_rules"}
 
     rule = rules[idx]
+    # Маркер выбирает действующее managed-правило, а не новый маршрут.
+    # Не записывать дефолтный или явно другой тег поверх принятого конфига.
+    managed_outbound = rule.get("outboundTag")
+    if not isinstance(managed_outbound, str) or not managed_outbound.strip():
+        return {"ok": False, "changed": False, "err": "managed_outbound_unknown"}
+    if outbound is not None and outbound != managed_outbound:
+        return {"ok": False, "changed": False, "err": "managed_outbound_mismatch"}
+    outbound = managed_outbound
     current_domains = list(rule.get("domain") or [])
     # ip[] читаем со сторожем (_routing_current_ips: legacy managed-ip[] приоритетен, иначе
     # ip-only правило): конфиг hand-managed (adopt-режим) — там может лежать скаляр или не-строки

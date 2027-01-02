@@ -1899,9 +1899,10 @@ def cmd_routing(args) -> int:
     """
     subcmd = getattr(args, "routing_subcommand", None)
     state_path = getattr(args, "state", None)
-    outbound = getattr(args, "outbound", None) or local_state.DEFAULT_ROUTING_OUTBOUND
+    outbound = getattr(args, "outbound", None)
 
     if subcmd == "list":
+        outbound = outbound or local_state.DEFAULT_ROUTING_OUTBOUND
         # показать текущие домены reality-out из config (read-only, без state)
         domains = _read_routing_domains(args.xray_config, outbound)
         if domains is None:
@@ -2497,7 +2498,7 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         sp = p_route_sub.add_parser(sub_name, help=sub_help)
         sp.add_argument("--outbound", default=None,
-                        help=f"outboundTag rule (по умолчанию {local_state.DEFAULT_ROUTING_OUTBOUND}).")
+                        help=f"outboundTag rule (apply: тег managed-правила; adopt по умолчанию {local_state.DEFAULT_ROUTING_OUTBOUND}).")
         sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
         sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                         help="Путь к production xray-config.json.")
