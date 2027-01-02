@@ -898,11 +898,46 @@ def _read_dns_servers(service, runner):
     try:
         if not servers:
             return None
-        for server in servers:
-            ipaddress.ip_address(server)
+        for index, server in enumerate(servers):
+            # networksetup may print a single terminal dot on an IPv4 address.
+            if server.endswith("."):
+                servers[index] = str(ipaddress.IPv4Address(server[:-1]))
+            else:
+                ipaddress.ip_address(server)
     except ValueError:
         return None
     return servers
+
+
+def _dns_restore_preflight(state, service, current):
+    """Check the same restorable baseline before install effects and before DNS write."""
+    if current is None:
+        return "dns_read_failed"
+    network = state.get("network", {})
+    if not isinstance(network, dict):
+        return "dns_backup_invalid"
+    leases = network.get("dns_restore", {})
+    if not isinstance(leases, dict):
+        return "dns_backup_invalid"
+    if service not in leases:
+        # A sole loopback DNS without a lease cannot be safely restored.
+        return "dns_original_unknown" if current == ["127.0.0.1"] else None
+    previous = leases[service]
+    if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
+        return "dns_backup_invalid"
+    try:
+        for server in previous["servers"]:
+            if not isinstance(server, str):
+                return "dns_backup_invalid"
+            ipaddress.ip_address(server)
+    except ValueError:
+        return "dns_backup_invalid"
+    # This lease could never have been captured as a restorable original.
+    if previous["servers"] == ["127.0.0.1"]:
+        return "dns_backup_invalid"
+    if current not in (previous["servers"], ["127.0.0.1"]):
+        return "dns_changed_externally"
+    return None
 
 
 def _apply_dns(env, plan, runner):
@@ -915,21 +950,17 @@ def _apply_dns(env, plan, runner):
     state, readable = local_state.load_state_checked(path=env.state_path)
     if not readable:
         return {"rc": 1, "out": "", "err": "state_unreadable", "timeout": False}
+    error = _dns_restore_preflight(state, service, current)
+    if error:
+        if error == "dns_original_unknown":
+            error += ": сохраните DNS вручную"
+        return {"rc": 1, "out": "", "err": error, "timeout": False}
     network = state.setdefault("network", {})
     leases = network.setdefault("dns_restore", {})
-    previous = leases.get(service)
-    if previous is not None:
-        if not isinstance(previous, dict) or not isinstance(previous.get("servers"), list):
-            return {"rc": 1, "out": "", "err": "dns_backup_invalid", "timeout": False}
-        if current not in (previous["servers"], ["127.0.0.1"]):
-            return {"rc": 1, "out": "", "err": "dns_changed_externally", "timeout": False}
-    else:
-        # Симметрично legacy-ветке _restore_dns (dns_original_unknown): единственный-DNS-127.0.0.1
-        # без lease — след нашего же сеттинга при потерянном state (reinstall), а не исходный DNS.
-        # Запись его как «оригинала» дала бы uninstall с report ok, молча оставляющий систему
-        # на мёртвом loopback после сноса dnsmasq.
+    if service in leases:
         if current == ["127.0.0.1"]:
-            return {"rc": 1, "out": "", "err": "dns_original_unknown: сохраните DNS вручную", "timeout": False}
+            return {"rc": 0, "out": "", "err": "", "timeout": False}
+    else:
         leases[service] = {"servers": current}
     # Original DNS must be durable before networksetup, including an interrupted install.
     if local_state.save_state(state, path=env.state_path) is None:
@@ -1249,6 +1280,13 @@ def apply_install(env=None, *, confirm=False, choices=None, runner=run, port_che
     needs_brew = any(mode == "managed" for mode in modes.values())
     if needs_brew and not plan.get("homebrew", {}).get("available"):
         return {"ok": False, "blocked": ["homebrew_missing"], "actions": [], "plan": plan}
+
+    service = plan.get("network", {}).get("channels", {}).get("wifi_service")
+    if service and modes.get("dnsmasq") == "managed":
+        current = _read_dns_servers(service, runner)
+        dns_error = _dns_restore_preflight(_state, service, current)
+        if dns_error:
+            return {"ok": False, "blocked": [dns_error], "actions": [], "plan": plan}
 
     # issue #293 (структурный фикс): discovery-факт (network.channels) фиксируется ПЕРВЫМ — до любых
     # мутаций. Все preflight-гейты выше уже прошли: дальше apply собирается мутировать мир, и знание,

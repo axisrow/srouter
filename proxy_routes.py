@@ -38,7 +38,7 @@ EXPECTED = {
 }
 _ENDPOINT = re.compile(r"\b(TCP|UDP)\s+(\S+)->(\S+)(?:\s+\((ESTABLISHED|SYN_SENT)\))?")
 _ACCESS = re.compile(
-    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)(?:\.\d+)?\s+from (?:tcp:)?(\S+) "
+    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d{1,9})?)\s+from (?:tcp:)?(\S+) "
     r"accepted tcp:([a-zA-Z0-9.\[\]:_-]+):(\d+) \[([^\s\]]+) (?:->|>>|==>) ([^\s\]]+)\]"
 )
 
@@ -194,8 +194,13 @@ def _xray_destinations(*, config=None, inlet_port=XRAY_PORT, since=0, include_ta
             local = _endpoint(source)
             if inbound not in inputs or not local or not local[0].is_loopback:
                 continue
-            ts = datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S").timestamp()
-            if ts < int(since) or not 0 <= now - ts <= 15:
+            whole, _, fraction = stamp.partition(".")
+            ts = datetime.strptime(whole, "%Y/%m/%d %H:%M:%S").timestamp()
+            if fraction:
+                ts += int(fraction) / (10 ** len(fraction))
+            # Second-resolution records from the same second cannot prove they
+            # were emitted after this probe began. Never round the probe down.
+            if (since and ts <= since) or not 0 <= now - ts <= 15:
                 continue
             target = f"{host}:{port}", exits.get(protocols.get(outbound) or "", "unknown")
             recent[local] = None if local in recent else ((*target, outbound) if include_tag else target)

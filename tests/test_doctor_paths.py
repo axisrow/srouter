@@ -1,12 +1,14 @@
 """Полностью синтетические сценарии doctor."""
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
 import health
 import health_paths
 import health_probes
+import proxy_routes
 import srouter
 import sys_probe
 from test_health import _all_up_monkey, _mock_doctor_only_checks
@@ -85,6 +87,9 @@ def test_service_timeout(monkeypatch, doctor):
 @pytest.mark.parametrize("required,actual,rc", [(True, "direct", 1), (False, "direct", 0),
                                                (True, "up", 0), (True, None, 0)])
 def test_two_inlets(monkeypatch, doctor, tmp_path, required, actual, rc):
+    second = 1_798_000_000
+    monkeypatch.setattr(health_paths, "time", SimpleNamespace(time=lambda: second + 0.25))
+    monkeypatch.setattr(proxy_routes, "time", SimpleNamespace(time=lambda: second + 0.75))
     log = tmp_path / "access"
     rules = [{"inboundTag": ["probe-a"], "outboundTag": "probe-out"}]
     if required and actual != "direct":
@@ -103,7 +108,7 @@ def test_two_inlets(monkeypatch, doctor, tmp_path, required, actual, rc):
         tag, out, port = ("probe-a", "probe-out", 22001) if probe else ("main", actual, 22002)
         if out:
             with log.open("a") as f:
-                f.write(time.strftime("%Y/%m/%d %H:%M:%S") +
+                f.write(time.strftime("%Y/%m/%d %H:%M:%S", time.localtime(second)) + ".500000" +
                         f" from 127.0.0.1:{port} accepted tcp:primary.test:443 [{tag} -> {out}]\n")
         return {"rc": 0, "out": f"200 {port}"}
 

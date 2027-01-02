@@ -167,3 +167,35 @@ def test_disable_full_force_removes_foreign_stray(real_git_home, capsys):
     assert rc == 0
     assert _get_all_global("https.proxy", real_git_home)[0] == 1
     assert "corp.example" in out, "снятое чужое значение напечатано для восстановления"
+
+
+@pytest.mark.parametrize("rules,expected", [
+    ([], "direct (по умолчанию"),
+    ([{"domain": ["domain:github.com"], "outboundTag": "active"}], "upstream"),
+    ([{"domain": ["full:github.com"], "outboundTag": "direct", "_srouter_github": True},
+      {"domain": ["domain:github.com"], "outboundTag": "active"}], "direct (явное правило"),
+    ([{"domain": ["geosite:github"], "outboundTag": "active"}], "unknown"),
+    ([{"domain": ["domain:github.com"], "outboundTag": "reality-out", "_srouter_managed": True}], "upstream"),
+    (None, "unknown"),
+])
+def test_github_policy(real_git_home, monkeypatch, capsys, rules, expected):
+    import json
+    from pathlib import Path
+
+    import gen_xray_config
+    import local_state
+
+    path = real_git_home / "xray.json"
+    monkeypatch.setattr(local_state, "XRAY_CONFIG_PATH", str(path))
+    if rules is not None:
+        example = Path(__file__).resolve().parents[1] / "srouter.local.example.json"
+        config = gen_xray_config.generate_config(state_path=example, extra_rules=rules,
+                                                 extra_outbounds=[{"tag": "reality-out", "protocol": "vless"}])
+        path.write_text(json.dumps(config))
+    before = path.read_bytes() if path.exists() else None
+    for action in ("enable", "status"):
+        assert srouter_cli.main(["git-proxy", action]) == 0
+        out = capsys.readouterr().out
+        assert EXPECTED_GIT_PROXY in out and f"Xray · github.com: {expected}" in out
+        assert ("srouter routing list" in out) == (expected != "upstream")
+        assert (path.read_bytes() if path.exists() else None) == before

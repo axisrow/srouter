@@ -1254,6 +1254,16 @@ def cmd_proxy_policy(args) -> int:
 
 def cmd_doctor(args) -> int:
     """Проверить здоровье стека: порты + реальный туннель. Отчёт ✅/❌ + подсказки."""
+    if getattr(args, "browsers", None) is not None:
+        import browser_diagnostics
+
+        try:
+            report = browser_diagnostics.report(args.browsers)
+        except (OSError, ValueError, RecursionError):
+            print("Не удалось прочитать замеры браузеров. Проверьте JSON по примеру в README.", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2))
+        return 0
     if getattr(args, "cached", False):
         event = health.cached_health_transition()
         print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
@@ -1275,6 +1285,16 @@ def cmd_doctor(args) -> int:
     health._print_report(result)
     health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
+
+
+def _print_github_policy():
+    import local_state_routing
+
+    policy = local_state_routing.github_proxy_policy(git_proxy._PROXY)
+    print(f"  Xray · github.com: {policy} (конфигурация локального SOCKS, без проверки трафика)")
+    if not policy.startswith("upstream"):
+        print("  ВНИМАНИЕ: туннель не подтверждён. Проверь srouter routing list и порядок правил. "
+              "Если нужен туннель, добавь domain:github.com в разрешённые домены upstream.")
 
 
 def cmd_git_proxy(args) -> int:
@@ -1310,6 +1330,8 @@ def cmd_git_proxy(args) -> int:
         else:
             print(f"Вердикт: git→github идёт через {eff.get('proxy')} "
                   f"(слой {eff['layer']}: {eff.get('detail')}).")
+        if st.get("state") == "managed-on" or eff.get("proxy") == git_proxy._PROXY:
+            _print_github_policy()
         print("Управление: srouter git-proxy enable [--force] / disable [--full]")
         return 0
 
@@ -1325,6 +1347,7 @@ def cmd_git_proxy(args) -> int:
                 print(f"git-proxy: не включён ({r.get('err')}).")
             return 1
         print(f"git-proxy: включён ({r.get('proxy')}) — ключ {git_proxy.KEY} в ~/.gitconfig.")
+        _print_github_policy()
         lo = git_proxy.local_override()
         if lo["present"]:
             print(f"  ВНИМАНИЕ: локальный override .git/config ЭТОГО репо ({lo['values']}) "
@@ -2062,9 +2085,27 @@ def cmd_ssh_status(args):
             "НЕТ — включи `srouter ssh route on`"
     else:
         state_txt = f"неизвестно ({st.get('err', 'failed')})"
-    print(f"ssh route: правило port 22: {state_txt}")
+    print(f"ssh route: правило port 22 внутри Xray: {state_txt}")
     import ssh_client_config
-    audit_res = ssh_client_config.audit(config_path=getattr(args, "config", None))
+    config = getattr(args, "config", None)
+    snapshot = getattr(args, "ssh_g", None)
+    interface = getattr(args, "route_interface", None)
+    stderr_path = getattr(args, "ssh_stderr", None)
+    if stderr_path is not None and snapshot is None:
+        print("--ssh-stderr требует --ssh-g", file=sys.stderr)
+        return 2
+    if snapshot is not None:
+        detail = ssh_client_config.effective_transport(snapshot, interface, stderr_path=stderr_path)
+        print(f"Снимок ssh -G: {detail}")
+        return 0
+    if config == "/dev/null":
+        print("ssh -F /dev/null: конфиги игнорируются. Без явного ProxyCommand или "
+              f"ProxyJump — {ssh_client_config.system_route(interface)}.")
+        return 0
+    if interface is not None:
+        print("--route-interface требует --ssh-g или --config /dev/null", file=sys.stderr)
+        return 2
+    audit_res = ssh_client_config.audit(config_path=config)
     print(f"ssh аудит: {audit_res.get('status')} — {audit_res.get('detail', '')}")
     return 0
 
@@ -2162,6 +2203,8 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "doctor":
             p.add_argument("--json", action="store_true", help="Вывести статус и проверки как JSON.")
             p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
+            p.add_argument("--browsers", nargs="?", const="", metavar="JSON",
+                           help="Только снимок Chromium и WebKit, дополнительно файл замеров из README.")
         if name in ("install", "uninstall"):
             p.add_argument("-y", "--yes", action="store_true",
                            help="Подтвердить без интерактивного промпта (неавторазрешимые конфликты "
@@ -2473,7 +2516,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
     sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                     help="Путь к production xray-config.json.")
-    sp.add_argument("--config", default=None, help="Путь к ssh-конфигу (по умолчанию ~/.ssh/config).")
+    source = sp.add_mutually_exclusive_group()
+    source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
+    source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
+    sp.add_argument("--ssh-stderr", metavar="FILE",
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для различения локального SOCKS5, SSH подключения, identification, ключа и аутентификации.")
+    sp.add_argument("--route-interface", metavar="IFACE",
+                    help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)
 
     # speedtest (2026-10-12): ручной замер скорости с записью в журнал

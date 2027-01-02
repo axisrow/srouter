@@ -288,6 +288,39 @@ System Settings → Privacy & Security → Full Disk Access; `audit status` яв
 сохраняет `/Library/Logs/srouter/privoxy-audit/command-audit.jsonl`; удалить его можно только явным
 `audit uninstall --purge-log`.
 
+## Видео в Chromium и Safari (#520)
+
+Во время просмотра выполните `srouter doctor --browsers`. Этот режим только читает
+системные флаги прокси и считает сокеты Chrome/Chromium и Safari/WebKit. Он
+не запускает обычные сетевые пробы, не меняет настройки и не перезапускает браузеры.
+`xray/ESTABLISHED` означает соединение с локальным портом Xray.
+`direct/SYN_SENT` означает попытку подключения к внешнему адресу. WebKit может
+обслуживать и другие приложения. Снимок не определяет вкладку, маршрут конкретного
+видео или выход через VPN. При `partial` часть сокетов могла не попасть в отчёт.
+`null` означает отсутствие данных.
+
+Для проверки без автоматизации откройте один и тот же ролик в двух браузерах.
+В каждом отдельно проверьте главную страницу и замерьте её загрузку в миллисекундах
+(`page_ms`, можно пропустить). Отметьте появление готового плеера. Нажмите Play и
+запишите показания счётчика в секундах сразу, через 5 и через 10 секунд.
+Не делайте пауз и перемоток. Если видео закончилось, повторите на более длинном.
+Сохраните свои результаты в `video.json` по примеру.
+
+```json
+{
+  "chromium": {"homepage":"reachable", "page_ms":220, "player":"initialized", "seconds":[0,5,10]},
+  "webkit": {"homepage":"reachable", "page_ms":920, "player":"initialized", "seconds":[0,2,2]}
+}
+```
+
+Запустите `srouter doctor --browsers video.json`. В этом примере Chromium
+покажет `advancing`, WebKit — `stalled` (в конце счётчик остановился).
+Оба результата основаны на ваших замерах. При ошибке страницы или плеера укажите
+`failed` в соответствующем поле. Непроверенные поля пропустите (`unknown`).
+Поле `dns` заполняйте только при независимой проверке режима в браузере
+(`system`, `proxy` или `secure`). Системный SOCKS сам по себе не доказывает
+способ разрешения имён. Код 0 означает, что отчёт сформирован.
+
 ## VPN и split-route
 
 При активном VPN команды `srouter system-proxy status` и `srouter doctor`
@@ -696,6 +729,14 @@ srouter git-proxy disable --full    # + снять бесхозные ГЛОБА
                                     # (чужие значения — только с --full --force)
 ```
 
+Для управляемого SOCKS команды `enable` и `status` отдельно показывают политику Xray
+для github.com. Это проверка файла, фактический выход процесса она не подтверждает.
+При `direct` или `unknown` сначала проверьте `srouter routing list`, `srouter github-direct status`
+и порядок правил. Если прямой путь выбран намеренно, оставьте его. Если нужен туннель,
+добавьте github.com в список разрешённых доменов источника генерации. Для уже управляемого
+правила hybrid-adopt используйте `srouter routing add-domain github.com` после проверки
+правил и в окно обслуживания (применение перезапускает Xray). Сам git-proxy политику не меняет.
+
 Прецедент 2026-09-30: doctor показывал «github идёт напрямую», пока бесхозный глобальный
 `http.proxy = 8118` реально проксировал git, а локальные `proxy = ""` в `.git/config` отдельных
 репо молча глушили глобальный ключ. Теперь `status` вычисляет ЭФФЕКТИВНОЕ значение лестницы git
@@ -728,6 +769,21 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 `Include` в конце: наш `Host *` работает как дефолт (first-obtained-wins) — явные настройки
 кастомных секций сохраняются, но секция с `ProxyCommand none`/чужим прокси будет видна в
 аудите как `down`. `setup` идемпотентен и не переписывает ваш конфиг целиком.
+
+Для AO с `-F /dev/null` проверьте `srouter ssh status --config /dev/null`.
+Файл из `setup` в этом режиме не читается. Для сравнения терминала и AO передайте
+по одному полному сохранённому выводу `ssh -G` с флагами соответствующего запуска
+в `srouter ssh status --ssh-g FILE`. В обоих режимах можно добавить
+`--route-interface ipsec0`, если это интерфейс из `route -n get` для той же цели.
+Вместе с `--ssh-g` можно передать `--ssh-stderr FILE` одной соответствующей попытки.
+Для штатного ProxyCommand распознаётся английское сообщение nc об отказе подключения
+к локальному порту SOCKS5; отдельно — отказ/таймаут SSH подключения к указанной цели,
+закрытие/сброс при SSH identification, отказ проверки ключа или аутентификации.
+Чужой хост, порт или известный другой пользователь делают привязку stderr ненадежной.
+При ProxyJump/чужом ProxyCommand общий сбой identification/ключа нельзя приписать
+конечному хосту. Противоречивые или неизвестные сообщения не считаются диагнозом, а успешный TCP
+сам по себе не подтверждает SSH. Снимки храните локально. Команда не запускает SSH,
+не проверяет текущую доступность SOCKS5 и не подтверждает выход Xray. Правило порта 22 действует только внутри Xray.
 
 ## Codex в Agent Orchestrator (#467)
 
@@ -1640,6 +1696,21 @@ srouter ssh status        # summary: xray rule + ~/.ssh/config audit (does Proxy
 custom-section settings are preserved, but a section with `ProxyCommand none`/a foreign
 proxy shows up in the audit as `down`. `setup` is idempotent and never rewrites your
 config wholesale.
+
+For AO with `-F /dev/null`, use `srouter ssh status --config /dev/null`.
+This mode ignores the file written by `setup`. To compare terminal and AO options,
+give `srouter ssh status --ssh-g FILE` one complete saved `ssh -G` output at a
+time, with the flags for the corresponding invocation. Either mode accepts
+`--route-interface ipsec0` if that was the interface from `route -n get` for the
+same target. With `--ssh-g`, optionally supply `--ssh-stderr FILE` from one matching
+attempt. For the managed ProxyCommand, status recognizes English nc connection
+refusals at the configured local SOCKS5 port; it separately reports SSH connection
+refusal/timeout for the recorded target, identification close/reset, host-key and
+authentication refusal. A different host, port or known user invalidates the association
+with that attempt. With ProxyJump/another ProxyCommand, generic identification/key
+errors cannot be attributed to the final host. Ambiguous or unrecognized messages are not a diagnosis,
+and TCP success alone does not establish SSH success. Keep snapshots local. Status does
+not run SSH or verify current SOCKS5 availability or actual Xray egress. The port 22 rule only applies inside Xray.
 
 ## Agent Orchestrator Codex proxy (#467)
 
