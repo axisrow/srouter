@@ -807,6 +807,38 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 сам по себе не подтверждает SSH. Снимки храните локально. Команда не запускает SSH,
 не проверяет текущую доступность SOCKS5 и не подтверждает выход Xray. Правило порта 22 действует только внутри Xray.
 
+## Steam на macOS
+
+В панели прокси используйте строку **Steam · Web** или команды `srouter steam-proxy
+status|enable|disable`. Переключатель задаёт HTTP-прокси Steam на локальном входе
+Xray. После изменения штатно закройте и снова запустите Steam. Общая кнопка
+переключения прокси, настройки сети macOS и переменные окружения игр не меняются.
+
+`srouter steam-proxy status` показывает настройки и отдельно соединения Chromium
+NetworkService. Прямые соединения основного клиента и игр не считаются сбоем
+веб-прокси. Соединение с локальным портом ещё не подтверждает выход через туннель.
+
+Чтобы направить магазин, сообщество и статику через туннель, добавьте только
+недостающие домены из подсказки `status`. Пример для пустого списка Steam
+применяет все три домена за один перезапуск Xray.
+
+```bash
+srouter routing add-domain store.steampowered.com steamcommunity.com steamstatic.com
+```
+
+Это общий список Xray для всех его клиентов. Домены загрузок SteamPipe
+(`steamcontent.com`) и игровые порты в него не добавляются. При откате используйте
+`srouter routing remove-domain` только для добавленных вами доменов.
+
+Команда `enable` создаёт `~/Library/Application Support/Steam/config/proxyconfig.vdf`
+только при доступном локальном порте и отсутствии файла. Существующий файл
+сохраняется. `disable` и `uninstall` снимают только неизменённый файл srouter,
+сохраняя прежний inode в приватном `.srouter-steam-disabled-NN/proxyconfig.vdf`
+рядом с настройками Steam. При конкурентной записи чужой файл восстанавливается
+без перезаписи нового файла; при конфликте оба файла сохраняются. Резервные слоты
+(01–16) не перезаписываются: если все заняты, проверьте сохранённые файлы после
+остановки Steam и освободите слоты вручную.
+
 ## Codex в Agent Orchestrator (#467)
 
 В [форке AO с поддержкой codexProxyUrl](https://github.com/axisrow/agent-orchestrator/issues/441)
@@ -1731,6 +1763,37 @@ with that attempt. With ProxyJump/another ProxyCommand, generic identification/k
 errors cannot be attributed to the final host. Ambiguous or unrecognized messages are not a diagnosis,
 and TCP success alone does not establish SSH success. Keep snapshots local. Status does
 not run SSH or verify current SOCKS5 availability or actual Xray egress. The port 22 rule only applies inside Xray.
+
+## Steam on macOS
+
+Use **Steam · Web** in the proxy panel or `srouter steam-proxy status|enable|disable`.
+Relaunch Steam normally for changes to take effect. The toggle configures Steam's
+HTTP proxy on the local Xray listener. It leaves macOS network settings and game
+environment variables alone. Batch toggles skip Steam.
+
+Status reports the configured proxy and Chromium NetworkService connections
+separately. Direct sockets of the main client and games are outside this check.
+A local proxy socket only confirms the first hop.
+
+For tunnelling, add only the missing web domains listed by `status`. With all
+three missing, the following command applies them with one Xray restart.
+
+```bash
+srouter routing add-domain store.steampowered.com steamcommunity.com steamstatic.com
+```
+
+All Xray clients share the list. This selection omits SteamPipe download domains
+(`steamcontent.com`) and game ports. Use `srouter routing remove-domain` only for
+the domains you added. Disabling the Steam proxy preserves the shared list.
+
+`enable` checks the local port and creates
+`~/Library/Application Support/Steam/config/proxyconfig.vdf` only if absent.
+Both `disable` and `uninstall` remove only the unchanged file created by srouter
+from the active path, retaining its original inode in a private adjacent
+`.srouter-steam-disabled-NN/proxyconfig.vdf` backup. Concurrent foreign content
+is restored without overwriting a new file; on conflict both files are kept.
+Slots 01–16 are never overwritten: if full, stop Steam, inspect the backups and
+clear slots manually.
 
 ## Agent Orchestrator Codex proxy (#467)
 

@@ -61,6 +61,7 @@ COMMAND_FUNCS = [
     "cmd_github_direct",
     "cmd_ao_codex_proxy",
     "cmd_go_proxy",
+    "cmd_steam_proxy",
 ]
 
 
@@ -121,6 +122,7 @@ class TestParserSurface:
             "install", "uninstall", "start", "stop", "restart",
             "status", "doctor", "sync", "system-proxy", "routing", "privoxy",
             "netprobe", "git-proxy", "go-proxy", "proxy-policy",
+            "steam-proxy",
             "mark",  # 2026-10-04: ручная отметка качества интернета → MARKS_LOG
             "protect",  # 2026-10-09: вкл/выкл PF-изоляции Anthropic (on/off/status + алиасы)
             "node",  # 2026-10-11: смена активного узла (use; canonical/adopt-surgical)
@@ -261,6 +263,7 @@ class TestDispatchContract:
             (["privoxy", "status"], "cmd_privoxy"),
             (["privoxy", "audit", "status"], "cmd_privoxy"),
             (["go-proxy", "status"], "cmd_go_proxy"),
+            (["steam-proxy", "status"], "cmd_steam_proxy"),
             (["go-proxy", "enable"], "cmd_go_proxy"),
             (["go-proxy", "disable"], "cmd_go_proxy"),
         ],

@@ -67,6 +67,7 @@ from install_cleanup import remove_installed_dependencies, purge_system_data, pu
 import claude_proxy  # вкл/откл HTTPS_PROXY для Claude Code (~/.claude/settings.json)
 import git_proxy  # issue #130: вкл/откл SOCKS5 github-proxy в ~/.gitconfig (xray 10808)
 import go_proxy  # 2026-09-30: тумблер Go-модулей в обход GFW (goproxy.cn-зеркало / wrapper-туннель)
+import steam_proxy
 import isolate_firewall  # protect: вкл/откл PF-изоляции Anthropic (strict-подсети, 2026-10-09)
 import vscode_proxy  # issue #185: scoped SOCKS5 для codex-расширения через VSCode http.proxy
 import ao_proxy  # issue #436: scmProxyUrl AO-демона синхронен с эффективным прокси srouter
@@ -804,6 +805,9 @@ def _apply_confirmed_uninstall(args, env, state_path, runner, purge, remove_deps
     # issue #492: снять НАШИ ключи прокси из [mcp_servers.node_repl.env] — после остановки xray
     # мёртвый прокси в окружении MCP ломал бы node_repl. Value-match: чужое не трогаем (#112).
     np_ = node_repl_proxy.rollback(state_path=state_path)
+    steam = steam_proxy.disable(owned_only=True)
+    if not steam["ok"]:
+        errors.append(f"Steam — {steam['err']}")
     for label, status in (("Claude Code", cp), ("git github-proxy", gp), ("VSCode", vp),
                           ("AO scm-proxy", ap), ("node_repl MCP", np_)):
         if not status.get("ok") or status.get("err"):
@@ -1423,6 +1427,25 @@ def cmd_ao_codex_proxy(args) -> int:
     return 0 if report["ok"] else 1
 
 
+def cmd_steam_proxy(args) -> int:
+    """Местная настройка Steam. Список сайтов меняется отдельно через routing."""
+    if args.action != "status":
+        result = steam_proxy.enable() if args.action == "enable" else steam_proxy.disable()
+        if not result["ok"]:
+            print(result["err"], file=sys.stderr)
+            return 1
+    config = steam_proxy.status()
+    print("Steam · Web", config["state"], config["proxy"])
+    print(config["detail"])
+    if args.action == "status":
+        import proxy_routes
+        snapshot = proxy_routes.snapshot()
+        print(proxy_routes.probe(("steam",), "Steam NetworkService", observed=snapshot)["detail"])
+        if snapshot.partial:
+            print("Неполный снимок соединений.")
+    return 0 if config["manageable"] else 1
+
+
 def cmd_go_proxy(args) -> int:
     """status|enable|disable go-прокси для модулей (go_proxy).
 
@@ -1876,9 +1899,10 @@ def cmd_routing(args) -> int:
     """
     subcmd = getattr(args, "routing_subcommand", None)
     state_path = getattr(args, "state", None)
-    outbound = getattr(args, "outbound", None) or local_state.DEFAULT_ROUTING_OUTBOUND
+    outbound = getattr(args, "outbound", None)
 
     if subcmd == "list":
+        outbound = outbound or local_state.DEFAULT_ROUTING_OUTBOUND
         # показать текущие домены reality-out из config (read-only, без state)
         domains = _read_routing_domains(args.xray_config, outbound)
         if domains is None:
@@ -1913,9 +1937,10 @@ def cmd_routing(args) -> int:
             runner=runner, port_checker=port_open,
         )
     else:
-        label = args.host
+        hosts = [args.host, *getattr(args, "extra_hosts", [])]
+        label = ", ".join(hosts)
         r = local_state.routing_apply(
-            [args.host], action=action, adopt=adopt, outbound=outbound,
+            hosts, action=action, adopt=adopt, outbound=outbound,
             config_path=args.xray_config, state_path=state_path,
             runner=runner, port_checker=port_open,
         )
@@ -1926,6 +1951,8 @@ def cmd_routing(args) -> int:
                   "под управление — домены существующего rule сохранятся)", file=sys.stderr)
         return 2
     verb = "добавлен" if action == "add" else "убран"
+    if getattr(args, "extra_hosts", None):
+        verb = "добавлены" if action == "add" else "убраны"
     if r.get("changed"):
         print(f"routing: {label} {verb}, xray перезапущен.")
         _ao_scm_proxy_sync("routing")
@@ -2349,6 +2376,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Снять и ЧУЖИЕ значения бесхозных ключей (снятое печатается).")
         sp.set_defaults(func=cmd_git_proxy)
 
+    steam = sub.add_parser("steam-proxy", help="HTTP-прокси Steam на macOS. Применяется при следующем запуске Steam.")
+    steam.add_argument("action", choices=("status", "enable", "disable"))
+    steam.set_defaults(func=cmd_steam_proxy)
+
     ao_codex = sub.add_parser("ao-codex-proxy", help="Прокси новых процессов Codex в AO, отдельно от SCM.")
     ao_codex.add_argument("action", choices=("status", "sync", "clear"))
     ao_codex.set_defaults(func=cmd_ao_codex_proxy)
@@ -2467,12 +2498,14 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         sp = p_route_sub.add_parser(sub_name, help=sub_help)
         sp.add_argument("--outbound", default=None,
-                        help=f"outboundTag rule (по умолчанию {local_state.DEFAULT_ROUTING_OUTBOUND}).")
+                        help=f"outboundTag rule (apply: тег managed-правила; adopt по умолчанию {local_state.DEFAULT_ROUTING_OUTBOUND}).")
         sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
         sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                         help="Путь к production xray-config.json.")
         if sub_name in ("add-domain", "remove-domain"):
             sp.add_argument("host", help="Домен (напр. telegram.org).")
+            sp.add_argument("extra_hosts", nargs="*", metavar="HOST",
+                            help="Дополнительные домены в той же транзакции с одним перезапуском Xray.")
             sp.add_argument("--adopt", action="store_true",
                             help="Принять секцию reality-out под управление (первый раз). "
                                  "Существующие домены сохраняются, добавляется маркер _srouter_managed.")

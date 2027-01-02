@@ -159,7 +159,7 @@ def routing_plan_ips(current_ips, ips, action="add"):
 
 
 def routing_apply(hosts=None, *, action="add", ips=None, ip_action="add",
-                  adopt=False, outbound=DEFAULT_ROUTING_OUTBOUND,
+                  adopt=False, outbound=None,
                   config_path=None, state_path=None, runner=None,
                   port_checker=None):
     """Применить изменение routing-матчеров (домены и/или ip) production xray-config + restart xray.
@@ -257,7 +257,8 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
         # нет managed-секции
         if not adopt:
             return {"ok": False, "changed": False, "err": "foreign_config_needs_adopt"}
-        # adopt: найти rule по outboundTag (ровно один)
+        # adopt: искать только явно заданный или исторический default tag.
+        outbound = DEFAULT_ROUTING_OUTBOUND if outbound is None else outbound
         matches = [i for i, r in enumerate(rules)
                    if isinstance(r, dict) and r.get("outboundTag") == outbound
                    and isinstance(r.get("domain"), list)]
@@ -265,13 +266,20 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
             return {"ok": False, "changed": False, "err": f"adopt_needs_one_{outbound}_rule"}
         idx = matches[0]
 
-    # ip-only правило (_srouter_managed_ips) writer перестраивает при ЛЮБОМ apply → ambiguity-гвард
-    # безусловный, даже при ips=None (молча взять первое из двух нельзя).
+    # IP-состав участвует в хеше и при ips=None. Молча выбрать одно из двух правил нельзя.
     ip_idx = _rule_index_by_marker(rules, ROUTING_IPS_MARKER)
     if ip_idx == -2:
         return {"ok": False, "changed": False, "err": "ambiguous_ip_rules"}
 
     rule = rules[idx]
+    # Маркер выбирает действующее managed-правило, а не новый маршрут.
+    # Не записывать дефолтный или явно другой тег поверх принятого конфига.
+    managed_outbound = rule.get("outboundTag")
+    if not isinstance(managed_outbound, str) or not managed_outbound.strip():
+        return {"ok": False, "changed": False, "err": "managed_outbound_unknown"}
+    if outbound is not None and outbound != managed_outbound:
+        return {"ok": False, "changed": False, "err": "managed_outbound_mismatch"}
+    outbound = managed_outbound
     current_domains = list(rule.get("domain") or [])
     # ip[] читаем со сторожем (_routing_current_ips: legacy managed-ip[] приоритетен, иначе
     # ip-only правило): конфиг hand-managed (adopt-режим) — там может лежать скаляр или не-строки
@@ -328,11 +336,16 @@ def _routing_apply_locked(config_path, state_path, outbound, hosts, action, adop
     new_rule[ROUTING_MARKER] = True
     new_rules = list(rules)
     new_rules[idx] = new_rule  # замена на месте → длину не меняет
-    if ip_idx != -1:
-        new_rules.pop(ip_idx)  # delete-then-insert: позиция idx+1 гарантирована
-    if new_ips:
-        new_rules.insert(idx + 1, {"type": "field", "outboundTag": outbound,
-                                   "ip": list(new_ips), ROUTING_IPS_MARKER: True})
+    # На adopt-машине текущий выход может отличаться от дефолта CLI. Правка только
+    # доменов должна сохранить действующее IP-правило вместе с его тегом и позицией.
+    if structural_stale or new_ips != current_ips:
+        if ip_idx != -1:
+            new_rules.pop(ip_idx)
+            if ip_idx < idx:
+                idx -= 1
+        if new_ips:
+            new_rules.insert(idx + 1, {"type": "field", "outboundTag": outbound,
+                                       "ip": list(new_ips), ROUTING_IPS_MARKER: True})
     new_data = dict(data)
     new_data["routing"] = dict(routing)
     new_data["routing"]["rules"] = new_rules

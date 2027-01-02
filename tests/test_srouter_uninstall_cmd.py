@@ -277,3 +277,16 @@ def test_cmd_uninstall_returns_nonzero_when_node_repl_proxy_not_removed(monkeypa
     assert rc == 2
     err = capsys.readouterr().err.lower()
     assert "node_repl" in err and "конфиг занят" in err, err
+
+
+def test_uninstall_removes_only_managed_steam_proxy(monkeypatch, tmp_path):
+    _stub_cmd_uninstall_internals(monkeypatch, env_ok=True, tty=False)
+    steam = srouter_cli.steam_proxy
+    path = tmp_path / "proxyconfig.vdf"
+    monkeypatch.setattr(steam, "CONFIG", path)
+    path.write_bytes(steam._VDF)
+    assert srouter.cmd_uninstall(_args(yes=True)) == 0
+    assert not path.exists()
+    path.write_bytes(b"other")
+    assert srouter.cmd_uninstall(_args(yes=True)) == 0
+    assert path.read_bytes() == b"other"
