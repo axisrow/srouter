@@ -390,6 +390,8 @@ class Snapshot:
         # но уже собранные данные сохраняем.
         if args.get("timeout") or args.get("rc") != 0:
             self.partial = True
+            if args.get("rc") is None and not args.get("timeout"):
+                self.error = "ps (роли) недоступен"
         else:
             self.roles_confirmed = True
         _assign_profiles(self.processes, parents, commands, markers)
