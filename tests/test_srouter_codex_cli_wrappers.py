@@ -668,9 +668,16 @@ def test_codex_tree_node_network_client_only_goes_through_proxy(monkeypatch, tmp
 
     class Proxy(BaseHTTPRequestHandler):
         def do_GET(self):
-            seen.append(self.path)
+            seen.append((self.command, self.path))
             self.send_response(502)
             self.end_headers()
+
+        def do_CONNECT(self):
+            # Node 24.22 туннелирует даже HTTP. Отвечаем на вложенный GET локально.
+            seen.append((self.command, self.path))
+            self.send_response(200)
+            self.end_headers()
+            self.close_connection = False
 
         def log_message(self, format, *args):
             pass
@@ -686,7 +693,8 @@ def test_codex_tree_node_network_client_only_goes_through_proxy(monkeypatch, tmp
     wrapper, inherited = _install_wrapper_with_fake_codex(
         monkeypatch, tmp_path, body, proxy_url=f"socks5h://127.0.0.1:{server.server_address[1]}")
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
-    assert (result.returncode, result.stdout.strip(), seen) == (0, "status 502", [target]), result.stderr
+    assert (result.returncode, result.stdout.strip()) == (0, "status 502"), result.stderr
+    assert seen in ([("GET", target)], [("CONNECT", "192.0.2.1:80"), ("GET", "/")])
     server.shutdown()
     server.server_close()
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
@@ -709,3 +717,69 @@ def test_cli_wrapper_contract_is_the_same_for_every_call(monkeypatch, tmp_path, 
     inherited["NODE_USE_ENV_PROXY"] = "0"
     result = subprocess.run([str(wrapper), *argv], env=inherited, capture_output=True, text=True, timeout=45)
     assert result.returncode == 0, result.stderr
+
+
+def test_bundled_cli_login_shell(monkeypatch, tmp_path):
+    import shutil
+
+    import socket
+    import threading
+
+    zsh = shutil.which("zsh")
+    if not zsh:
+        pytest.skip("requires zsh")
+    home = _mock_home(monkeypatch, tmp_path)
+    env = _env(tmp_path)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(codex_wrappers, "_APPLICATIONS", home / "Applications")
+    render = codex_wrappers._render_codex_wrapper
+    monkeypatch.setattr(codex_wrappers, "_render_codex_wrapper",
+                        lambda t, url: render(t.replace("/Applications/", f"{home}/Applications/"), url))
+    cli = home / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    cli.parent.mkdir(parents=True)
+    cli.write_text('#!/bin/sh\necho "bundle $1 $HTTPS_PROXY"\n')
+    assert not codex_wrappers._codex_bin_path()
+    cli.write_bytes(cli.read_bytes() + b"# \xff\n")
+    cli.chmod(0o755)
+    assert codex_wrappers._codex_bin_path() == str(cli)
+    _, template, marker = srouter.CODEX_WRAPPERS[0]
+    codex_wrappers._install_one_wrapper(env, _cli_wrapper_path(), template, marker)
+    codex_wrappers._install_codex_zsh_function(env)
+
+    def run():
+        return subprocess.run([zsh, "-lic", "codex --version"], timeout=5, capture_output=True,
+                              text=True, env={"PATH": f"{home}/bin:/usr/bin:/bin", "HOME": str(home)})
+
+    assert run().stdout.strip() == "bundle --version http://127.0.0.1:10808"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(4)
+        requests = []
+
+        def accept():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(3)
+                requests.append(conn.recv(4096))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+
+        proxy = f"socks5h://127.0.0.1:{listener.getsockname()[1]}"
+        monkeypatch.setattr(codex_wrappers, "_client_proxy", lambda *args: (proxy, ""))
+        codex_wrappers._install_one_wrapper(env, _cli_wrapper_path(), template, marker)
+        cli.write_text("#!/bin/sh\nexec curl -qsS --max-time 3 http://127.0.0.2:1/test\n")
+        worker = threading.Thread(target=accept, daemon=True)
+        worker.start()
+        assert run().stdout == "OK"
+        worker.join(timeout=5)
+        assert requests[0].startswith(b"GET http://127.0.0.2:1/test ")
+    standalone = home / "bin/codex"
+    standalone.write_text("#!/bin/sh\necho standalone\n")
+    standalone.chmod(0o755)
+    assert run().stdout.strip() == "standalone"
+    cli.rename(cli.with_name("codex-new"))
+    standalone.unlink()
+    assert run().returncode == 127
+    cli.symlink_to(_cli_wrapper_path())
+    assert not codex_wrappers._codex_bin_path()
+    assert run().returncode == 127

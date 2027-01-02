@@ -403,7 +403,32 @@ def run_post_install(env, runner, *, proxy_force=False, record=True) -> str:
             f"{path_note}\n"
             f"{codex_iso_note}\n"
             f"{claude_note}\n"
+            "Если чат идёт через ChatGPT, ассистент не должен закрывать его или запускать скрипт перезапуска.\n"
+            "Для применения новых параметров сохраните итог и шаги отката. Если обёртка установлена, "
+            "сами выйдите из ChatGPT (⌘Q) и запустите ~/bin/codex-app-proxy.\n"
+            "Автовозврат не гарантирован. После возврата проверьте srouter doctor и маршрут запроса приложения.\n"
             f"Дашборд: http://127.0.0.1:8787  (srouter status — проверить)")
+
+
+def _runtime_ready(env):
+    import shutil
+    import subprocess
+    import install_runtime
+
+    python = getattr(env, "python_bin", sys.executable)
+    try:
+        # Keep the venv symlink intact. launchd cannot rely on the shell PATH.
+        env.python_bin = os.path.abspath(shutil.which(python) or python)
+        result = subprocess.run([env.python_bin, "-I", install_runtime.__file__],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            return True
+        reason = result.stderr.strip() or f"exit {result.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc)
+    print(f"install: {python}: {reason}. Нужны Python 3.11+ и flask. "
+          "Создайте venv по README и укажите --python .venv/bin/python", file=sys.stderr)
+    return False
 
 
 def cmd_install(args) -> int:
@@ -415,6 +440,9 @@ def cmd_install(args) -> int:
     """
     env = _env_from_args(args)
     runner = make_privileged_runner(run)
+
+    if not _runtime_ready(env):
+        return 2
 
     # 1) Discovery (ничего не пишет).
     try:
@@ -574,13 +602,17 @@ def _print_node_repl_status(report, processes):
         print(f"  процессы: снимок неполный ({processes['error'] or 'частичный снимок'})")
     for title, group in (("нативный MCP", "native"), ("дочерний JS", "js")):
         if not processes[group]:
-            print(f"  процессы · {title}: не запущены")
+            state_text = "неизвестно" if processes["error"] or processes["partial"] else "не запущены"
+            print(f"  процессы · {title}: {state_text}")
         for row in processes[group]:
-            print(f"  процессы · {title} PID {row['pid']}: env {', '.join(row['proxy']) or 'без прокси-переменных'};"
-                  f" {'NODE_USE_ENV_PROXY=1' if row['node_env_proxy'] else 'NODE_USE_ENV_PROXY не задан'};"
-                  f" сокеты: {', '.join(row['sockets']) or 'нет'}")
+            env = "неизвестно"
+            if row["node_env_proxy"] is not None:
+                flag = "NODE_USE_ENV_PROXY=1" if row["node_env_proxy"] else "NODE_USE_ENV_PROXY не задан"
+                env = f"{', '.join(row['proxy']) or 'без прокси-переменных'}; {flag}"
+            empty = "неизвестно" if processes["error"] or processes["partial"] else "нет"
+            print(f"  процессы · {title} PID {row['pid']}: env {env}; сокеты: {', '.join(row['sockets']) or empty}")
     if state == "managed-on":
-        print("  ничего делать не нужно; после обновления или перезапуска Codex проверь снова: "
+        print("  после обновления или перезапуска Codex проверь снова: "
               "srouter node-repl-proxy status")
     elif state != "unknown":
         if report["server"] is False:
@@ -605,7 +637,12 @@ def cmd_node_repl_proxy(args) -> int:
     action = getattr(args, "node_repl_action", "status")
     if action == "status":
         report = node_repl_proxy.status(**paths)
-        _print_node_repl_status(report, node_repl_proxy.live())
+        import proxy_routes
+        snapshot = proxy_routes.snapshot()
+        _print_node_repl_status(report, node_repl_proxy.live(snapshot))
+        check = node_repl_proxy.helper_check(snapshot, report)
+        if check:
+            print("  нативный MCP · " + check["detail"])
         return {"managed-on": 0, "unknown": 2}.get(report["state"], 1)
     if action == "restore":
         result = node_repl_proxy.restore(force=bool(getattr(args, "force", False)), **paths)
@@ -1208,7 +1245,7 @@ def cmd_proxy_policy(args) -> int:
         snap = proxy_routes.snapshot()
         report["observed"] = proxy_policy.observed(snap)
         report["observation_error"] = snap.error
-        report["partial"] = bool(snap.partial)
+        report["partial"] = snap.partial or any(p.get("role_unconfirmed") for p in snap.processes.values())
         report["roles_confirmed"] = bool(snap.roles_confirmed)
         observation_error = snap.error
     print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1227,11 +1264,29 @@ def cmd_doctor(args) -> int:
             return 2
         print(json.dumps(report, indent=2))
         return 0
+    if getattr(args, "cached", False):
+        event = health.cached_health_transition()
+        print(json.dumps(dict(event, source="watchdog"), sort_keys=True))
+        return 0 if event["status"] == "ok" else 1
     state = getattr(args, "state", None)
     result = health.check_all(active_claude=True, policy_path=state) if state else health.check_all(active_claude=True)
+    if getattr(args, "json", False):
+        event = health.health_transition(result, time.time())
+        print(json.dumps(dict(event, source="doctor"), sort_keys=True))
+        return 0 if event["status"] == "ok" else 1
     health._print_report(result)
     health._print_degradation_legend()
     return 0 if result["status"] == "ok" else 1
+
+
+def _print_github_policy():
+    import local_state_routing
+
+    policy = local_state_routing.github_proxy_policy(git_proxy._PROXY)
+    print(f"  Xray · github.com: {policy} (конфигурация локального SOCKS, без проверки трафика)")
+    if not policy.startswith("upstream"):
+        print("  ВНИМАНИЕ: туннель не подтверждён. Проверь srouter routing list и порядок правил. "
+              "Если нужен туннель, добавь domain:github.com в разрешённые домены upstream.")
 
 
 def cmd_git_proxy(args) -> int:
@@ -1267,6 +1322,8 @@ def cmd_git_proxy(args) -> int:
         else:
             print(f"Вердикт: git→github идёт через {eff.get('proxy')} "
                   f"(слой {eff['layer']}: {eff.get('detail')}).")
+        if st.get("state") == "managed-on" or eff.get("proxy") == git_proxy._PROXY:
+            _print_github_policy()
         print("Управление: srouter git-proxy enable [--force] / disable [--full]")
         return 0
 
@@ -1282,6 +1339,7 @@ def cmd_git_proxy(args) -> int:
                 print(f"git-proxy: не включён ({r.get('err')}).")
             return 1
         print(f"git-proxy: включён ({r.get('proxy')}) — ключ {git_proxy.KEY} в ~/.gitconfig.")
+        _print_github_policy()
         lo = git_proxy.local_override()
         if lo["present"]:
             print(f"  ВНИМАНИЕ: локальный override .git/config ЭТОГО репо ({lo['values']}) "
@@ -2019,9 +2077,27 @@ def cmd_ssh_status(args):
             "НЕТ — включи `srouter ssh route on`"
     else:
         state_txt = f"неизвестно ({st.get('err', 'failed')})"
-    print(f"ssh route: правило port 22: {state_txt}")
+    print(f"ssh route: правило port 22 внутри Xray: {state_txt}")
     import ssh_client_config
-    audit_res = ssh_client_config.audit(config_path=getattr(args, "config", None))
+    config = getattr(args, "config", None)
+    snapshot = getattr(args, "ssh_g", None)
+    interface = getattr(args, "route_interface", None)
+    stderr_path = getattr(args, "ssh_stderr", None)
+    if stderr_path is not None and snapshot is None:
+        print("--ssh-stderr требует --ssh-g", file=sys.stderr)
+        return 2
+    if snapshot is not None:
+        detail = ssh_client_config.effective_transport(snapshot, interface, stderr_path=stderr_path)
+        print(f"Снимок ssh -G: {detail}")
+        return 0
+    if config == "/dev/null":
+        print("ssh -F /dev/null: конфиги игнорируются. Без явного ProxyCommand или "
+              f"ProxyJump — {ssh_client_config.system_route(interface)}.")
+        return 0
+    if interface is not None:
+        print("--route-interface требует --ssh-g или --config /dev/null", file=sys.stderr)
+        return 2
+    audit_res = ssh_client_config.audit(config_path=config)
     print(f"ssh аудит: {audit_res.get('status')} — {audit_res.get('detail', '')}")
     return 0
 
@@ -2117,6 +2193,8 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text)
         add_env_flags(p)
         if name == "doctor":
+            p.add_argument("--json", action="store_true", help="Краткий JSON без адресов и настроек.")
+            p.add_argument("--cached", action="store_true", help="Последний переход watchdog в JSON без проб.")
             p.add_argument("--browsers", nargs="?", const="", metavar="JSON",
                            help="Только снимок Chromium и WebKit, дополнительно файл замеров из README.")
         if name in ("install", "uninstall"):
@@ -2430,7 +2508,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--state", default=None, help="Путь к srouter.local.json.")
     sp.add_argument("--xray-config", default=local_state.XRAY_CONFIG_PATH,
                     help="Путь к production xray-config.json.")
-    sp.add_argument("--config", default=None, help="Путь к ssh-конфигу (по умолчанию ~/.ssh/config).")
+    source = sp.add_mutually_exclusive_group()
+    source.add_argument("--config", default=None, help="Путь к ssh-конфигу или /dev/null для AO.")
+    source.add_argument("--ssh-g", metavar="FILE", help="Полный сохранённый вывод ssh -G вместо аудита конфига.")
+    sp.add_argument("--ssh-stderr", metavar="FILE",
+                    help="Сохранённый stderr одной попытки с параметрами из --ssh-g для различения локального SOCKS5, SSH подключения, identification, ключа и аутентификации.")
+    sp.add_argument("--route-interface", metavar="IFACE",
+                    help="Интерфейс из route -n get для той же цели (--ssh-g или --config /dev/null).")
     sp.set_defaults(func=cmd_ssh_status)
 
     # speedtest (2026-10-12): ручной замер скорости с записью в журнал
