@@ -18,10 +18,14 @@ APP_EXEC=""
 APP_EXEC_NAME=""
 for candidate in "/Applications/ChatGPT.app" "/Applications/Codex.app"; do
   [[ -d "$candidate" ]] || continue
-  candidate_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$candidate/Contents/Info.plist" 2>/dev/null || true)
-  candidate_executable=$(/usr/bin/plutil -extract CFBundleExecutable raw -o - "$candidate/Contents/Info.plist" 2>/dev/null || true)
+  candidate_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$candidate/Contents/Info.plist" 2>/dev/null || true)
+  candidate_executable=$(/usr/bin/plutil -extract CFBundleExecutable raw -expect string -o - "$candidate/Contents/Info.plist" 2>/dev/null || true)
+  [[ -n "${candidate_id//[[:space:]]/}" ]] || continue
+  case "$candidate_executable" in
+    ""|.|..|*/*|*$'\0'*) continue ;;
+  esac
   candidate_exec="$candidate/Contents/MacOS/$candidate_executable"
-  [[ -n "$candidate_id" && -n "$candidate_executable" && -x "$candidate_exec" ]] || continue
+  [[ -f "$candidate_exec" && -x "$candidate_exec" ]] || continue
   APP_BUNDLE="$candidate"
   APP_ID="$candidate_id"
   APP_EXEC="$candidate_exec"
@@ -34,7 +38,7 @@ APP_PROXY_URL="__SROUTER_CODEX_PROXY_URL__"
 APP_HTTP_PROXY_URL="__SROUTER_CODEX_APP_HTTP_PROXY_URL__"
 LOOPBACK="__SROUTER_CODEX_NO_PROXY__"
 
-if [[ -z "$APP_BUNDLE" || -z "$APP_ID" || ! -x "$APP_EXEC" ]]; then
+if [[ -z "$APP_BUNDLE" || -z "$APP_ID" || ! -f "$APP_EXEC" || ! -x "$APP_EXEC" ]]; then
   print -ru2 -- "ChatGPT.app/Codex.app not found or not executable: ${APP_BUNDLE:-none}"
   exit 1
 fi
@@ -70,7 +74,7 @@ fi
 
 {
   print -r -- ""
-  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE via $CHROMIUM_PROXY_URL (Chromium + app-server)"
+  print -r -- "[$(date '+%Y-%m-%dT%H:%M:%S%z')] Starting $APP_BUNDLE with --proxy-server=$CHROMIUM_PROXY_URL"
 } >>"$LOG"
 
 /usr/bin/open -a "$APP_BUNDLE" \
@@ -80,5 +84,6 @@ fi
   --env "NO_PROXY=$LOOPBACK" --env "no_proxy=$LOOPBACK" \
   --args "--proxy-server=$CHROMIUM_PROXY_URL" "$@"
 
-print -r -- "Started $APP_BUNDLE through $CHROMIUM_PROXY_URL (Chromium и app-server)"
+print -r -- "open принял запрос запуска $APP_BUNDLE, маршрут не проверен. После загрузки чата проверь сокеты Chromium, NodeService и Rust: srouter doctor и srouter proxy-policy observed."
+print -r -- "Для Dock: srouter wrappers chatgpt-env install (zsh, NodeService). При VPN проверь srouter system-proxy status и SOCKS только активной службы VPN."
 print -r -- "Log: $LOG"

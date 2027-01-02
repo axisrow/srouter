@@ -39,7 +39,7 @@ EXPECTED = {
 }
 _ENDPOINT = re.compile(r"\b(TCP|UDP)\s+(\S+)->(\S+)(?:\s+\((ESTABLISHED|SYN_SENT)\))?")
 _ACCESS = re.compile(
-    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)(?:\.\d+)?\s+from (?:tcp:)?(\S+) "
+    r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d{1,9})?)\s+from (?:tcp:)?(\S+) "
     r"accepted tcp:([a-zA-Z0-9.\[\]:_-]+):(\d+) \[([^\s\]]+) (?:->|>>|==>) ([^\s\]]+)\]"
 )
 
@@ -174,14 +174,15 @@ def _path(address, port):
     return "direct"
 
 
-def _xray_destinations():
+def _xray_destinations(*, config=None, inlet_port=XRAY_PORT, since=0, include_tag=False):
     """Точное совпадение локального адреса, порта, входа и свежей записи access."""
     try:
-        config = json.loads(Path(local_state.XRAY_CONFIG_PATH).read_text(encoding="utf-8"))
+        if config is None:
+            config = json.loads(Path(local_state.XRAY_CONFIG_PATH).read_text(encoding="utf-8"))
         path = Path(config["log"]["access"])
         if not path.is_absolute() or not path.is_file() or path.is_symlink():
             return {}
-        inputs = {item["tag"] for item in config["inbounds"] if item.get("port") == XRAY_PORT}
+        inputs = {item["tag"] for item in config["inbounds"] if item.get("port") == inlet_port}
         protocols = {item["tag"]: item.get("protocol") for item in config["outbounds"] if "tag" in item}
         exits = {"freedom": "direct", "vless": "tunnel", "blackhole": "blocked"}
         recent = {}
@@ -194,10 +195,16 @@ def _xray_destinations():
             local = _endpoint(source)
             if inbound not in inputs or not local or not local[0].is_loopback:
                 continue
-            if not 0 <= now - datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S").timestamp() <= 15:
+            whole, _, fraction = stamp.partition(".")
+            ts = datetime.strptime(whole, "%Y/%m/%d %H:%M:%S").timestamp()
+            if fraction:
+                ts += int(fraction) / (10 ** len(fraction))
+            # Second-resolution records from the same second cannot prove they
+            # were emitted after this probe began. Never round the probe down.
+            if (since and ts <= since) or not 0 <= now - ts <= 15:
                 continue
             target = f"{host}:{port}", exits.get(protocols.get(outbound) or "", "unknown")
-            recent[local] = None if local in recent else target
+            recent[local] = None if local in recent else ((*target, outbound) if include_tag else target)
         return recent
     except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return {}
@@ -395,6 +402,10 @@ class Snapshot:
             self.roles_confirmed = True
         self.processes = {pid: proc for pid, proc in self.processes.items()
                           if proc["component"] != "Steam Helper"}
+        # Only the selected Steam NetworkService matters. An empty filtered
+        # set is not an lsof failure (including unconfirmed roles).
+        if not self.processes:
+            return
         _assign_profiles(self.processes, parents, commands, markers)
         sockets = sys_probe.run(["/usr/sbin/lsof", "-nP", "-a", "-p", ",".join(self.processes),
                                  "-iTCP", "-iUDP"], timeout=3)

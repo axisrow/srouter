@@ -28,14 +28,19 @@ def _state():
     if CONFIG.parent.is_symlink() or CONFIG.parent.parent.is_symlink():
         return contract.UNKNOWN
     try:
-        info = CONFIG.lstat()
+        directory = os.open(CONFIG.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
         return contract.ABSENT
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
-        return contract.UNKNOWN
-    if info.st_size != len(_VDF) or CONFIG.read_bytes() != _VDF:
-        return contract.FOREIGN
-    return contract.MANAGED_ON
+    try:
+        try:
+            os.stat(CONFIG.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return contract.ABSENT
+        # A concurrent name replacement must not turn a symlink or FIFO into
+        # our managed file. Classify the opened inode, not an earlier lstat.
+        return _moved_state(directory, CONFIG.name)
+    finally:
+        os.close(directory)
 
 
 def _route_hint():

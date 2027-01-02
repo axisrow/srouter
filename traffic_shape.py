@@ -220,6 +220,10 @@ def _admin_run(shell_cmd):
     (см. модульную docstring). Динамический/пользовательский фрагмент здесь —
     ошибка, требующая whitelist + экранирования.
     """
+    import privileged_ops
+    session = privileged_ops.terminal_admin.get()
+    if session is not None:
+        return _shape_result(session(["/bin/sh", "-c", shell_cmd], _TIMEOUT_SEC))
     applescript = f'do shell script "{_applescript_text(shell_cmd)}" with administrator privileges'
     return _shape_result(sys_probe.run([OSASCRIPT, "-e", applescript], timeout=_TIMEOUT_SEC))
 

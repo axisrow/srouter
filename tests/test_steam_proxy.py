@@ -1,5 +1,6 @@
 """Только временный каталог Steam, синтетические сокеты и локальная копия маршрутов."""
 import json
+import os
 import re
 import stat
 
@@ -8,6 +9,7 @@ import pytest
 import dashboard
 import install_lib
 import proxy_registry
+import proxy_routes
 import srouter_cli
 import steam_proxy
 from test_proxy_routes import DIRECT, SOCKS, _sample
@@ -115,6 +117,51 @@ def test_only_network_service_counts_as_steam_web(config, monkeypatch):
         assert row["runtime"] == expected
         assert row["mismatch"] is (expected == "mixed")
         assert row["delivery"] == "unknown"
+
+
+@pytest.mark.parametrize("role_failed", [False, True])
+def test_only_non_network_steam_helpers_do_not_run_lsof(config, monkeypatch, role_failed):
+    helper = "/Applications/Steam.AppBundle/Steam/Contents/Frameworks/Steam Helper.app/Contents/MacOS/Steam Helper"
+    _sample(monkeypatch, "", processes=f"201 100 {helper}\n", args=f"201 {helper} --type=renderer\n")
+    runner = proxy_routes.sys_probe.run
+
+    def guarded(cmd, timeout):
+        if cmd[0] == "/usr/sbin/lsof":
+            pytest.fail("lsof must not run with an empty filtered PID set")
+        result = runner(cmd, timeout)
+        if role_failed and cmd[:2] == ["/bin/ps", "-wwE"]:
+            result.update(rc=None, timeout=False, out="")
+        return result
+
+    monkeypatch.setattr(proxy_routes.sys_probe, "run", guarded)
+    snap = proxy_routes.snapshot()
+    assert snap.processes == {} and snap.connections == [] and snap.error == ""
+    assert snap.roles_confirmed is not role_failed
+    assert snap.partial is role_failed
+
+
+def test_status_never_reads_replacement_symlink(config, monkeypatch):
+    assert steam_proxy.enable()["ok"]
+    target = config.with_name("foreign-target")
+    target.write_bytes(steam_proxy._VDF)
+    original_stat = os.stat
+    switched = False
+
+    def race(path, *args, **kwargs):
+        nonlocal switched
+        info = original_stat(path, *args, **kwargs)
+        if not switched and not kwargs.get("follow_symlinks", True) and (
+            path == config or path == str(config) or (path == config.name and kwargs.get("dir_fd") is not None)
+        ):
+            switched = True
+            config.unlink()
+            config.symlink_to(target)
+        return info
+
+    monkeypatch.setattr(os, "stat", race)
+    assert steam_proxy.status()["state"] == "unknown"
+    assert switched and config.is_symlink()
+    assert target.read_bytes() == steam_proxy._VDF
 
 
 def test_web_routes_apply_together_without_touching_games(config, monkeypatch, tmp_path):
