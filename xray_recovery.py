@@ -439,17 +439,31 @@ def start_proven_xray(target, observation, *, runner):
 
 def target_for_env(env):
     """Only the current ordinary-user Homebrew installation can be managed."""
-    if str(env.prefix) not in ("/opt/homebrew", "/usr/local"):
+    prefix = getattr(env, "prefix", None)
+    if str(prefix) not in ("/opt/homebrew", "/usr/local"):
         return None
-    return LocalTarget(os.getuid(), str(env.component_paths("xray")["config"]),
-                       str(env.state_path), str(env.prefix), str(env.launchagent_dir))
+    # Incomplete/legacy environments cannot establish managed ownership.
+    try:
+        config_path = env.component_paths("xray")["config"]
+        state_path = env.state_path
+        launchagents_dir = env.launchagent_dir
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if not all(isinstance(path, (str, Path)) and str(path)
+               for path in (config_path, state_path, launchagents_dir)):
+        return None
+    return LocalTarget(os.getuid(), str(config_path), str(state_path), str(prefix),
+                       str(launchagents_dir))
 
 
 def set_env_desired(env, enabled):
     """Explicit lifecycle intent. Use the same lock as the recovery worker."""
     from local_state import _routing_config_lock
     target = target_for_env(env)
-    path = desired_path(env.state_path)
+    state_path = getattr(env, "state_path", None)
+    if not isinstance(state_path, (str, Path)) or not str(state_path):
+        return False
+    path = desired_path(state_path)
     if target is None:
         # Legacy unsupported installations have no managed recovery state.
         return enabled is False and not os.path.lexists(path)

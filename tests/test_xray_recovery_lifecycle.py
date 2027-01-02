@@ -52,6 +52,36 @@ class RecoveryLifecycleTests(unittest.TestCase):
             self.assertEqual(events, [("install", "com.srouter.xray-recovery"), ("desired", True)])
         self.runner.assert_not_called()
 
+    def test_incomplete_legacy_install_env_cannot_activate_recovery(self):
+        from types import SimpleNamespace
+        for env in (
+            SimpleNamespace(),
+            SimpleNamespace(state_path=self.env.state_path),
+            SimpleNamespace(prefix=Path("/opt/homebrew"), state_path=self.env.state_path),
+        ):
+            with self.subTest(env=env):
+                with patch.object(srouter_cli, "_install_generic_launchagent") as agent, \
+                     patch.object(xray_recovery, "set_env_desired") as desired:
+                    self.assertIsNone(xray_recovery.target_for_env(env))
+                    self.assertFalse(srouter_cli._activate_xray_recovery(env, self.runner)[0])
+                    agent.assert_not_called()
+                    desired.assert_not_called()
+        self.assertFalse(xray_recovery.set_env_desired(SimpleNamespace(), True))
+        self.assertFalse(xray_recovery.set_env_desired(SimpleNamespace(), False))
+        # Unsupported legacy installations retain explicit Stop when no
+        # managed desired record exists; they cannot arm recovery.
+        legacy = SimpleNamespace(state_path=self.env.state_path)
+        self.assertTrue(xray_recovery.set_env_desired(legacy, False))
+        self.assertFalse(xray_recovery.set_env_desired(legacy, True))
+        self.assertFalse(xray_recovery.desired_path(self.env.state_path).exists())
+        # Construct only a descriptor: no access to the actual prefix.
+        standard = replace(self.env, prefix=Path("/opt/homebrew"))
+        target = xray_recovery.target_for_env(standard)
+        self.assertEqual(target.config_path, "/opt/homebrew/etc/xray/config.json")
+        self.assertEqual(target.state_path, str(self.env.state_path))
+        self.assertEqual(target.launchagents_dir, str(self.env.launchagent_dir))
+        self.runner.assert_not_called()
+
     def test_stop_records_off_before_existing_dashboard_lifecycle(self):
         events = []
         def desired(env, enabled):
