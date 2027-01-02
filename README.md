@@ -158,6 +158,28 @@ srouter следит за связностью активного интерфе
 
 ## Установка (локальная часть, macOS)
 
+### Если установку ведёт ассистент
+
+1. Назовите уже известные адрес и порт один раз. Пароли в чат не отправляйте.
+   Штатный Xray принимает SOCKS5 локально и использует узел VLESS/Reality для туннеля.
+   Одного адреса удалённого SOCKS5 с паролем для такой установки недостаточно.
+2. Посмотрите план `srouter install`. Он затрагивает службы, DNS, автозапуск и настройки
+   отдельных программ. Через туннель идут выбранные правилами назначения. Выбирать между
+   Terminal и всем Mac не нужно. Если заняты порты, затронут действующий VPN, ручной прокси
+   или текущая связь, ответьте **N**. Иначе подтвердите план один раз (**y**).
+   macOS может отдельно запросить права администратора.
+3. Если локальный Xray недоступен, оставьте системный прокси как есть. Проверьте
+   `./install.sh plan` и восстановите стек через `srouter install` после устранения конфликта.
+   Не подставляйте удалённый сервер вместо локального входа. Для отката управляемых
+   изменений проверьте план `srouter uninstall` и сохраните резервные копии.
+4. Уже открытый ChatGPT может не получить новые параметры до следующего запуска.
+   Ассистент не закрывает свой клиент. Сохраните итог и шаги отката. Когда удобно,
+   сами завершите ChatGPT через ⌘Q и запустите `~/bin/codex-app-proxy` в Terminal,
+   если обёртка установлена. После возвращения проверьте флаг запуска через
+   `srouter wrappers codex-app status`, затем `srouter doctor`
+   (есть активные сетевые пробы) и маршрут нового запроса из приложения.
+   До проверки связь через нужный маршрут не подтверждена.
+
 > Нужен Homebrew. Часть действий (DNS на :53, маршруты) требует пароль администратора.
 > Запускайте install и uninstall от своего пользователя в Terminal. После подтверждения
 > плана srouter один раз вызывает sudo -v, затем использует sudo -n и в конце sudo -k.
@@ -165,9 +187,11 @@ srouter следит за связностью активного интерфе
 > выполните его отдельную команду до удаления. Без TTY остаётся GUI-режим.
 
 ```bash
-# 1. Поставить команду srouter (в активный python3 — в нём же лежит flask как зависимость):
-python3 -m pip install --upgrade pip          # нужен pip ≥ 21.3 для PEP 660 editable-install
-pip install -e .
+# Python 3.11+ (tomllib). Apple Python 3.9.6 не подходит. Сохраните venv для launchd.
+brew install python@3.11
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 
 # 2. Создать локальный конфиг из шаблона и вписать свои адреса (иначе дашборд упадёт
 #    с понятной ошибкой — srouter_config.py не в репозитории):
@@ -263,6 +287,39 @@ System Settings → Privacy & Security → Full Disk Access; `audit status` яв
 сохраняет `/Library/Logs/srouter/privoxy-audit/command-audit.jsonl`; удалить его можно только явным
 `audit uninstall --purge-log`.
 
+## Видео в Chromium и Safari (#520)
+
+Во время просмотра выполните `srouter doctor --browsers`. Этот режим только читает
+системные флаги прокси и считает сокеты Chrome/Chromium и Safari/WebKit. Он
+не запускает обычные сетевые пробы, не меняет настройки и не перезапускает браузеры.
+`xray/ESTABLISHED` означает соединение с локальным портом Xray.
+`direct/SYN_SENT` означает попытку подключения к внешнему адресу. WebKit может
+обслуживать и другие приложения. Снимок не определяет вкладку, маршрут конкретного
+видео или выход через VPN. При `partial` часть сокетов могла не попасть в отчёт.
+`null` означает отсутствие данных.
+
+Для проверки без автоматизации откройте один и тот же ролик в двух браузерах.
+В каждом отдельно проверьте главную страницу и замерьте её загрузку в миллисекундах
+(`page_ms`, можно пропустить). Отметьте появление готового плеера. Нажмите Play и
+запишите показания счётчика в секундах сразу, через 5 и через 10 секунд.
+Не делайте пауз и перемоток. Если видео закончилось, повторите на более длинном.
+Сохраните свои результаты в `video.json` по примеру.
+
+```json
+{
+  "chromium": {"homepage":"reachable", "page_ms":220, "player":"initialized", "seconds":[0,5,10]},
+  "webkit": {"homepage":"reachable", "page_ms":920, "player":"initialized", "seconds":[0,2,2]}
+}
+```
+
+Запустите `srouter doctor --browsers video.json`. В этом примере Chromium
+покажет `advancing`, WebKit — `stalled` (в конце счётчик остановился).
+Оба результата основаны на ваших замерах. При ошибке страницы или плеера укажите
+`failed` в соответствующем поле. Непроверенные поля пропустите (`unknown`).
+Поле `dns` заполняйте только при независимой проверке режима в браузере
+(`system`, `proxy` или `secure`). Системный SOCKS сам по себе не доказывает
+способ разрешения имён. Код 0 означает, что отчёт сформирован.
+
 ## VPN и split-route
 
 При активном VPN команды `srouter system-proxy status` и `srouter doctor`
@@ -306,14 +363,24 @@ VPN и добавляет split-route (от root, без osascript). Дашбо�
 
 ### Пуши деградации и атрибуция сегмента
 
-Watchdog пушит события деградации, и каждый пуш отвечает на два вопроса: **что** произошло и
-**почему** (какой участок сети виноват).
+Watchdog подтверждает сбой и восстановление двумя последовательными пробами
+(`SROUTER_WATCHDOG_DEGRADED_CONFIRM`). Внутри эпизода повторно сообщает только о
+новых сбоях компонентов или первом переходе в DOWN. Частичное восстановление
+видно в журнале. Возврат в OK даёт один пуш, если osascript принял предупреждение.
+Нулевой код osascript не гарантирует показ баннера. Состояние хранится в
+`~/Library/Logs/srouter-watchdog.last` и переживает перезагрузку.
 
-События (звук): «Упало: …» (Basso) — всё мертво; «Деградация N/M: …» (Ping) — упали
-driver-проверки (порты/туннель/маршруты), а не метрика скорости; «Восстановлено» и «Деградация
-прошла (было: …)» (Glass) — возврат в ok, второй только если деградация была уведомлена пушем
-(симметрия против спама осцилляции, #315). Частоту держат cooldown 900с + гистерезис 2 пробы +
-флап-гейт туннеля (50% фейлов за 15м).
+Для локального агента при настройке доступен `srouter doctor --json` с полными
+проверками doctor. После установки агент может опрашивать `srouter doctor --cached`
+без запуска проб. Watchdog обновляет снимок автоматически каждые 20 секунд.
+В JSON есть источник, статус, предыдущий статус, `checked_at` и `changed_at`
+(Unix-секунды), сбои `failed`, маршрут по умолчанию, предупреждение VPN/SOCKS
+и пути наблюдаемых соединений `observed_paths`. Пустой набор путей ничего не
+доказывает. Watchdog не запускает активные тесты doctor. Если результаты расходятся,
+учитывайте сбой doctor. Без свежего снимка (по умолчанию 300 с) ответ содержит
+`status=unknown` и `fresh=false`. Только OK возвращает код 0. Для автоматического
+получения изменений агенту нужен локальный доступ к CLI и настроенный опрос.
+Доставка в чат отсутствует. Между опросами сохраняется последний переход.
 
 Формат пушей — под баннер macOS (~90 видимых символов, инверсия пирамиды): `Деградация 1/9:
 туннель — connection-failed, rc=28 SSL connection timeout, 6/12 фейлов/15м; транзит до VPS (RTT
@@ -333,6 +400,18 @@ TLS при чистом connect → **DPI/потери на пути**. Поро
 `SROUTER_WATCHDOG_DEGRADED_{COOLDOWN,CONFIRM}`, `SROUTER_WATCHDOG_TUNNEL_FAIL_RATE`.
 
 ## ChatGPT.app из Dock и чаты durable (#468)
+
+`srouter wrappers repair` устанавливает `~/bin/codex-app-proxy` и без CLI, если
+есть ChatGPT.app или Codex.app. После запуска откройте историю и проверьте
+`srouter doctor` и `srouter proxy-policy observed`. Принятый запрос запуска
+и доступный порт не подтверждают маршрут Chromium, NodeService или Rust.
+
+Если при VPN в `srouter system-proxy status` Wi-Fi настроен правильно, а
+`scutil --proxy` не видит SOCKS, не перезаписывайте Wi-Fi. Если в настройках
+сети macOS доступна отдельная активная служба VPN, запишите её исходные
+настройки прокси. Только для неё при необходимости задайте SOCKS Xray
+(по умолчанию `127.0.0.1:10808` без авторизации). Повторите обе проверки
+после штатного запуска из Dock. Для отката верните настройки этой службы.
 
 При запуске из Dock Chromium зависит от эффективного SOCKS в macOS. При включении
 VPN проверьте его доступность отдельно (#470). За WebSocket чата `durable` в ChatGPT.app
@@ -540,8 +619,19 @@ query/fragment; для `claude_*` socks-схема запрещена (#127/#130
 канонический блок на месте (соседние правки и бэкап сохраняются; ручные правки и
 дубли — отказ). Команда `wrappers codex-app install` больше не создаёт дубликат приложения.
 Важно: при запуске из Dock Chromium-оболочка следует СИСТЕМНОМУ macOS SOCKS активного
-network service (`srouter doctor`/`system-proxy repair` чинят выключенный endpoint);
-флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+network service.
+Флаг `--proxy-server` передаёт только обёртка `~/bin/codex-app-proxy`.
+
+Перед изменением SOCKS команда `srouter system-proxy repair` проверяет управляемый
+Xray, KeepAlive, PID слушателя и HTTPS через SOCKS к контрольной цели из правила active.
+Успешный HTTPS сам по себе не подтверждает выход: нужна уникальная свежая запись
+Xray access для этого подключения (локальный порт, вход, назначение и active).
+Если доказательства нет, журнал не настроен или конфиг изменился, команда отказывает
+без изменения SOCKS. Она не включает журнал автоматически.
+После входа и пробуждения запуском управляет launchd. Watchdog и `srouter doctor`
+проверяют сохранённые настройки и маршрут. При сбое SOCKS остаётся включённым,
+чтобы не открыть прямой доступ. Проверьте `srouter system-proxy status`.
+Для возврата к сохранённым настройкам выполните `srouter system-proxy restore`.
 
 ## Интеграции
 
@@ -661,6 +751,14 @@ srouter git-proxy disable --full    # + снять бесхозные ГЛОБА
                                     # (чужие значения — только с --full --force)
 ```
 
+Для управляемого SOCKS команды `enable` и `status` отдельно показывают политику Xray
+для github.com. Это проверка файла, фактический выход процесса она не подтверждает.
+При `direct` или `unknown` сначала проверьте `srouter routing list`, `srouter github-direct status`
+и порядок правил. Если прямой путь выбран намеренно, оставьте его. Если нужен туннель,
+добавьте github.com в список разрешённых доменов источника генерации. Для уже управляемого
+правила hybrid-adopt используйте `srouter routing add-domain github.com` после проверки
+правил и в окно обслуживания (применение перезапускает Xray). Сам git-proxy политику не меняет.
+
 Прецедент 2026-09-30: doctor показывал «github идёт напрямую», пока бесхозный глобальный
 `http.proxy = 8118` реально проксировал git, а локальные `proxy = ""` в `.git/config` отдельных
 репо молча глушили глобальный ключ. Теперь `status` вычисляет ЭФФЕКТИВНОЕ значение лестницы git
@@ -693,6 +791,21 @@ srouter ssh status        # сводка: правило в xray + аудит ~/
 `Include` в конце: наш `Host *` работает как дефолт (first-obtained-wins) — явные настройки
 кастомных секций сохраняются, но секция с `ProxyCommand none`/чужим прокси будет видна в
 аудите как `down`. `setup` идемпотентен и не переписывает ваш конфиг целиком.
+
+Для AO с `-F /dev/null` проверьте `srouter ssh status --config /dev/null`.
+Файл из `setup` в этом режиме не читается. Для сравнения терминала и AO передайте
+по одному полному сохранённому выводу `ssh -G` с флагами соответствующего запуска
+в `srouter ssh status --ssh-g FILE`. В обоих режимах можно добавить
+`--route-interface ipsec0`, если это интерфейс из `route -n get` для той же цели.
+Вместе с `--ssh-g` можно передать `--ssh-stderr FILE` одной соответствующей попытки.
+Для штатного ProxyCommand распознаётся английское сообщение nc об отказе подключения
+к локальному порту SOCKS5; отдельно — отказ/таймаут SSH подключения к указанной цели,
+закрытие/сброс при SSH identification, отказ проверки ключа или аутентификации.
+Чужой хост, порт или известный другой пользователь делают привязку stderr ненадежной.
+При ProxyJump/чужом ProxyCommand общий сбой identification/ключа нельзя приписать
+конечному хосту. Противоречивые или неизвестные сообщения не считаются диагнозом, а успешный TCP
+сам по себе не подтверждает SSH. Снимки храните локально. Команда не запускает SSH,
+не проверяет текущую доступность SOCKS5 и не подтверждает выход Xray. Правило порта 22 действует только внутри Xray.
 
 ## Codex в Agent Orchestrator (#467)
 
@@ -768,6 +881,8 @@ srouter doctor
 собранные сокеты сохраняются в массиве. Роли не подтверждены (`roles_confirmed`
 ложен), когда деградировал второй `ps`. Пустой массив без пометок — соединений
 действительно нет.
+См. [шаблон аудита профилей и 30-минутной проверки в VM](docs/routes-vm.md).
+
 Команда `inventory` выводит список клиентов, источники настроек по профилям и
 счётчики наблюдаемых путей и решений без аргументов, адресов и значений env.
 Источник показывает, где искать настройку. Фактический маршрут определяют
@@ -1051,9 +1166,11 @@ on the dashboard's recommendation.
 > separately before uninstall. Without a TTY, the GUI path remains in use.
 
 ```bash
-# 1. Install the srouter command (into the active python3 — it holds flask as a dependency):
-python3 -m pip install --upgrade pip          # needs pip >= 21.3 for PEP 660 editable install
-pip install -e .
+# Python 3.11+ (tomllib). Apple Python 3.9.6 is unsupported. Keep the venv for launchd.
+brew install python@3.11
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
 
 # 2. Create the local config from the template and fill in your addresses (otherwise the
 #    dashboard exits with a friendly error — srouter_config.py is not in the repo):
@@ -1107,11 +1224,28 @@ SROUTER_PRIVOXY_DEBUG=2 srouter privoxy protect --strict   # debug 2 = connectio
 
 # Tunnel quality trend (observe-only): the watchdog already curls the tunnel every ~20s;
 # it records that same request's timing split (connect / path+TLS / server response /
-# total) to ~/Library/Logs/srouter-watchdog.metrics.jsonl once a minute — ZERO extra network
-# traffic. The dashboard "Tunnel quality (trend)" panel compares the 15-min median against a
+# total) to ~/Library/Logs/srouter-watchdog.metrics.jsonl once a minute.
+# The dashboard "Tunnel quality (trend)" panel compares the 15-min median against a
 # "same hour, past days" baseline and shows degradation without acting on it (automation
 # ladder: observe first). Config (srouter.local.json -> probes): metrics_enabled (default
 # true), metrics_interval_sec (60), metrics_retention_days (7).
+# Synthetic download (#522): doctor and the same panel show the last five watchdog
+# bulk samples per path, oldest first. Mbps = downloaded bits / total seconds / 1e6.
+# The separate body estimate starts at first response byte. Only complete HTTP 200/206
+# samples enter the median. DNS is local, TCP ends at the first hop, tunnel+TLS can
+# include proxy negotiation, remote DNS and transit. TTFB includes server wait.
+# These samples do not measure app traffic or identify a route or bottleneck.
+#
+# probes.metrics_bulk_bytes (16 KiB–1 MiB, default 262144) must match metrics_bulk_target
+# response size or an accepted byte range. Existing HTTP bridge probe: 15 s timeout,
+# ~15 MiB/hour at defaults. Set metrics_min_mbps (e.g. 2 or 5) to enable speed alerts.
+# Two poor transfers in three including the latest trigger a warning, two consecutive
+# complete samples at >=120% recover. Only HTTP bridge transitions send notifications.
+# metrics_compare_inlets=true adds production SOCKS and enabled node probe ports.
+# metrics_compare_direct=true explicitly allows the same target outside the proxy.
+# Both default off. Together they rotate one extra download per >=5 min (~3 MiB/hour
+# at default size). Compare ages: probes are sequential. A manual suggestion requires
+# slow bridge AND slow active probe, plus two good samples on an alternative node.
 # The passive 5xx-rate row needs the privoxy access log (debug 1, see the note above);
 # without it the row just shows "disabled".
 
@@ -1435,8 +1569,7 @@ rewrites a recognized canonical block in place (neighboring edits and the backup
 survive; manual edits and duplicates refuse). The legacy command
 `wrappers codex-app install` no longer creates a second application.
 Note: on a Dock launch the Chromium shell follows the SYSTEM macOS SOCKS of the
-active network service (`srouter doctor`/`system-proxy repair` fix a disabled
-endpoint); the `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
+active network service. The `--proxy-server` flag is passed only by the `~/bin/codex-app-proxy`
 wrapper.
 
 ## Rollback
@@ -1583,6 +1716,21 @@ srouter ssh status        # summary: xray rule + ~/.ssh/config audit (does Proxy
 custom-section settings are preserved, but a section with `ProxyCommand none`/a foreign
 proxy shows up in the audit as `down`. `setup` is idempotent and never rewrites your
 config wholesale.
+
+For AO with `-F /dev/null`, use `srouter ssh status --config /dev/null`.
+This mode ignores the file written by `setup`. To compare terminal and AO options,
+give `srouter ssh status --ssh-g FILE` one complete saved `ssh -G` output at a
+time, with the flags for the corresponding invocation. Either mode accepts
+`--route-interface ipsec0` if that was the interface from `route -n get` for the
+same target. With `--ssh-g`, optionally supply `--ssh-stderr FILE` from one matching
+attempt. For the managed ProxyCommand, status recognizes English nc connection
+refusals at the configured local SOCKS5 port; it separately reports SSH connection
+refusal/timeout for the recorded target, identification close/reset, host-key and
+authentication refusal. A different host, port or known user invalidates the association
+with that attempt. With ProxyJump/another ProxyCommand, generic identification/key
+errors cannot be attributed to the final host. Ambiguous or unrecognized messages are not a diagnosis,
+and TCP success alone does not establish SSH success. Keep snapshots local. Status does
+not run SSH or verify current SOCKS5 availability or actual Xray egress. The port 22 rule only applies inside Xray.
 
 ## Agent Orchestrator Codex proxy (#467)
 
